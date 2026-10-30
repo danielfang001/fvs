@@ -1,0 +1,13 @@
+{"version": "1.2.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "fvs",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../../lean",
+   "configFile": "lakefile.lean"}],
+ "name": "«toolq-v1»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

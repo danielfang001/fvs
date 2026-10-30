@@ -1,7 +1,4 @@
-# Source this file to use the project-local Lean toolchain:  source tools/env.sh
-
+# Sourced by tools/memcap.py before every command: puts Lean (elan) and Rust (rustup) on PATH.
 FVS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")/.." && pwd)"
 export FVS_ROOT
-export FVS_TC="$FVS_ROOT/.toolchain"
-export ELAN_HOME="$FVS_TC/elan"
-export PATH="$ELAN_HOME/bin:$PATH"
+export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"

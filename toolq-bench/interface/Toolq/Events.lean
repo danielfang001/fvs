@@ -1,0 +1,77 @@
+import Fvs.Model
+
+/-!
+# toolq event vocabulary (trusted, human-audited)
+
+STATUS: draft by Claude for audit. Not yet approved.
+
+Every model of toolq emits these events, and every spec (the engine's and the
+held-out reference specs) is written over them.
+
+**Revealed per PR.** A line ending in `-- @since N` is removed from the copy
+the engine sees for PRs before N, so at PR 1 the engine doesn't learn that
+priorities or groups will exist. The eval compiles the engine's models against
+this full file. Rule that follows from this: a `match` on these types must end
+with a `_` case, or it stops compiling once later constructors appear.
+
+Task ids are assigned by the model: 1, 2, 3, ... in the order `submit` is
+called. Attempts are numbered from 1.
+-/
+
+namespace Toolq
+
+/-- Keyword arguments of `submit`. -/
+inductive Opt where
+  | retries (k : Nat)                 -- @since 4
+  | priority (p : Int)                -- @since 6
+  deriving DecidableEq, Repr
+
+/-- Why `submit` raised. -/
+inductive Why where
+  | shutDown
+  | full                              -- @since 8
+  deriving DecidableEq, Repr
+
+/-- What the caller's function did on one attempt. -/
+inductive Ret where
+  | ok
+  | exc        -- raised an `Exception`
+  | baseExc    -- raised a `BaseException` that is not an `Exception`
+  deriving DecidableEq, Repr
+
+/-- What a future ended with: the value or error of a given attempt. -/
+inductive Outcome where
+  | value (attempt : Nat)
+  | error (attempt : Nat)
+  deriving DecidableEq, Repr
+
+/-- Caller-visible events. -/
+inductive Ext where
+  | submitCalled (t : Nat) (opts : List Opt)
+  | accepted (t : Nat)                 -- submit returned a future
+  | rejected (t : Nat) (why : Why)     -- submit raised
+  | started (t : Nat)                  -- the future became running
+  | callStarted (t : Nat) (attempt : Nat)
+  | callEnded (t : Nat) (attempt : Nat) (r : Ret)
+  | resolved (t : Nat) (o : Outcome)   -- the future got a result or exception
+  | cancelCalled (t : Nat) (succeeded : Bool)
+  | shutdownCalled (wait : Bool)
+  | shutdownReturned
+  | groupSubmitCalled (g : Nat) (calls : List Nat) (opts : List Opt)  -- @since 7
+  | groupAccepted (g : Nat)                                           -- @since 7
+  | groupRejected (g : Nat) (why : Why)                               -- @since 7
+  | groupResolved (g : Nat) (o : Option Nat)                          -- @since 7
+  deriving DecidableEq, Repr
+-- groupResolved g none: resolved with every call's result, in call order.
+-- groupResolved g (some t): failed with the error of call t.
+
+/-- Implementation events, for internal specs. -/
+inductive Impl where
+  | taken (t : Nat) (worker : Nat)     -- a worker removed t from the buffer
+  | released (t : Nat) (worker : Nat)  -- the worker is done with t (resolved or put back)
+  | requeued (t : Nat)                 -- @since 4
+  deriving DecidableEq, Repr
+
+abbrev Event := Fvs.Ev Ext Impl
+
+end Toolq

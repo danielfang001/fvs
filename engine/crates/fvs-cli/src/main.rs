@@ -1,0 +1,105 @@
+//! `fvs` command line. M0 exposes the building blocks; `ingest`, `run-pr`,
+//! `review`, `eval` and `report` arrive with their milestones.
+
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use fvs_core::Paths;
+use fvs_eval::{snapshot, Bench, Variant};
+use fvs_lean::{hygiene, PoolConfig, ReplPool};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(name = "fvs")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create (or migrate) the database of an eval run: runs/<eval>/fvs.db.
+    DbInit { #[arg(long)] eval: String },
+    /// Build what the engine may see for one PR run.
+    Snapshot {
+        #[arg(long)] pr: u32,
+        /// `correct`, a mutant id like `m04-1`, or `bug-first-commit`.
+        #[arg(long, default_value = "correct")] variant: String,
+        #[arg(long)] out: PathBuf,
+    },
+    /// Run one Lean command in a REPL started in a Lean package.
+    Repl {
+        #[arg(long)] package: PathBuf,
+        #[arg(long)] header: String,
+        cmd: String,
+        #[arg(long, default_value_t = 120)] timeout: u64,
+    },
+    /// Soundness checks on a Lean file: banned text, then `#print axioms` on the given theorems.
+    Hygiene {
+        #[arg(long)] package: PathBuf,
+        file: PathBuf,
+        #[arg(long = "theorem")] theorems: Vec<String>,
+        #[arg(long = "allow-import", default_values_t = ["Fvs".to_string(), "Toolq".to_string(), "Graph".to_string()])]
+        imports: Vec<String>,
+    },
+    /// Which reference specs (held out) are still stubs.
+    ReferenceStatus,
+}
+
+fn pool(paths: &Paths, package: PathBuf, header: String) -> ReplPool {
+    ReplPool::new(paths.clone(), PoolConfig { package, header, size: 1, mem_gb: 4.0 })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let paths = Paths::discover()?;
+    match Cli::parse().cmd {
+        Cmd::DbInit { eval } => {
+            let p = paths.db(&eval);
+            fvs_store::open(&p).await?;
+            println!("{}", p.display());
+        }
+        Cmd::Snapshot { pr, variant, out } => {
+            let bench = Bench::new(&paths.bench());
+            let full = paths.runs().join("bench-repo");
+            snapshot::ensure_full_repo(&bench, &full)?;
+            snapshot::build(&bench, &full, pr, &Variant::parse(&variant), &out)?;
+            println!("{}", out.display());
+        }
+        Cmd::Repl { package, header, cmd, timeout } => {
+            let out = pool(&paths, package, header).run(&cmd, Duration::from_secs(timeout))?;
+            for m in &out.messages {
+                println!("{}: {}", m.severity, m.data);
+            }
+            println!("cpu {:.2}s, wall {:.2}s, ok {}", out.cpu_seconds, out.wall_seconds, out.ok());
+        }
+        Cmd::Hygiene { package, file, theorems, imports } => {
+            let src = std::fs::read_to_string(&file)?;
+            let allowed: Vec<&str> = imports.iter().map(|s| s.as_str()).collect();
+            let mut problems = hygiene::check_text(&src, &allowed);
+            if problems.is_empty() && !theorems.is_empty() {
+                let p = pool(&paths, package, String::new());
+                let names: Vec<&str> = theorems.iter().map(|s| s.as_str()).collect();
+                problems = hygiene::check_axioms(&p, &src, &names, Duration::from_secs(600))?;
+            }
+            if problems.is_empty() {
+                println!("ok");
+            } else {
+                for p in &problems {
+                    println!("{p}");
+                }
+                bail!("{} problems", problems.len());
+            }
+        }
+        Cmd::ReferenceStatus => {
+            let pkg = paths.bench().join("ground_truth/reference");
+            let missing = fvs_eval::reference::missing(&pool(&paths, pkg, "import Reference".into()))?;
+            if missing.is_empty() {
+                println!("all reference specs written");
+            } else {
+                println!("stubs: {}", missing.join(", "));
+            }
+        }
+    }
+    Ok(())
+}

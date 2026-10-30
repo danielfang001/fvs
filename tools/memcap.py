@@ -23,6 +23,16 @@ def group_rss_kb(pgid):
 
 
 p = subprocess.Popen(["bash", "-c", f"source {ROOT}/tools/env.sh && {cmd}"], start_new_session=True)
+
+
+def on_term(signum, frame):
+    # Killing memcap must also kill the command, which runs in its own session.
+    try: os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    sys.exit(143)
+
+
+signal.signal(signal.SIGTERM, on_term)
 start = time.time()
 while p.poll() is None:
     why = None

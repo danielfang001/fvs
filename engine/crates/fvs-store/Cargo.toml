@@ -1,0 +1,12 @@
+[package]
+name = "fvs-store"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -9,10 +9,12 @@ Every model of toolq emits these events, and every spec (the engine's and the
 held-out reference specs) is written over them.
 
 **Revealed per PR.** A line ending in `-- @since N` is removed from the copy
-the engine sees for PRs before N, so at PR 1 the engine doesn't learn that
-priorities or groups will exist. The eval compiles the engine's models against
-this full file. Rule that follows from this: a `match` on these types must end
-with a `_` case, or it stops compiling once later constructors appear.
+the engine sees for PRs before N, so it doesn't learn about features before
+the PR that adds them. The eval compiles the engine's models against
+the complete file. Rule that follows from this: a `match` on these types must end
+with a `_` case, or it stops compiling once later constructors appear. Files
+with such matches set `match.ignoreUnusedAlts`, since in early PRs the `_`
+case may match nothing.
 
 Task ids are assigned by the model: 1, 2, 3, ... in the order `submit` is
 called. Attempts are numbered from 1.
@@ -62,8 +64,8 @@ inductive Ext where
   | groupRejected (g : Nat) (why : Why)                               -- @since 7
   | groupResolved (g : Nat) (o : Option Nat)                          -- @since 7
   deriving DecidableEq, Repr
--- groupResolved g none: resolved with every call's result, in call order.
--- groupResolved g (some t): failed with the error of call t.
+-- groupResolved g none: resolved with every call's result, in call order.  -- @since 7
+-- groupResolved g (some t): failed with the error of call t.                -- @since 7
 
 /-- Implementation events, for internal specs. -/
 inductive Impl where

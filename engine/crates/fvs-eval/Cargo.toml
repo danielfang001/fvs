@@ -1,0 +1,15 @@
+[package]
+name = "fvs-eval"
+edition.workspace = true
+version.workspace = true
+
+# The only crate allowed to read toolq-bench/ground_truth/ and toolq-bench/versions/.
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+fvs-core.workspace = true
+fvs-lean.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

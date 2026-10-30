@@ -1,0 +1,344 @@
+//! Model calls through headless Claude Code (`claude -p`), each run inside its
+//! own workspace folder with file tools confined to it.
+//!
+//! Isolation flags:
+//! - `--restricted`: ignores user/project settings and confines file tools to
+//!   the working directory (plus `--add-dir`); Bash only if named in `--tools`.
+//! - `--safe-mode`, `--strict-mcp-config`: no CLAUDE.md, skills, plugins, hooks or MCP servers.
+//! - Bash may run only the exact commands in `AgentReq::allowed_commands`;
+//!   `--permission-prompts none` denies everything else.
+//!
+//! **Cache.** The key is the model, prompt, tool settings, repeat index and
+//! the hash of every file in the workspace. A hit restores the files the
+//! original call wrote and returns its saved result; the call's original cost
+//! is kept but counted as not spent again. Repeat runs of an experiment use
+//! different repeat indexes, so they never share answers.
+
+pub mod audit;
+
+use anyhow::{bail, Context, Result};
+use fvs_core::Cost;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct AgentReq {
+    pub workspace: PathBuf,
+    pub prompt: String,
+    pub model: String,
+    /// Continue an earlier session (feedback rounds).
+    pub resume: Option<String>,
+    /// Extra folders the agent may read.
+    pub add_dirs: Vec<PathBuf>,
+    /// Exact shell commands the agent may run (e.g. the check tool).
+    pub allowed_commands: Vec<String>,
+    pub max_usd: f64,
+    pub timeout: Duration,
+    pub repeat: u32,
+    /// Where the full event stream is saved.
+    pub log_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentOut {
+    pub session_id: String,
+    pub result_text: String,
+    pub ok: bool,
+    pub num_turns: u64,
+    pub cost: Cost,
+    pub cache_key: String,
+    pub cache_hit: bool,
+    pub audit: audit::Audit,
+}
+
+/// Saved with each cache entry.
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    out: AgentOut,
+    /// Workspace files the call created or changed (copies kept in `files/`).
+    written: Vec<String>,
+    deleted: Vec<String>,
+}
+
+pub struct Runner {
+    pub cache_dir: PathBuf,
+    /// The `claude` binary; tests point this at a fake.
+    pub claude_bin: String,
+}
+
+impl Runner {
+    pub fn new(cache_dir: PathBuf) -> Runner {
+        let claude_bin = std::env::var("FVS_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
+        Runner { cache_dir, claude_bin }
+    }
+
+    pub fn run(&self, req: &AgentReq) -> Result<AgentOut> {
+        let before = hash_tree(&req.workspace)?;
+        let key = cache_key(req, &before);
+        let entry_dir = self.cache_dir.join(&key);
+        if entry_dir.join("entry.json").is_file() {
+            return restore(&entry_dir, req);
+        }
+        let mut out = self.call(req)?;
+        out.cache_key = key;
+        if out.ok {
+            let after = hash_tree(&req.workspace)?;
+            save(&entry_dir, req, &before, &after, &out)?;
+        }
+        Ok(out)
+    }
+
+    fn call(&self, req: &AgentReq) -> Result<AgentOut> {
+        let mut cmd = Command::new(&self.claude_bin);
+        cmd.current_dir(&req.workspace)
+            .arg("-p")
+            .args(["--model", &req.model])
+            .args(["--output-format", "stream-json", "--verbose"])
+            .args(["--restricted", "--safe-mode", "--strict-mcp-config"])
+            .args(["--tools", "Read,Write,Edit,Glob,Grep,Bash"])
+            .args(["--permission-mode", "acceptEdits"])
+            .args(["--permission-prompts", "none"])
+            .args(["--max-budget-usd", &format!("{:.2}", req.max_usd)]);
+        if !req.allowed_commands.is_empty() {
+            cmd.arg("--allowedTools");
+            for c in &req.allowed_commands {
+                cmd.arg(format!("Bash({c})"));
+            }
+        }
+        for d in &req.add_dirs {
+            cmd.arg("--add-dir").arg(d);
+        }
+        if let Some(s) = &req.resume {
+            cmd.args(["--resume", s]);
+        }
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(d) = req.log_path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(req.log_path.with_extension("prompt.txt"), &req.prompt)?;
+        let t0 = Instant::now();
+        let mut child = cmd.spawn().with_context(|| format!("starting {}", self.claude_bin))?;
+        child.stdin.take().unwrap().write_all(req.prompt.as_bytes())?;
+        let stdout = child.stdout.take().unwrap();
+        let pid = child.id();
+        let timeout = req.timeout;
+        let watchdog = std::thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < timeout {
+                std::thread::sleep(Duration::from_millis(500));
+                if Command::new("kill").args(["-0", &pid.to_string()]).status().map(|s| !s.success()).unwrap_or(true) {
+                    return false;
+                }
+            }
+            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+            true
+        });
+        let mut log = std::fs::File::create(&req.log_path)?;
+        let mut events = vec![];
+        for line in BufReader::new(stdout).lines() {
+            let line = line?;
+            writeln!(log, "{line}")?;
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                events.push(v);
+            }
+        }
+        let status = child.wait()?;
+        let timed_out = watchdog.join().unwrap_or(false);
+        let mut out = parse_result(&events);
+        out.cost.wall_seconds = t0.elapsed().as_secs_f64();
+        out.audit = audit::audit(&events, &req.workspace, &req.add_dirs, &req.allowed_commands);
+        if timed_out {
+            out.ok = false;
+            out.result_text = format!("timeout after {:?}", req.timeout);
+        } else if !status.success() && out.session_id.is_empty() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                std::io::Read::read_to_string(&mut e, &mut err)?;
+            }
+            bail!("claude failed ({status}): {err}");
+        }
+        Ok(out)
+    }
+}
+
+/// Read session id, final text, turns and cost from the stream's events.
+fn parse_result(events: &[Value]) -> AgentOut {
+    let mut out = AgentOut::default();
+    for e in events {
+        if let Some(s) = e.get("session_id").and_then(|s| s.as_str()) {
+            out.session_id = s.to_string();
+        }
+        if e.get("type").and_then(|t| t.as_str()) == Some("result") {
+            out.ok = !e.get("is_error").and_then(|b| b.as_bool()).unwrap_or(true);
+            out.result_text = e.get("result").and_then(|r| r.as_str()).unwrap_or("").to_string();
+            out.num_turns = e.get("num_turns").and_then(|n| n.as_u64()).unwrap_or(0);
+            out.cost.usd = e.get("total_cost_usd").and_then(|n| n.as_f64()).unwrap_or(0.0);
+            if let Some(u) = e.get("usage") {
+                let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+                out.cost.input_tokens = n("input_tokens");
+                out.cost.output_tokens = n("output_tokens");
+                out.cost.cache_read_tokens = n("cache_read_input_tokens");
+                out.cost.cache_write_tokens = n("cache_creation_input_tokens");
+            }
+        }
+    }
+    out
+}
+
+/// sha256 of every file under `dir`, by relative path.
+fn hash_tree(dir: &Path) -> Result<BTreeMap<String, String>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let p = e?.path();
+            let name = p.file_name().unwrap().to_string_lossy();
+            if name == ".git" || name == ".lake" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(root, &p, out)?;
+            } else {
+                let rel = p.strip_prefix(root)?.to_string_lossy().into_owned();
+                out.insert(rel, hex::encode(Sha256::digest(std::fs::read(&p)?)));
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out)?;
+    Ok(out)
+}
+
+fn cache_key(req: &AgentReq, files: &BTreeMap<String, String>) -> String {
+    let mut h = Sha256::new();
+    let mut field = |s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    field("fvs-agent-v1");
+    field(&req.model);
+    field(&req.prompt);
+    field(req.resume.as_deref().unwrap_or(""));
+    field(&req.repeat.to_string());
+    field(&format!("{:.2}", req.max_usd));
+    for c in &req.allowed_commands {
+        field(c);
+    }
+    for d in &req.add_dirs {
+        field(&d.display().to_string());
+    }
+    for (p, hash) in files {
+        field(p);
+        field(hash);
+    }
+    hex::encode(h.finalize())
+}
+
+fn save(dir: &Path, req: &AgentReq, before: &BTreeMap<String, String>, after: &BTreeMap<String, String>, out: &AgentOut) -> Result<()> {
+    let tmp = dir.with_extension("tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("files"))?;
+    let written: Vec<String> = after.iter().filter(|(p, h)| before.get(*p) != Some(h)).map(|(p, _)| p.clone()).collect();
+    let deleted: Vec<String> = before.keys().filter(|p| !after.contains_key(*p)).cloned().collect();
+    for p in &written {
+        let dst = tmp.join("files").join(p);
+        std::fs::create_dir_all(dst.parent().unwrap())?;
+        std::fs::copy(req.workspace.join(p), dst)?;
+    }
+    std::fs::copy(&req.log_path, tmp.join("transcript.jsonl"))?;
+    let entry = Entry { out: out.clone(), written, deleted };
+    std::fs::write(tmp.join("entry.json"), serde_json::to_string_pretty(&entry)?)?;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::rename(&tmp, dir)?;
+    Ok(())
+}
+
+fn restore(dir: &Path, req: &AgentReq) -> Result<AgentOut> {
+    let entry: Entry = serde_json::from_str(&std::fs::read_to_string(dir.join("entry.json"))?)?;
+    for p in &entry.written {
+        let dst = req.workspace.join(p);
+        std::fs::create_dir_all(dst.parent().unwrap())?;
+        std::fs::copy(dir.join("files").join(p), dst)?;
+    }
+    for p in &entry.deleted {
+        let _ = std::fs::remove_file(req.workspace.join(p));
+    }
+    if let Some(d) = req.log_path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::copy(dir.join("transcript.jsonl"), &req.log_path)?;
+    let mut out = entry.out;
+    out.cache_hit = true;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake `claude` that writes a file into the workspace and prints a result event.
+    fn fake_claude(dir: &Path) -> String {
+        let p = dir.join("fake-claude.sh");
+        std::fs::write(
+            &p,
+            r#"#!/bin/sh
+cat > /dev/null
+echo "spec $(date +%s%N)" > Spec.lean
+echo '{"type":"system","session_id":"s1"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/etc/passwd"}}]}}'
+echo '{"type":"result","is_error":false,"result":"done","num_turns":2,"total_cost_usd":0.25,"usage":{"input_tokens":10,"output_tokens":5},"session_id":"s1"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        p.display().to_string()
+    }
+
+    fn req(ws: &Path, logs: &Path, repeat: u32) -> AgentReq {
+        AgentReq {
+            workspace: ws.to_path_buf(),
+            prompt: "write a spec".into(),
+            model: "claude-sonnet-5-5".into(),
+            resume: None,
+            add_dirs: vec![],
+            allowed_commands: vec![],
+            max_usd: 1.0,
+            timeout: Duration::from_secs(30),
+            repeat,
+            log_path: logs.join(format!("call{repeat}.jsonl")),
+        }
+    }
+
+    #[test]
+    fn caches_and_restores() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("ticket.md"), "R1").unwrap();
+        let mut r = Runner::new(d.path().join("cache"));
+        r.claude_bin = fake_claude(d.path());
+
+        let a = r.run(&req(&ws, &d.path().join("logs"), 0)).unwrap();
+        assert!(a.ok && !a.cache_hit);
+        assert_eq!(a.cost.usd, 0.25);
+        assert_eq!(a.audit.outside_workspace.len(), 1, "reading /etc/passwd should be flagged");
+        let first = std::fs::read_to_string(ws.join("Spec.lean")).unwrap();
+
+        // Same workspace as before the first call -> cache hit restores the same file.
+        std::fs::remove_file(ws.join("Spec.lean")).unwrap();
+        let b = r.run(&req(&ws, &d.path().join("logs"), 0)).unwrap();
+        assert!(b.cache_hit);
+        assert_eq!(b.cache_key, a.cache_key);
+        assert_eq!(std::fs::read_to_string(ws.join("Spec.lean")).unwrap(), first);
+
+        // A different repeat index never shares an answer.
+        std::fs::remove_file(ws.join("Spec.lean")).unwrap();
+        let c = r.run(&req(&ws, &d.path().join("logs"), 1)).unwrap();
+        assert!(!c.cache_hit);
+    }
+}

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+hex = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+fvs-core = { path = "crates/fvs-core" }
+fvs-store = { path = "crates/fvs-store" }
+fvs-lean = { path = "crates/fvs-lean" }
+fvs-llm = { path = "crates/fvs-llm" }
+fvs-eval = { path = "crates/fvs-eval" }
+
+[profile.release]
+debug = false

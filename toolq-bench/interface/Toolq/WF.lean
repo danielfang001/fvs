@@ -13,6 +13,9 @@ Keep this weak. Each clause added here is something specs no longer have to
 promise, so a strong `WF` can hide a weakening.
 -/
 
+-- Later PRs add constructors, so a `_` case may match nothing in early PRs.
+set_option match.ignoreUnusedAlts true
+
 namespace Toolq
 
 /-- The task an event is about, if any. -/

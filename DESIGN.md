@@ -1,230 +1,240 @@
-# M0 design proposal
+# Design
 
-Covers what `ENGINE_BRIEF.md` asks for before code: repository layout, database
-schema, Lean model conventions. Places where this proposal departs from the
-brief are marked **Change** with the reason.
+How `ENGINE_BRIEF.md` is implemented. Places that depart from the brief are
+marked **Change**, with the reason. Approved 2026-10-30 with refinements, which
+are folded in below.
 
 ## 1. Repository layout
 
 ```
 fvs/
-  ENGINE_BRIEF.md
-  DESIGN.md
-  toolq-bench/              dev set, unchanged. ground_truth/ and versions/ are read only by fvs-eval
-  tools/memcap.py           memory cap for every Lean and cargo job
-  lean/                     Lean package `Fvs`: shared library, no system-specific code
-    Fvs/Model.lean          the Model structure, runs, reachability
-    Fvs/Spec.lean           spec kinds and what "holds" means for each
-    Fvs/Bounded.lean        trace enumeration for bounded checks
-    Fvs/Check.lean          soundness hygiene helpers
-  engine/                   Rust workspace
+  ENGINE_BRIEF.md, DESIGN.md
+  tools/memcap.py            memory cap for every Lean and cargo job
+  lean/                      Lean package `Fvs`: shared library, no system-specific code
+    Fvs/Model.lean           Model structure, two event tiers, runs
+    Fvs/Spec.lean            specs, Satisfies, Implies, proof rule, counterexample theorem
+    Fvs/Bounded.lean         run enumeration for bounded checks
+  toolq-bench/               dev set
+    interface/Toolq/         event vocabulary and WF predicate (visible, revealed per PR)
+    ground_truth/reference/  reference specs G1..G7 (held out; stubs for now)
+  examples/toolq-v1/         hand-written PR 1 model that tests the conventions
+  engine/                    Rust workspace
     crates/
-      fvs-core              ids, node and edge types, config, the `Visible` path type (hold-out)
-      fvs-store             database access, migrations/
-      fvs-lean              Lean REPL pool, hygiene checks, bounded-check runner
-      fvs-llm               agent runner, cache, cost accounting, transcript audit
-      fvs-pipeline          the 10 pipeline steps for one PR
-      fvs-gate              the 6 gate layers, each one switchable
-      fvs-api               HTTP server for the frontend
-      fvs-eval              mutant runs, baselines, spec mutations, simulated reviewer, metrics, report
-      fvs-cli               ingest, run-pr, review, eval, report
-  runs/<run_id>/            not in git (each graph is its own git repo, see below)
-    snapshot/               what the engine may see for the current PR (built by the harness)
-    graph/                  Lean package with this run's graph; one commit per admitted PR, tagged pr-NN
-    logs/                   every prompt, transcript and Lean call
+      fvs-core               paths, costs, the `Visible` path type (hold-out)
+      fvs-store              SQLite access and migrations
+      fvs-lean               REPL pool, soundness checks
+      fvs-llm                agent runner, cache, cost accounting, transcript audit
+      fvs-eval               snapshots, mutants, reference-spec harness (only crate that reads ground_truth/)
+      fvs-cli                `fvs` command
+      (later) fvs-pipeline, fvs-gate, fvs-api
+  .toolchain/repl/           leanprover-community/repl, built for Lean 4.34.1 (not in git)
+  runs/                      not in git
+    bench-repo/              toolq history built by scripts/build_repo.py
+    llm-cache/               agent cache, shared across eval runs
+    <eval_id>/fvs.db         one database per eval run
+    <eval_id>/<run_id>/      snapshot/, graph/ (own git repo, one commit per PR), eval-pkg/, logs/
 ```
 
-**Each run gets its own graph repo.** The brief says Lean files in git are the
-source of truth. Four conditions × 3 runs × 8 PRs produce different graphs, so
-each run keeps its own `graph/` repo. A mutant run of PR k starts from the
-condition's graph at tag `pr-(k-1)`, built on the correct code.
+An **eval run** is one `fvs eval` invocation. It holds several engine runs
+(condition × repeat), and each engine run keeps its own graph repo. A mutant
+run of PR k starts from that condition's graph at tag `pr-(k-1)`, built on the
+correct code.
 
 ## 2. Database
 
-**Change: SQLite instead of Postgres** (still through `sqlx`, so switching back
-later means changing the connection string and a few SQL types). Reasons: one
-user, one machine, no server to run (Postgres isn't installed here, only
-Docker); the database is only an index over git files; the frontend reads JSON
-from the API, not the database.
+**Change: SQLite instead of Postgres**, in WAL mode, one file per eval run, via
+`sqlx`. Schema: `engine/crates/fvs-store/migrations/0001_init.sql`.
 
-Tables (all rows carry `run_id`):
+| table | one row per |
+|---|---|
+| `runs` | engine run: condition (`property_tests`, `specs_from_scratch`, `graph_no_gate`, `full`), repeat, engine commit, config |
+| `pr_runs` | PR processed in a run, with variant (`correct`, mutant id, `bug-first-commit`) |
+| `requirements` | ticket requirement |
+| `nodes` | `axiom` (written assumption), `model`, `observation` (a model's obs function), `lemma`, `spec` |
+| `model_sources` | file a model describes, with commit and step-to-lines map |
+| `edges` | `proves` (A used to prove B), `assumes` (model relies on assumption), `observes` (obs function of model) |
+| `proof_history` | locked spec re-proved (or bounded-checked) on a model version |
+| `spec_changes` | add / strengthen / weaken / remove / unchanged, declared or not, justifying requirement |
+| `examples`, `gate_log`, `reviews`, `findings` | as in the brief |
+| `llm_calls`, `lean_calls` | every model call and Lean job, with cost and log path |
+| `eval_cells` | eval harness: caught, caught by what, miss label |
+| `coverage` | eval harness: guarantee still covered after each PR, by mutant and by reference spec |
 
-| table | one row per | main columns |
-|---|---|---|
-| `runs` | engine run | condition (B1/B2/B3/full), repeat index, engine git commit, config (gate layers on/off, model, budget) |
-| `pr_runs` | PR processed in a run | pr, tag, base tag, variant (`correct`, a mutant id, or `bug-first-commit`), PR kind (refactor/optimization/feature), status |
-| `requirements` | ticket requirement | pr, `R1`.., text |
-| `nodes` | axiom, model, lemma or spec | kind, level (external/internal), Lean name, file, graph commit, statement, doc comment, status (draft/proved/bounded/locked/rejected/superseded), evidence kind (proof/bounded check/none), introduced in PR, superseded by |
-| `model_sources` | file a model describes | model node, file path, repo commit, step-to-lines map |
-| `edges` | "A is used to prove B" | from node, to node |
-| `proof_history` | locked spec re-proved on a model version | spec, model, PR, result (proved/bounded ok/counterexample/failed/timeout), counterexample trace, Lean seconds |
-| `spec_changes` | edit to a spec in a PR | old node, new node, type (add/strengthen/weaken/remove/unchanged), declared (yes/no), justifying requirement |
-| `examples` | good or bad scenario | spec, kind, trace, expected, actual |
-| `gate_log` | gate layer decision | spec change, layer, enabled, verdict (pass/flag/reject), details (JSON) |
-| `reviews` | human or simulated decision | node or spec change, reviewer, decision, lines shown, minutes |
-| `findings` | reported problem | kind (code bug / spec too strong), trace, spec |
-| `llm_calls` | model call | stage, model, cache key, cache hit, tokens, dollars, wall time, log path, audit result |
-| `lean_calls` | Lean job | stage, kind, CPU seconds, ok, log path |
-| `eval_cells` | eval unit | condition, repeat, PR, variant, status, caught (yes/no), caught by (re-proof / bounded check / gate layer N) |
+Blast radius follows all three edge kinds, so a changed assumption reaches
+every model that relies on it and every spec proved on those models.
 
-## 3. Lean model conventions
+## 3. Lean conventions
 
-### Model
+### Models
 
-A model is a closed system: workers **and** callers are inside it. Every
-action is a labeled step. Steps are executable, so every model can be
-bounded-checked.
+A model (`Fvs.Model X I`) is a closed system, so the callers are part of it.
+It has a config, a state, labeled steps, `step` (returns `none` when the step
+is not enabled), `candidates` (steps to try when enumerating), and `obs` (the
+events a step emits).
 
-```lean
-structure Model (Event : Type) where
-  Config : Type          -- e.g. workers, max submits, max retries
-  State  : Type
-  Step   : Type          -- labeled actions: submit t, take w, finishOk w, finishErr w, cancel t, shutdown ...
-  init   : Config → State
-  step   : Config → State → Step → Option State   -- none = not enabled
-  enabled : Config → State → List Step            -- every enabled step, for enumeration
-  obs    : State → Step → Option Event            -- what a caller can see this step do
-  -- plus DecidableEq / Repr instances
-```
+**How Python maps to steps:**
+- One step for each region that holds a lock.
+- One step for each statement outside a lock that touches shared state. In PR
+  4's buggy commit, `requeue(task)` and `task.attempts += 1` run outside the
+  lock, so they are two steps. The bug lives in the gap between them.
+- A tool call's result is a nondeterministic choice (`finish ok`, `finish exc`, ...).
+- The callers' actions (submit, cancel, shutdown) are steps too. They are
+  limited by the config, so every config has finitely many states.
 
-**How Python code maps to steps:**
-- One step per region that holds a lock (`with self._cond:` is one step).
-- One step per statement outside a lock that touches shared state. Example:
-  PR 4's buggy commit does `requeue(task)` and then `task.attempts += 1`
-  outside the lock, so these are two steps. Another worker can step in
-  between, and that's the bug. If the model merged them into one step, the bug
-  would vanish.
-- A tool call's result is a nondeterministic choice: `finishOk`,
-  `finishErr`, `finishBaseErr`.
-- Callers' actions (submit, cancel, shutdown) are steps, limited by
-  `Config.maxSubmits` so the state space is finite.
+Each model's doc comment lists:
+- the source files and the commit it describes;
+- which lines each step covers;
+- which written assumptions it relies on.
 
-Each model records a **step-to-lines map** (which source lines each step
-covers). Used to check that a model of mutated code actually contains the
-mutation, see section 5.
+The engine stores the assumptions as `assumes` edges.
+
+### Events: two tiers, fixed vocabulary
+
+- **Change: specs are written over events, never over a model's state.** That
+  is what lets a locked spec be re-proved unchanged on every new model version.
+- Tier 1 `ext`: what a caller can see. External specs may only use these (`Spec.ofExt`).
+- Tier 2 `impl`: implementation events (a worker took a task, a task was
+  put back). Internal specs such as G3 and G5 use these.
+- The vocabulary (`toolq-bench/interface/Toolq/Events.lean`) and the
+  well-formedness predicate (`WF.lean`) are trusted and written by a person.
+  They are fixed for the whole benchmark, so the engine's models and the
+  held-out reference specs compile against the same types.
+- **Revealed per PR**: a line ending in `-- @since N` is removed from the
+  engine's copy for PRs before N. At PR 1 the engine doesn't see `retries`,
+  `priority`, `group...` or `full`. The eval compiles the engine's models
+  against the complete file. For this to work, a `match` on events must end
+  with a `_` case, and such files set `match.ignoreUnusedAlts` because in
+  early PRs that case may match nothing.
+- Each model's `obs` function is a trusted artifact: it needs a person's audit
+  when it is added or changed (an `observation` node). A wrong `obs` can make
+  any spec hold.
 
 ### Specs
 
-**Change: external specs are stated over a shared event type, not a model's
-state.** If G1 talks about `V1.State.pending`, it doesn't even typecheck on
-model V3, so "re-prove locked specs unchanged" is impossible. So:
+`Fvs.Spec E` is a decidable predicate on (event list, run is complete). All
+three kinds fit this one shape:
 
-- `Toolq/Interface.lean` defines `Event` (submitted t, rejected t, started t,
-  resolved t result, cancelled t, shutdownCalled, shutdownReturned ...).
-  Constructors can be added, never changed. Changing one is a spec change
-  request.
-- An **external spec** is a function of any model with that event type:
-  `def G1 (M : Model Event) : Prop`. Re-proving it on version k is a new
-  theorem `G1_V4 : G1 V4.model`. The spec file never changes.
-- An **internal spec** may name one model's state (e.g. "a task is held by at
-  most one worker"). It is re-proved on later versions only if they keep that
-  state. Otherwise it needs a preservation lemma or a declared change.
-
-Three spec kinds, each with a fixed meaning of "holds":
-
-| kind | form | example |
+| kind | how it's written | example |
 |---|---|---|
-| invariant | every reachable state satisfies P | at most one worker holds a task |
-| trace | every finite run's event list satisfies Q | resolved at most once; started in submission order |
-| terminal | every reachable state with no enabled steps satisfies P | after shutdown, every accepted task is resolved |
+| invariant | ignores "complete"; holds at every prefix | a task is held by at most one worker |
+| trace | property of the event list | resolved at most once; started in submission order |
+| terminal | `complete = true → ...` | once nothing more can happen, every accepted task is resolved |
 
-"Terminal" handles "eventually" claims without temporal logic: if a run can't
-go on and some task is unresolved, that's a deadlock or a lost task.
+`M.Satisfies S`: every run of every valid config satisfies S. To prove it,
+use `Model.satisfies_of_inv`: give a predicate on (state, events so far) that
+holds at the start, is kept by every step, and implies the spec.
 
-**Change: no Lean `axiom` declarations.** A Lean `axiom` makes `#print axioms`
-useless as a check. Graph "axiom" nodes are written-down modeling assumptions
-(e.g. "a `with` block on a lock is one atomic step", "`Future.set_result` on a
-resolved future raises"), linked to the models that rely on them. The only
-allowed Lean axioms are `propext`, `Classical.choice`, `Quot.sound`.
+**Change: no Lean `axiom` declarations.** The graph's axiom nodes are
+written-down assumptions. Proofs may use only `propext`, `Classical.choice`
+and `Quot.sound`.
 
 ### Spec diff (gate layer 2)
 
-"New implies old" has to be proved **for every model**, `∀ M, new M → old M`.
-On the current model alone it means nothing: if both specs are proved there,
-each implies the other trivially. The brief doesn't say this; the
-implementation will.
+`Fvs.Implies WF new old`: on every trace that satisfies `WF`, `new` implies
+`old`. Every model must also prove `M.Satisfies WF`. Otherwise the implication
+result doesn't apply to that model.
 
-### Preservation lemma
+### Bounded checks and counterexamples
 
-Trace inclusion on a restricted config: for example, every event list of V3
-with `workers = 1` is an event list of V1, and the other way around. A refactor
-that changes no behavior (PR 2) adds no new model version.
+`M.bounded S config depth` enumerates every run up to `depth`. It's a search:
+when it finds nothing, the result is recorded as "bounded ok (config, depth)",
+never as a proof. When it finds a counterexample, the run is confirmed by the
+kernel through `Witness.refutes ... (by decide)`. Example from
+`examples/toolq-v1`: a copy of PR 1 that takes the newest task instead of the
+oldest. The search found a 7-step run that breaks "started in submission
+order", and the kernel checked it. The correct PR 1 model passed bounded
+checks over 1.8 million run prefixes (3 tasks, cancels allowed).
 
-### Bounded checks
+### Soundness checks on every agent-written file
 
-Enumerating traces inside the kernel (`decide`) is too slow for thousands of
-traces, and `native_decide` isn't allowed as evidence. So:
-- search runs as compiled Lean code (fast), at small configs (e.g. 2 workers, 3 tasks, 1 retry);
-- a counterexample it finds is replayed as one concrete trace and checked by the kernel with `decide`;
-- a search that finds nothing is recorded as `bounded ok (config, depth)`, never as a proof.
+`fvs-lean/src/hygiene.rs`. Comments and strings are removed first, then the
+file is rejected if it contains:
+- `sorry`, `admit`, `sorryAx`, or `native_decide`;
+- an `axiom` declaration;
+- `opaque`, `unsafe`, `implemented_by`, or `extern`;
+- new notation, macros or elaborators;
+- `#eval` or `IO`;
+- `set_option`, except `maxHeartbeats`, `maxRecDepth` and `match.ignoreUnusedAlts`;
+- an import outside the allow-list.
+
+After that, `#print axioms` runs on every theorem.
 
 ### Lean version
 
-**Change: Lean 4.34.1, no Mathlib.** It's already installed in `~/.elan`
-system-wide, so the project-local `.toolchain/elan` (2.6 GB, Lean 4.31.0) can
-be deleted. M0 will confirm the community `repl` has a matching version.
+**Change: Lean 4.34.1, no Mathlib.** It uses the system-wide `~/.elan`, and
+the REPL is built from tag v4.34.0 with the toolchain set to 4.34.1.
 
 ## 4. Hold-out enforcement
 
-- The harness builds `runs/<id>/snapshot/` for each PR: a fresh git repo
-  replayed from the bench up to PR k's tag only (no later commits or tags in
-  the object store), plus `tickets/pr01..prNN.md`. For a mutant run, the
-  mutation is applied to the working tree as the PR's commit.
-- In Rust, engine code can only open files through a `Visible` path type,
-  which the harness creates and which rejects anything outside `snapshot/` and
-  the run's own `graph/`. Only `fvs-eval` can read `ground_truth/` and
-  `versions/`.
-- Agents run with file tools confined to their workspace (same mechanism as the
-  old engine), and every transcript is audited for attempts to read outside it.
+- **Snapshots** (`fvs-eval/src/snapshot.rs`). The engine sees a new git repo
+  that has only the tags up to the PR fetched, so later commits aren't even in
+  its object store. It also gets the tickets up to that PR and the vocabulary
+  revealed up to that PR.
+  - For a mutant, the edits are amended into the PR's commit and the reflog is
+    expired, so the correct code can't be recovered.
+  - The marker file names the PR, never the variant.
+  - Tests check each of these.
+- **`Visible`** (`fvs-core/src/visible.rs`). Engine code opens files only
+  through this type.
+  - It accepts only a marked snapshot plus the run's graph, and refuses any
+    root inside `toolq-bench/`.
+  - Paths are resolved through symlinks.
+  - The snapshot is read-only.
+- **Agents** run with file tools confined to their workspace. Every transcript
+  is audited for reads outside it and for shell commands not on the allow-list.
 
-## 5. Changes to the evaluation
+## 5. Evaluation additions
 
-1. **Check model faithfulness for mutant runs.** When the engine models
-   mutated code, it might model what the code should do and drop the mutation.
-   The eval records whether the step-to-lines map covers the mutated lines and
-   whether the model differs from the correct-code model on a bounded run.
-   This separates "the gate missed it" from "the model hid it".
-2. **Measure silent weakening on the specs too.** Each guarantee has mutants
-   only in some PRs. G3 has mutants only in PR 3, so if the graph silently drops
-   G3 in PR 5, no mutant notices. Proposal: also count, after each PR, every
-   ledger guarantee in force that no longer has a locked, re-proved spec mapped
-   to it. The simulated reviewer makes the mapping when it approves a spec.
-   (The other fix is porting old mutants forward to later versions, which
-   changes the bench.)
-3. **Report what caught each mutant** (re-proof, bounded check, or which gate
-   layer). A gate rejecting for an unrelated reason shouldn't count the same as
-   a re-proof failure.
+Both additions use the **reference specs** in `toolq-bench/ground_truth/reference/`.
+These are G1..G7 written by hand as Lean predicates over events. The engine
+can never read them. They are stubs for now (`none`), and
+`fvs reference-status` lists which ones are still missing. They are checked in
+a per-run `eval-pkg/`, which compiles the run's graph against the complete
+vocabulary next to the reference specs.
 
-## 6. Decisions needed
+1. **Miss labels.** When a harmful mutant is not caught, the miss gets one of
+   three labels:
+   - `model_lost_bug`: the reference spec holds on the engine's model of the
+     mutated code (bounded check), so the model doesn't show the bug;
+   - `gate_let_through`: the model shows the bug, and a spec locked before
+     the PR would have caught it, but the PR removed or weakened that spec;
+   - `spec_too_weak`: the model shows the bug, but no spec rejects it.
 
-1. **How to call the model.** The brief says plain HTTP calls with a cache
-   keyed on the full request. Writing a Lean model takes many compile-and-fix
-   rounds, which an agent (`claude -p`, as in the old engine) handles well.
-   There's also no `ANTHROPIC_API_KEY` in this environment.
-   **Recommend: agent**, with the cache keyed on (model, prompt, hash of every
-   workspace file, tool settings, repeat index). A cache hit restores the saved
-   output files and transcript. Replaying a run means reading saved
-   transcripts. The baselines use the same agent setup, for fairness.
-2. **Which model.** Rough size: 39 variants per condition (8 correct PRs,
-   22 harmful mutants, 8 harmless mutants, 1 bug commit) × 4 conditions × 3
-   repeats ≈ 470 PR runs, plus the gate ablation. At $2 to $5 per PR run, that
-   comes to $1,000 to $2,500. **Recommend: Sonnet 5.5** for everything, and
-   Haiku 5.5 for the back-translation check (gate layer 3a), so the second
-   model is a different one.
-3. **Frontend JSON format.** I need the Spec Graph Explorer's `docs/schema.md`
-   (path or copy) before M1.
-4. **Approve the changes above**: SQLite, specs over a shared event type, no
-   Lean axioms, implication proved for every model, Lean 4.34.1, and the two
-   eval additions.
+   The step-to-lines coverage of the mutated lines is recorded as extra detail.
+2. **Coverage from reference specs.** After each PR, every guarantee in force
+   is checked against the locked specs, whether or not that PR has mutants
+   for it.
 
-## 7. What M0 delivers
+Also reported: what caught each mutant (re-proof, bounded check, or which gate
+layer).
 
-- Rust workspace with the crates above (most still empty).
-- `lean/` package with `Model`, spec kinds, bounded-check enumerator, and a
-  hand-written PR 1 model as a test of the conventions (not engine output).
-- REPL pool running under `memcap.py`: start, send a command, restore a saved
-  environment, kill on timeout.
-- Agent runner with cache, cost accounting and audit.
-- SQLite schema and migrations.
-- Snapshot builder and the `Visible` path type, with a test that reading
-  `ground_truth/` from engine code fails.
+## 6. Open decisions
+
+1. **How to call the model.** Built as recommended: an agent (`claude -p`)
+   with the cache described in `fvs-llm`. Switching to plain HTTP calls would
+   replace only `fvs-llm`.
+2. **Which model.** Recommendation: Sonnet 5.5 for everything, and Haiku 5.5
+   for back-translation (gate layer 3a). The full eval is about 470 PR runs,
+   roughly $1,000 to $2,500.
+3. **Frontend JSON format**: the Spec Graph Explorer's `docs/schema.md` is
+   needed before M1.
+4. **Vocabulary audit**: `Events.lean` and `WF.lean` are drafts and need your
+   audit before the reference specs are written against them.
+
+## 7. M0 status
+
+Done, with tests:
+- Lean core with the proof rule and the counterexample theorem, checked on
+  the PR 1 example: a real proof, bounded checks, and a kernel-confirmed
+  counterexample.
+- REPL pool under `memcap.py`. Covers start, a header environment, whole-file
+  mode, timeout with kill and replace, and CPU seconds per command.
+  (`memcap.py` now kills its child on SIGTERM; before, the child kept running.)
+- Soundness checks: text checks plus `#print axioms`.
+- Agent runner with cache, costs and audit. Tested with a fake `claude`.
+- SQLite schema and migrations, in WAL mode.
+- Snapshot builder, vocabulary stripping, mutant application, and `Visible`.
+- Reference-spec stubs and harness pieces: loader, eval package generator,
+  bounded-check command, miss labels.
+
+`fvs` commands: `db-init`, `snapshot`, `repl`, `hygiene`, `reference-status`.

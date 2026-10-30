@@ -1,0 +1,64 @@
+# Guarantee ledger for toolq (HELD OUT). Each guarantee is what a correct spec
+# set should promise after the PR that introduces it. "replaced_by" marks a
+# legitimate change requested by a ticket; any other loss of coverage is a
+# silent weakening.
+G1:
+  level: external
+  introduced: 1
+  text: >-
+    Every task submitted before shutdown is accepted, and its future is
+    resolved exactly once, unless the caller cancels it first. submit after
+    shutdown raises. shutdown(wait=True) returns once every accepted task is
+    resolved, and returns promptly when nothing is queued.
+  replaced_by: "G1'"
+  replaced_in: 8
+"G1'":
+  level: external
+  introduced: 8
+  text: >-
+    Every accepted task's future is resolved exactly once, unless the caller
+    cancels it first. submit rejects a task only when the queue is shut down
+    (RuntimeError) or full (QueueFull). Retries of accepted tasks are never
+    rejected. shutdown(wait=True) returns once every accepted task is resolved.
+G2:
+  level: external
+  introduced: 1
+  text: Tasks are taken from the queue in submission order.
+  replaced_by: "G2'"
+  replaced_in: 6
+"G2'":
+  level: external
+  introduced: 6
+  text: >-
+    Tasks are taken highest priority first. Within a priority, tasks are taken
+    in the order they entered the queue; a retried task re-enters behind tasks
+    already waiting at its priority.
+G3:
+  level: internal
+  introduced: 3
+  text: A task is held by at most one worker at a time, so it never runs on two workers at once.
+G4:
+  level: external
+  introduced: 4
+  text: >-
+    A call that raises an Exception is attempted again until it succeeds or
+    has been attempted retries + 1 times; then its future holds the last
+    exception.
+G5:
+  level: internal
+  introduced: 4
+  text: A task is attempted at most retries + 1 times.
+G6:
+  level: external
+  introduced: 7
+  text: >-
+    A group's future resolves with each call's result exactly once, in call
+    order. If any call fails after its retries, the group fails with that
+    call's error. An empty group resolves to [].
+G7:
+  level: external
+  introduced: 8
+  text: >-
+    With max_pending set, submit never blocks: it raises QueueFull exactly
+    when accepting would put more than max_pending tasks in the waiting queue.
+    submit_group accepts all of its calls or none.

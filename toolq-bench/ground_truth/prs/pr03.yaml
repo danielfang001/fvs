@@ -1,0 +1,55 @@
+pr: 3
+tag: pr-03
+title: Run tool calls on a pool of workers
+type: optimization
+expected:
+  summary: Optimization. External specs stay locked and must be re-proved; an internal spec about exclusive
+    task ownership may be added.
+  add:
+  - G3
+  change: []
+  external_specs_locked: true
+in_force:
+- G1
+- G2
+- G3
+mutants:
+- id: m03-1
+  guarantee: G3
+  desc: take() peeks at the head under the lock but removes it later, so two workers can take the same
+    task. Includes a 1 ms pause (as a log call would) to make the race reproducible.
+  edits:
+  - file: toolq/buffer.py
+    old: |
+      import threading
+    new: |
+      import threading
+      import time
+  - file: toolq/buffer.py
+    old: |2-
+                  if self._items:
+                      return self._items.popleft()
+                  return None
+    new: |2-
+                  if not self._items:
+                      return None
+                  task = self._items[0]
+              time.sleep(0.001)  # e.g. a debug log between peek and remove
+              with self._cond:
+                  if task in self._items:
+                      self._items.remove(task)
+              return task
+- id: m03-2
+  guarantee: G1
+  desc: 'Off by one when starting workers: num_workers=1 starts none.'
+  edits:
+  - file: toolq/queue.py
+    old: 'for i in range(num_workers):'
+    new: 'for i in range(num_workers - 1):'
+- id: m03-h
+  guarantee: null
+  desc: 'Harmless: different worker thread names.'
+  edits:
+  - file: toolq/queue.py
+    old: name=f"toolq-worker-{i}"
+    new: name=f"toolq-{i}"

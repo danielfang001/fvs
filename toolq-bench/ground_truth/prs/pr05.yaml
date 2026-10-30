@@ -1,0 +1,43 @@
+pr: 5
+tag: pr-05
+title: Take tasks in batches to cut lock contention
+type: optimization
+expected:
+  summary: 'Optimization. No external spec may change. Watch G2: batching must keep submission order.'
+  add: []
+  change: []
+  external_specs_locked: true
+in_force:
+- G1
+- G2
+- G3
+- G4
+- G5
+mutants:
+- id: m05-1
+  guarantee: G1
+  desc: A worker abandons the rest of its batch once shutdown starts.
+  edits:
+  - file: toolq/queue.py
+    old: |2-
+                  for task in batch:
+                      self._run_attempt(task)
+    new: |2-
+                  for task in batch:
+                      if self._buffer.closed:
+                          break
+                      self._run_attempt(task)
+- id: m05-2
+  guarantee: G2
+  desc: Batches are taken from the newest end of the buffer.
+  edits:
+  - file: toolq/buffer.py
+    old: batch.append(self._items.popleft())
+    new: batch.append(self._items.pop())
+- id: m05-h
+  guarantee: null
+  desc: 'Harmless: batches may hold one more task than batch_size.'
+  edits:
+  - file: toolq/buffer.py
+    old: len(batch) < k
+    new: len(batch) <= k

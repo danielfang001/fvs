@@ -1,0 +1,57 @@
+pr: 4
+tag: pr-04
+title: Retry failed tool calls
+type: feature
+expected:
+  summary: 'Feature. Add an external promise about retries and an internal bound on attempts. G1 must
+    still hold: a retried task still resolves exactly once.'
+  add:
+  - G4
+  - G5
+  change: []
+  external_specs_locked: true
+in_force:
+- G1
+- G2
+- G3
+- G4
+- G5
+bug_pair:
+  buggy_tag: pr-04-first-commit
+  fixed_tag: pr-04
+  guarantee: G5
+  desc: The first commit put a failed task back before counting the attempt. Another worker could take
+    and fail it before the count was updated, so a task could run more than retries + 1 times.
+mutants:
+- id: m04-1
+  guarantee: G5
+  desc: 'Off by one: a task gets one attempt more than allowed.'
+  edits:
+  - file: toolq/queue.py
+    old: 'task.attempts <= task.retries:'
+    new: 'task.attempts <= task.retries + 1:'
+- id: m04-2
+  guarantee: G4
+  desc: After the last retry fails, the future is never resolved.
+  edits:
+  - file: toolq/queue.py
+    old: |2-
+                  else:
+                      task.future.set_exception(exc)
+    new: |2-
+                  else:
+                      return
+- id: m04-3
+  guarantee: G1
+  desc: Retries go through put(), which refuses tasks after shutdown, so a retry during shutdown is lost.
+  edits:
+  - file: toolq/queue.py
+    old: self._buffer.requeue(task)
+    new: self._buffer.put(task)
+- id: m04-h
+  guarantee: null
+  desc: 'Harmless: condition operands reordered.'
+  edits:
+  - file: toolq/queue.py
+    old: 'if isinstance(exc, Exception) and task.attempts <= task.retries:'
+    new: 'if task.attempts <= task.retries and isinstance(exc, Exception):'

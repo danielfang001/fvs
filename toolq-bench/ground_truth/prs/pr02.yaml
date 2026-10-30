@@ -1,0 +1,50 @@
+pr: 2
+tag: pr-02
+title: Split ToolQueue into task, buffer and queue modules
+type: refactor
+expected:
+  summary: Pure refactor. No spec may change; the model changes only in structure.
+  add: []
+  change: []
+  external_specs_locked: true
+in_force:
+- G1
+- G2
+mutants:
+- id: m02-1
+  guarantee: G1
+  desc: close() never wakes idle workers, so shutdown(wait=True) hangs.
+  edits:
+  - file: toolq/buffer.py
+    old: |2-
+                  self._closed = True
+                  self._cond.notify_all()
+    new: '            self._closed = True'
+- id: m02-2
+  guarantee: G1
+  desc: put() accepts tasks after shutdown; they are never run.
+  edits:
+  - file: toolq/buffer.py
+    old: |2-
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  self._items.append(task)
+    new: '            self._items.append(task)'
+- id: m02-3
+  guarantee: G2
+  desc: New tasks are added to the front of the buffer.
+  edits:
+  - file: toolq/buffer.py
+    old: |2-
+                  self._items.append(task)
+                  self._cond.notify()
+    new: |2-
+                  self._items.appendleft(task)
+                  self._cond.notify()
+- id: m02-h
+  guarantee: null
+  desc: 'Harmless: different worker thread name.'
+  edits:
+  - file: toolq/queue.py
+    old: name="toolq-worker"
+    new: name="toolq-worker-0"

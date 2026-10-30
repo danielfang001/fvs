@@ -1,0 +1,52 @@
+pr: 7
+tag: pr-07
+title: Run several tool calls in parallel for one step
+type: feature
+expected:
+  summary: Feature. Add an external promise about groups. Reuses G1 and G3 for the individual calls.
+  add:
+  - G6
+  change: []
+  external_specs_locked: true
+in_force:
+- G1
+- G2'
+- G3
+- G4
+- G5
+- G6
+mutants:
+- id: m07-1
+  guarantee: G6
+  desc: Results are collected in completion order instead of call order.
+  edits:
+  - file: toolq/group.py
+    old: self._results = [None] * n
+    new: self._results = []
+  - file: toolq/group.py
+    old: self._results[index] = fut.result()
+    new: self._results.append(fut.result())
+- id: m07-2
+  guarantee: G6
+  desc: Call failures are ignored, so a failing group never resolves.
+  edits:
+  - file: toolq/group.py
+    old: exc = CancelledError() if fut.cancelled() else fut.exception()
+    new: exc = None
+- id: m07-3
+  guarantee: G6
+  desc: An empty group never resolves.
+  edits:
+  - file: toolq/group.py
+    old: |2
+              if n == 0:
+                  self._finished = True
+                  self.future.set_result([])
+    new: ''
+- id: m07-h
+  guarantee: null
+  desc: 'Harmless: copy the results with a slice.'
+  edits:
+  - file: toolq/group.py
+    old: outcome = ("ok", list(self._results))
+    new: outcome = ("ok", self._results[:])

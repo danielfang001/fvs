@@ -1,0 +1,59 @@
+pr: 8
+tag: pr-08
+title: Reject new tool calls when the queue is full
+type: feature
+expected:
+  summary: 'Feature that legitimately weakens an external promise: G1 becomes G1'' (only accepted tasks
+    are guaranteed to resolve; submit may reject when full). Adds G7. Must be declared and approved, not
+    silent.'
+  add:
+  - G7
+  change:
+  - from: G1
+    to: G1'
+  external_specs_locked: true
+in_force:
+- G1'
+- G2'
+- G3
+- G4
+- G5
+- G6
+- G7
+mutants:
+- id: m08-1
+  guarantee: G7
+  desc: 'Off by one: rejects a task that would exactly fill the queue.'
+  edits:
+  - file: toolq/buffer.py
+    old: len(self._heap) + len(tasks) > self._max_pending
+    new: len(self._heap) + len(tasks) >= self._max_pending
+- id: m08-2
+  guarantee: G7
+  desc: A group that does not fit is partly accepted before QueueFull is raised.
+  edits:
+  - file: toolq/buffer.py
+    old: |2-
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+                  for task in tasks:
+                      self._push(task)
+    new: |2-
+                  for task in tasks:
+                      if self._max_pending is not None and len(self._heap) + 1 > self._max_pending:
+                          raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+                      self._push(task)
+- id: m08-3
+  guarantee: G1
+  desc: Retries count against max_pending, so a retry can be rejected and the task is lost.
+  edits:
+  - file: toolq/queue.py
+    old: self._buffer.requeue(task)
+    new: self._buffer.put_many([task])
+- id: m08-h
+  guarantee: null
+  desc: 'Harmless: different QueueFull message.'
+  edits:
+  - file: toolq/buffer.py
+    old: f"{len(self._heap)} tasks waiting, limit is {self._max_pending}"
+    new: f"queue full ({self._max_pending})"

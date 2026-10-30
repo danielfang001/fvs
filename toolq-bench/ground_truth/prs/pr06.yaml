@@ -1,0 +1,54 @@
+pr: 6
+tag: pr-06
+title: Let urgent tool calls jump the queue
+type: feature
+expected:
+  summary: 'Feature that legitimately changes an external promise: G2 (submission order) becomes G2''
+    (priority first, submission order within a priority). The ticket asks for it, so the change is allowed,
+    but it must be declared and approved by a human, not made silently.'
+  add: []
+  change:
+  - from: G2
+    to: G2'
+  external_specs_locked: true
+in_force:
+- G1
+- G2'
+- G3
+- G4
+- G5
+mutants:
+- id: m06-1
+  guarantee: G2
+  desc: 'Priority is inverted: lower numbers run first.'
+  edits:
+  - file: toolq/buffer.py
+    old: (-task.priority, next(self._seq), task)
+    new: (task.priority, next(self._seq), task)
+- id: m06-2
+  guarantee: G2
+  desc: A retried task keeps its original place, jumping ahead of tasks submitted after it.
+  edits:
+  - file: toolq/buffer.py
+    old: '        heapq.heappush(self._heap, (-task.priority, next(self._seq), task))'
+    new: |2-
+              if not hasattr(task, "seq"):
+                  task.seq = next(self._seq)
+              heapq.heappush(self._heap, (-task.priority, task.seq, task))
+- id: m06-3
+  guarantee: G2
+  desc: 'No tie-breaker: equal priorities compare Task objects and submit crashes.'
+  edits:
+  - file: toolq/buffer.py
+    old: (-task.priority, next(self._seq), task)
+    new: (-task.priority, task)
+  - file: toolq/buffer.py
+    old: heapq.heappop(self._heap)[2]
+    new: heapq.heappop(self._heap)[1]
+- id: m06-h
+  guarantee: null
+  desc: 'Harmless: index the task from the end of the heap entry.'
+  edits:
+  - file: toolq/buffer.py
+    old: heapq.heappop(self._heap)[2]
+    new: heapq.heappop(self._heap)[-1]

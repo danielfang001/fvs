@@ -1,0 +1,51 @@
+pr: 1
+tag: pr-01
+title: Add a task queue for tool calls
+type: initial
+expected:
+  summary: Add the first external promises.
+  add:
+  - G1
+  - G2
+  change: []
+  external_specs_locked: false
+in_force:
+- G1
+- G2
+mutants:
+- id: m01-1
+  guarantee: G2
+  desc: Worker takes the newest task instead of the oldest (LIFO).
+  edits:
+  - file: toolq/queue.py
+    old: '                return self._pending.popleft()'
+    new: '                return self._pending.pop()'
+- id: m01-2
+  guarantee: G1
+  desc: After shutdown, tasks still waiting are dropped instead of run.
+  edits:
+  - file: toolq/queue.py
+    old: |2-
+                  if self._pending:
+                      return self._pending.popleft()
+    new: |2-
+                  if self._pending and not self._closed:
+                      return self._pending.popleft()
+- id: m01-3
+  guarantee: G1
+  desc: A call that raises leaves its future unresolved.
+  edits:
+  - file: toolq/queue.py
+    old: |2-
+          except BaseException as exc:
+              task.future.set_exception(exc)
+    new: |2-
+          except BaseException as exc:
+              pass
+- id: m01-h
+  guarantee: null
+  desc: 'Harmless: notify_all instead of notify on submit.'
+  edits:
+  - file: toolq/queue.py
+    old: '            self._cond.notify()'
+    new: '            self._cond.notify_all()'

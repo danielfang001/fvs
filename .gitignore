@@ -1,0 +1,10 @@
+.DS_Store
+.toolchain/
+target/
+__pycache__/
+.pytest_cache/
+*.db
+*.db-*
+/runs/
+/toolq-bench/repo/
+lean/.lake/

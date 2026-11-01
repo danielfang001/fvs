@@ -17,10 +17,19 @@ with such matches set `match.ignoreUnusedAlts`, since in early PRs the `_`
 case may match nothing.
 
 Task ids are assigned by the model: 1, 2, 3, ... in the order `submit` is
-called. Attempts are numbered from 1.
+called. Attempts are numbered from 1. A task "starts" at its first
+`callStarted t 1`; it is "waiting" while accepted but not yet `taken`.
 -/
 
 namespace Toolq
+
+/-- Constructor arguments of `ToolQueue`. A setting left at its default
+(or `max_pending=None`) is absent from the list. -/
+inductive Setting where
+  | workers (n : Nat)                 -- @since 3
+  | batchSize (b : Nat)               -- @since 5
+  | maxPending (n : Nat)              -- @since 8
+  deriving DecidableEq, Repr
 
 /-- Keyword arguments of `submit`. -/
 inductive Opt where
@@ -49,6 +58,7 @@ inductive Outcome where
 
 /-- Caller-visible events. -/
 inductive Ext where
+  | created (settings : List Setting)  -- the queue was constructed; first event of every run
   | submitCalled (t : Nat) (opts : List Opt)
   | accepted (t : Nat)                 -- submit returned a future
   | rejected (t : Nat) (why : Why)     -- submit raised

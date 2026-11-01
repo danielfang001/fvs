@@ -11,9 +11,10 @@ Events come in two tiers:
 - `impl`: implementation events (a worker taking a task). Internal specs use
   these.
 
-What each step emits is decided by the model's `obs` function. `obs` is a
-trusted artifact: a person audits it whenever it is added or changed, because a
-wrong `obs` can make any spec hold.
+What each step emits is decided by the model's `obs` function, and what the
+start of a run emits by `initObs`. Both are trusted: a person audits them
+whenever they are added or changed, because a wrong `obs` can make any spec
+hold.
 -/
 
 namespace Fvs
@@ -30,6 +31,8 @@ structure Model (X I : Type) where
   /-- Configs the model is meant for (e.g. at least one worker). -/
   valid : Config → Bool
   init : Config → State
+  /-- Events emitted when the run starts (e.g. the queue being created). -/
+  initObs : Config → List (Ev X I)
   /-- `none` means the step is not enabled in this state. -/
   step : Config → State → Step → Option State
   /-- Every step that might be enabled. Only used to enumerate runs: a step
@@ -60,7 +63,7 @@ def execFrom (c : M.Config) : M.State → List (Ev X I) → List M.Step → Opti
     | some s' => execFrom c s' (evs ++ M.obs c s st) rest
 
 def exec (c : M.Config) (steps : List M.Step) : Option (M.State × List (Ev X I)) :=
-  M.execFrom c (M.init c) [] steps
+  M.execFrom c (M.init c) (M.initObs c) steps
 
 /-- The events of a run, and whether the run is complete. -/
 def outcome (c : M.Config) (steps : List M.Step) : Option (List (Ev X I) × Bool) :=

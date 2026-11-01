@@ -92,7 +92,12 @@ The engine stores the assumptions as `assumes` edges.
 
 - **Change: specs are written over events, never over a model's state.** That
   is what lets a locked spec be re-proved unchanged on every new model version.
-- Tier 1 `ext`: what a caller can see. External specs may only use these (`Spec.ofExt`).
+- Tier 1 `ext`: what a caller can see. External specs may only use these
+  (`Spec.ofExt`). The first event of every run is `created settings` (the
+  `ToolQueue` constructor arguments), emitted by the model's `initObs`, so
+  external specs can depend on settings like "with one worker". A task
+  "starts" at its first `callStarted t 1`. It is "waiting" while it is
+  accepted but not yet `taken`.
 - Tier 2 `impl`: implementation events (a worker took a task, a task was
   put back). Internal specs such as G3 and G5 use these.
 - The vocabulary (`toolq-bench/interface/Toolq/Events.lean`) and the
@@ -105,9 +110,9 @@ The engine stores the assumptions as `assumes` edges.
   against the complete file. For this to work, a `match` on events must end
   with a `_` case, and such files set `match.ignoreUnusedAlts` because in
   early PRs that case may match nothing.
-- Each model's `obs` function is a trusted artifact: it needs a person's audit
-  when it is added or changed (an `observation` node). A wrong `obs` can make
-  any spec hold.
+- Each model's `obs` and `initObs` functions are trusted artifacts: they need
+  a person's audit when they are added or changed (an `observation` node). A
+  wrong `obs` can make any spec hold.
 
 ### Specs
 
@@ -208,18 +213,35 @@ vocabulary next to the reference specs.
 Also reported: what caught each mutant (re-proof, bounded check, or which gate
 layer).
 
+### Ledger (corrected 2026-11-01)
+
+G2, G2' and G7 each have an external form over `Ext` events and an internal
+form (`G2-int`, `G2'-int`, `G7-int`) over `taken`. The ledger now has 12
+entries.
+- **Mutant labels are unchanged.** A label names a guarantee family, the way
+  the oracle tests do: `test_G2_...` covers both G2 and G2'. The harness
+  reads a label as the version in force at that PR by following
+  `replaced_by` (`Bench::resolve_label`). So `G2` at PR 6 means G2', and `G1`
+  at PR 8 means G1'.
+- **The `-int` entries have no mutants**, so only coverage from reference
+  specs tracks them.
+- `make_stubs.py` regenerates the reference stubs from the ledger and never
+  overwrites a spec someone has written.
+
 ## 6. Open decisions
 
-1. **How to call the model.** Built as recommended: an agent (`claude -p`)
-   with the cache described in `fvs-llm`. Switching to plain HTTP calls would
-   replace only `fvs-llm`.
-2. **Which model.** Recommendation: Sonnet 5.5 for everything, and Haiku 5.5
-   for back-translation (gate layer 3a). The full eval is about 470 PR runs,
-   roughly $1,000 to $2,500.
-3. **Frontend JSON format**: the Spec Graph Explorer's `docs/schema.md` is
-   needed before M1.
-4. **Vocabulary audit**: `Events.lean` and `WF.lean` are drafts and need your
-   audit before the reference specs are written against them.
+Settled:
+- **Model calls**: an agent (`claude -p`) with Opus 5.5 (`claude-opus-5-5`)
+  for every condition and stage. A first real call worked: file tools stayed
+  confined to the workspace, the attempt to read the ledger was blocked and
+  flagged by the audit, and a rerun was served from the cache. Cost per PR
+  run gets measured in M2.
+- **Frontend format**: received; see section 8.
+
+Still open:
+1. **Vocabulary audit.** `Events.lean` (now with `created` and `Setting`) and
+   `WF.lean` are drafts. Reference specs get written only after you approve them.
+2. **Frontend changes** listed in section 8.
 
 ## 7. M0 status
 
@@ -238,3 +260,34 @@ Done, with tests:
   bounded-check command, miss labels.
 
 `fvs` commands: `db-init`, `snapshot`, `repl`, `hygiene`, `reference-status`.
+
+## 8. Frontend format (Spec Graph Explorer)
+
+Source: `spec-graph-explorer/docs/schema.md`. The API (M1) serves
+`{ graph: { nodes, edges, prs, proofHistory }, meta }`, built from one
+engine run's rows.
+
+| frontend | from the engine |
+|---|---|
+| node `id` | the Lean name (stable across PRs) |
+| `kind` | `axiom`, `model`, `lemma`, `spec` (see the `observation` row below) |
+| `status` | axiom → `assumed`; proved model or lemma → `proven`; locked spec → `audited`; proved or bounded spec waiting for review → `pending_audit`; rejected → `blocked` with `blockedReason`. Drafts aren't exported. A superseded spec stays `audited`, with a `checks` entry naming its replacement. |
+| `preservation` | lemmas that relate model v_k to v_(k-1) |
+| `checks` | `#print axioms` output, bounded-check results, example results, in Lean's own wording |
+| `codeRef` | `model_sources` |
+| `doc`, `docProvenance` | need a `doc_provenance` column (added in M1) |
+| edges | all three edge kinds, as "used to prove" |
+| PR `gate` attempts | `gate_log` grouped by attempt; `layer` = first layer that blocked |
+| PR `review` | `reviews` (lines shown, reviewer; `null` while waiting) |
+| `proofHistory` | `proof_history` |
+
+Places where the frontend format doesn't fit, with my recommendation:
+1. **PR `type` has no `refactor`**, but toolq PR 2 is a refactor, and the gate
+   treats refactors differently ("external specs must not change").
+   Recommend adding `refactor` to the frontend.
+2. **No `observation` kind.** Observation functions need their own audit, so
+   they need a spot in the review queue. Recommend adding the kind, with the
+   same statuses as specs. Without that change, they get folded into the
+   model node as a `checks` entry, and their audit doesn't show as pending.
+3. **`proofHistory.result` is only `ok` or `failed`.** A bounded check that
+   passed would show as `ok`, the same as a proof. Recommend adding `bounded`.

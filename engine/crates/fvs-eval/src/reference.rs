@@ -60,9 +60,10 @@ pub fn label(f: &MissFacts) -> Option<MissLabel> {
     }
 }
 
-/// Lean name of a ledger id: `G1'` -> `Reference.G1p`.
+/// Lean name of a ledger id: `G1'` -> `Reference.G1p`, `G2'-int` -> `Reference.G2p_int`
+/// (same rule as `make_stubs.py`).
 pub fn lean_name(guarantee: &str) -> String {
-    format!("Reference.{}", guarantee.replace('\'', "p"))
+    format!("Reference.{}", guarantee.replace('\'', "p").replace('-', "_"))
 }
 
 /// Ledger ids whose reference spec is still `none`.
@@ -144,5 +145,6 @@ mod tests {
     fn names() {
         assert_eq!(lean_name("G1'"), "Reference.G1p");
         assert_eq!(lean_name("G5"), "Reference.G5");
+        assert_eq!(lean_name("G2'-int"), "Reference.G2p_int");
     }
 }

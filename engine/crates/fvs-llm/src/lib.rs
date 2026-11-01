@@ -16,6 +16,9 @@
 
 pub mod audit;
 
+/// Model for every condition (drafting, proving, baselines, back-translation).
+pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
 use anyhow::{bail, Context, Result};
 use fvs_core::Cost;
 use serde::{Deserialize, Serialize};
@@ -132,7 +135,7 @@ impl Runner {
             let start = Instant::now();
             while start.elapsed() < timeout {
                 std::thread::sleep(Duration::from_millis(500));
-                if Command::new("kill").args(["-0", &pid.to_string()]).status().map(|s| !s.success()).unwrap_or(true) {
+                if Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().map(|s| !s.success()).unwrap_or(true) {
                     return false;
                 }
             }

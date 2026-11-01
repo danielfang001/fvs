@@ -6,7 +6,7 @@ open Toolq Fvs
 
 /-- G7 (external, from PR 8). Ledger text:
 
-With max_pending set, submit never blocks: it raises QueueFull exactly when accepting would put more than max_pending tasks in the waiting queue. submit_group accepts all of its calls or none.
+submit and submit_group never block. A submission is rejected as full only when at least max_pending accepted tasks have not yet started. submit_group is all or nothing: if it is rejected, none of its calls ever starts.
 
 STUB: write by hand. `none` means not written yet; the eval harness skips a
 guarantee whose reference spec is `none` and reports it as missing.

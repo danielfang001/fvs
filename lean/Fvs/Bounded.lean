@@ -39,7 +39,7 @@ partial def searchFrom (S : Spec (Ev X I)) (c : M.Config) (fuel : Nat)
         | some s' => searchFrom S c (fuel - 1) s' (evs ++ M.obs c s st) (st :: rev) n
 
 def bounded (S : Spec (Ev X I)) (c : M.Config) (depth : Nat) : BoundedResult M.Step :=
-  let (cex, n) := M.searchFrom S c depth (M.init c) [] [] 0
+  let (cex, n) := M.searchFrom S c depth (M.init c) (M.initObs c) [] 0
   { counterexample := cex, explored := n }
 
 end Model

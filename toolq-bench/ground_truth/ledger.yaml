@@ -23,15 +23,31 @@ G1:
 G2:
   level: external
   introduced: 1
-  text: Tasks are taken from the queue in submission order.
+  text: >-
+    With one worker, tasks make their first attempt in the order they were
+    accepted.
   replaced_by: "G2'"
+  replaced_in: 6
+G2-int:
+  level: internal
+  introduced: 1
+  text: Tasks are taken from the queue in the order they were accepted.
+  replaced_by: "G2'-int"
   replaced_in: 6
 "G2'":
   level: external
   introduced: 6
   text: >-
-    Tasks are taken highest priority first. Within a priority, tasks are taken
-    in the order they entered the queue; a retried task re-enters behind tasks
+    With one worker and batch_size 1, whenever the worker becomes free, the
+    next task to start an attempt is the highest-priority task waiting;
+    among equal priorities, the one that entered the queue earliest. A
+    retried task re-enters behind tasks already waiting at its priority.
+"G2'-int":
+  level: internal
+  introduced: 6
+  text: >-
+    Tasks are taken highest priority first; among equal priorities, in the
+    order they entered the queue. A retried task re-enters behind tasks
     already waiting at its priority.
 G3:
   level: internal
@@ -59,6 +75,14 @@ G7:
   level: external
   introduced: 8
   text: >-
-    With max_pending set, submit never blocks: it raises QueueFull exactly
-    when accepting would put more than max_pending tasks in the waiting queue.
-    submit_group accepts all of its calls or none.
+    submit and submit_group never block. A submission is rejected as full
+    only when at least max_pending accepted tasks have not yet started.
+    submit_group is all or nothing: if it is rejected, none of its calls
+    ever starts.
+G7-int:
+  level: internal
+  introduced: 8
+  text: >-
+    QueueFull is raised exactly when accepting would put more than
+    max_pending tasks in the queue waiting to be taken. Retries of accepted
+    tasks are exempt.

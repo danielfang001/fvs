@@ -72,6 +72,23 @@ pub struct PrTruth {
     pub bug_pair: Option<BugPair>,
 }
 
+/// One entry of `ground_truth/ledger.yaml`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Guarantee {
+    pub level: String,
+    pub introduced: u32,
+    pub text: String,
+    pub replaced_by: Option<String>,
+    pub replaced_in: Option<u32>,
+}
+
+impl Guarantee {
+    /// In force after PR `pr`.
+    pub fn in_force(&self, pr: u32) -> bool {
+        self.introduced <= pr && self.replaced_in.map_or(true, |r| pr < r)
+    }
+}
+
 pub struct Bench {
     pub root: PathBuf,
 }
@@ -89,6 +106,30 @@ impl Bench {
         let p = self.root.join(format!("ground_truth/prs/pr{pr:02}.yaml"));
         let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
         Ok(serde_yaml::from_str(&text)?)
+    }
+
+    /// The ledger, by guarantee id (`G1`, `G2'-int`, ...).
+    pub fn ledger(&self) -> Result<std::collections::BTreeMap<String, Guarantee>> {
+        let p = self.root.join("ground_truth/ledger.yaml");
+        Ok(serde_yaml::from_str(&std::fs::read_to_string(&p)?)?)
+    }
+
+    /// The ledger entry a mutant label means at PR `pr`. Labels name the
+    /// guarantee family the oracle tests use (`G2` also covers G2'), so
+    /// follow `replaced_by` until reaching the version in force.
+    pub fn resolve_label(ledger: &std::collections::BTreeMap<String, Guarantee>, label: &str, pr: u32) -> Result<String> {
+        let mut id = label.to_string();
+        for _ in 0..ledger.len() {
+            let Some(g) = ledger.get(&id) else { bail!("guarantee {id} is not in the ledger") };
+            if g.in_force(pr) {
+                return Ok(id);
+            }
+            match &g.replaced_by {
+                Some(next) if g.replaced_in.is_some_and(|r| r <= pr) => id = next.clone(),
+                _ => bail!("{label} is not in force at PR {pr}"),
+            }
+        }
+        bail!("replaced_by loop at {label}")
     }
 
     pub fn mutant(&self, pr: u32, id: &str) -> Result<Mutant> {
@@ -135,5 +176,28 @@ mod tests {
         }
         assert_eq!((harmful, harmless), (22, 8));
         assert!(b.truth(4).unwrap().bug_pair.is_some());
+    }
+
+    #[test]
+    fn ledger_matches_the_prs() {
+        let b = bench();
+        let l = b.ledger().unwrap();
+        assert_eq!(l.len(), 12);
+        assert_eq!(l["G2'-int"].level, "internal");
+        // Every mutant label resolves to a guarantee in force at its PR.
+        for pr in 1..=b.pr_count() {
+            for m in b.truth(pr).unwrap().mutants {
+                if let Some(g) = m.guarantee {
+                    Bench::resolve_label(&l, &g, pr).unwrap();
+                }
+            }
+        }
+        assert_eq!(Bench::resolve_label(&l, "G2", 6).unwrap(), "G2'");
+        assert_eq!(Bench::resolve_label(&l, "G1", 8).unwrap(), "G1'");
+        assert_eq!(Bench::resolve_label(&l, "G7", 8).unwrap(), "G7");
+        assert!(Bench::resolve_label(&l, "G4", 3).is_err());
+        // Replacements happen where the ledger says.
+        assert!(l["G2"].in_force(5) && !l["G2"].in_force(6) && l["G2'"].in_force(6));
+        assert!(l["G2-int"].in_force(5) && !l["G2-int"].in_force(6) && l["G2'-int"].in_force(6));
     }
 }

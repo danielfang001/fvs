@@ -69,7 +69,7 @@ theorem Model.execFrom_inv {X I} (M : Model X I) (c : M.Config)
 
 theorem Model.satisfies_of_inv {X I} (M : Model X I) (S : Spec (Ev X I))
     (P : M.Config → M.State → List (Ev X I) → Prop)
-    (hinit : ∀ c, M.valid c = true → P c (M.init c) [])
+    (hinit : ∀ c, M.valid c = true → P c (M.init c) (M.initObs c))
     (hstep : ∀ c s evs st s', M.valid c = true → P c s evs → M.step c s st = some s' →
       P c s' (evs ++ M.obs c s st))
     (hspec : ∀ c s evs, M.valid c = true → P c s evs → S.holds evs (M.stuck c s)) :

@@ -124,6 +124,7 @@ def model : Model Ext Impl where
   Step := Step
   valid _ := true
   init := init
+  initObs _ := [.ext (.created [])]
   step := step
   candidates := candidates
   obs := obs

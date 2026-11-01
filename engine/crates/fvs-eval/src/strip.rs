@@ -34,9 +34,11 @@ mod tests {
     fn real_vocabulary_hides_later_features() {
         let src = include_str!("../../../../toolq-bench/interface/Toolq/Events.lean");
         let pr1 = strip_since(src, 1);
-        for word in ["retries", "priority", "group", "full", "requeued"] {
+        for word in ["retries", "priority", "group", "full", "requeued", "workers", "batchSize", "maxPending"] {
             assert!(!pr1.contains(word), "PR 1 copy mentions {word}");
         }
+        assert!(pr1.contains("created"));
+        assert!(strip_since(src, 3).contains("workers") && !strip_since(src, 3).contains("batchSize"));
         assert!(strip_since(src, 7).contains("groupAccepted"));
         assert!(!strip_since(src, 7).contains("full"));
     }

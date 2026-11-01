@@ -44,6 +44,13 @@ enum Cmd {
     },
     /// Which reference specs (held out) are still stubs.
     ReferenceStatus,
+    /// One agent call in a workspace folder (through the cache).
+    Agent {
+        #[arg(long)] workspace: PathBuf,
+        #[arg(long)] prompt: String,
+        #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+        #[arg(long, default_value_t = 1.0)] max_usd: f64,
+    },
 }
 
 fn pool(paths: &Paths, package: PathBuf, header: String) -> ReplPool {
@@ -90,6 +97,23 @@ async fn main() -> Result<()> {
                 }
                 bail!("{} problems", problems.len());
             }
+        }
+        Cmd::Agent { workspace, prompt, model, max_usd } => {
+            let runner = fvs_llm::Runner::new(paths.llm_cache());
+            let req = fvs_llm::AgentReq {
+                log_path: paths.runs().join("agent-logs").join(format!("{}.jsonl", std::process::id())),
+                workspace: workspace.canonicalize()?,
+                prompt,
+                model,
+                resume: None,
+                add_dirs: vec![],
+                allowed_commands: vec![],
+                max_usd,
+                timeout: Duration::from_secs(600),
+                repeat: 0,
+            };
+            let out = runner.run(&req)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");

@@ -266,7 +266,7 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
         };
         let r = fvs_store::graph::ReviewIn { decision: decision.into(), reviewer: reviewer.into(), minutes: Some(minutes), note };
         match fvs_store::graph::review_node(&pool, run, &n.id, &r).await {
-            Ok(()) => println!("  {decision}d ({minutes:.1} min)"),
+            Ok(()) => println!("  {} ({minutes:.1} min)", if decision == "approve" { "approved" } else { "rejected" }),
             Err(e) => println!("  not recorded: {e}"),
         }
     }

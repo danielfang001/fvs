@@ -160,7 +160,11 @@ fn check_model(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     if !(text.contains("-- @obs begin") && text.contains("-- @obs end")) {
         out.push("FAIL the observation function must sit between `-- @obs begin` and `-- @obs end`".into());
     }
-    let errs = pkg.build(&Pkg::module(&f, pkg.dir))?;
+    let mut errs = pkg.build(&Pkg::module(&f, pkg.dir))?;
+    if errs.is_empty() {
+        // The check below imports WF, which the model may not import itself.
+        errs = pkg.build("Toolq.WF")?;
+    }
     if !errs.is_empty() {
         out.extend(errs);
         return Ok(());

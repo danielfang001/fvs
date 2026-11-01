@@ -88,3 +88,19 @@ pub fn feedback(report: &[String]) -> String {
         fails.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command each prompt tells the agent to run must be exactly the one
+    /// `Engine::stage` allows (`<script> <kind>`), or every check is denied.
+    #[test]
+    fn prompts_name_the_allowed_command() {
+        let reqs = vec![("R1".to_string(), "x".to_string())];
+        let c = Ctx { pr: 1, kind: "initial", requirements: &reqs, locked: &[], check: "/x/fvs-check" };
+        assert!(model(&c).contains("`/x/fvs-check model`"));
+        assert!(specs(&c).contains("`/x/fvs-check specs`"));
+        assert!(proofs(&c, &["a".into()]).contains("`/x/fvs-check proofs`"));
+    }
+}

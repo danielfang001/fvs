@@ -394,3 +394,19 @@ the minutes spent.
 **What the agent reads.** `ref/CONVENTIONS.md` (from `lean/docs/`) and
 `ref/Mailbox.lean`, a worked example on a made-up system, so no toolq answer
 is given away.
+
+**M2 status: done (2026-11-01).** PR 1 ran end to end with Opus 5.5 (run
+`full-1` in `runs/m2/`):
+- **Results:** 5 external specs covering R1 to R4 and the hazards, all 5
+  proved, using only the allowed axioms. 3 agent calls, $4.89; each stage
+  passed its check on the first round. Waiting for review: the 5 specs and the
+  observation function.
+- **Frontend:** the graph passes its `validate()`.
+- **Reference specs** (bounded, on the engine's model, complete up to depth
+  14): G2 and G2-int hold. G1 is violated by a false alarm, from a vocabulary
+  gap where shutdown returns can't be paired with their calls. See gap 3 in
+  `ground_truth/mutant_assumptions.md`.
+- **First attempt** (run `full-0`): the prompt named the wrong check command,
+  so the agent couldn't run the check tool. It still produced a model the
+  engine verified (2 proved, 3 bounded), for $7.75. Fixed, and a test now ties
+  the prompt to the allowed command.

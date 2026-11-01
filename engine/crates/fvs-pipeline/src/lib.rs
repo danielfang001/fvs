@@ -259,23 +259,19 @@ impl Engine<'_> {
 
         // 3. Agent stages.
         let ws = workspace::prepare(self.paths, &vis, &rd.join(format!("work/pr{pr:02}")), pr, &tag, base.as_deref())?;
-        let check_cmd = |k: &str| format!("{} {k}", self.paths.root.join("engine/bin/fvs-check").display());
-        let cm = check_cmd("model");
-        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked, check: &cm };
+        // The prompts say `<script> model` etc.; the allowed command is built the same way in `stage`.
+        let script = self.paths.root.join("engine/bin/fvs-check").display().to_string();
+        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked, check: &script };
         let r = self.stage(&ws, pr_run_id, "model", Kind::Model, prompts::model(&c), &mut summary).await?;
         if !failures(&r).is_empty() {
             return self.fail(pr_run_id, &format!("model stage failed: {:?}", failures(&r)), summary).await;
         }
-        let cs = check_cmd("specs");
-        let c = prompts::Ctx { check: &cs, ..c };
         let r = self.stage(&ws, pr_run_id, "specs", Kind::Specs, prompts::specs(&c), &mut summary).await?;
         if failures(&r).iter().any(|l| !l.contains("breaks this draft")) {
             return self.fail(pr_run_id, &format!("specs stage failed: {:?}", failures(&r)), summary).await;
         }
         let drafts = parse_drafts(&r)?;
         summary.drafts = drafts.iter().map(|d| d.name.clone()).collect();
-        let cp = check_cmd("proofs");
-        let c = prompts::Ctx { check: &cp, ..c };
         self.stage(&ws, pr_run_id, "proofs", Kind::Proofs, prompts::proofs(&c, &summary.drafts), &mut summary).await?;
 
         // 4. Into the graph repo; the checks that count.
@@ -462,13 +458,19 @@ example : ¬ Graph.{v}.model.Satisfies Graph.Specs.{name} :=\n  Fvs.Witness.refu
     }
 }
 
-/// The model file's first doc comment (module or declaration), as one sentence.
+/// What the model says about itself: the doc comment on `def model`, or else
+/// the first paragraph of the module doc that isn't a heading.
 fn extract_doc(src: &str) -> Option<String> {
-    let i = src.find("/--").or_else(|| src.find("/-!"))? + 3;
+    let one_line = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(d) = extract_decl(src, "def model ") {
+        if let Some(doc) = between(&d, "/--", "-/") {
+            return Some(one_line(&doc));
+        }
+    }
+    let i = src.find("/-!")? + 3;
     let j = src[i..].find("-/")? + i;
-    let text = src[i..j].trim();
-    let para = text.split("\n\n").find(|p| !p.trim_start().starts_with('#'))?;
-    Some(para.split_whitespace().collect::<Vec<_>>().join(" "))
+    let para = src[i..j].split("\n\n").map(str::trim).find(|p| !p.is_empty() && !p.starts_with('#'))?;
+    Some(one_line(para))
 }
 
 fn parse_drafts(report: &[String]) -> Result<Vec<DraftInfo>> {
@@ -487,6 +489,14 @@ mod tests {
         assert_eq!(t.requirements.len(), 4);
         assert_eq!(t.requirements[0].0, "R1");
         assert!(t.description.starts_with("Our agent currently calls tools inline"));
+    }
+
+    #[test]
+    fn model_doc_prefers_the_model() {
+        let src = "/-!\n# Title\n\nOne worker and callers.\n-/\n/-- run bounds -/\nstructure Config where\n  n : Nat\n";
+        assert_eq!(extract_doc(src).unwrap(), "One worker and callers.");
+        let src2 = format!("{src}\n/-- The queue at PR 1. -/\ndef model : M where\n");
+        assert_eq!(extract_doc(&src2).unwrap(), "The queue at PR 1.");
     }
 
     #[test]

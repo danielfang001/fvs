@@ -81,3 +81,28 @@ reference spec, so a miss on m06-3 would come out as `model_lost_bug` even
 when the model is faithful. **Proposed fix**: label a miss `model_lost_bug`
 only when *every* reference spec in force holds on the mutant model. The
 same applies to m04-2 and m01-3, which also break G1.
+
+## Gap 3: shutdown returns can't be paired with their calls (found by the M2 run)
+
+Found 2026-11-01 by bounded-checking the reference specs on the engine's PR 1
+model (`runs/m2/full-1`). The engine's model lets two threads call `shutdown`,
+which the code allows. Counterexample, 5 steps, correct code:
+
+```
+created [], submitCalled 1 [], accepted 1,
+shutdownCalled false,      -- thread 0: shutdown(wait=False)
+shutdownCalled true,       -- thread 1: shutdown(wait=True)
+shutdownReturned           -- thread 0 returns at once, as it should
+```
+
+G1 (and G1') read the last event as the waiting call returning while task 1
+is unresolved, because `shutdownReturned` doesn't say which call returned.
+So correct code gets a false alarm whenever two shutdowns overlap and one
+doesn't wait.
+
+**Proposed fix** (changes frozen files): give shutdown calls ids, the way
+tasks have them. Use `shutdownCalled (s : Nat) (wait : Bool)` and
+`shutdownReturned (s : Nat)`, with s = 1, 2, ... in call order (the model's
+own count). G1 and G1' then check "when `shutdownReturned s` follows
+`shutdownCalled s true`". `WF` gets the matching rule: each `s` is called at
+most once and returns at most once, after its call.

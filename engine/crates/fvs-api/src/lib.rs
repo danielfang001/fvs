@@ -137,8 +137,8 @@ mod tests {
         let (st, g) = call(&app, "GET", "/graph", None).await;
         assert_eq!(st, StatusCode::OK);
         let nodes = g["graph"]["nodes"].as_array().unwrap();
-        // 9 assumptions available at PR 1 (Future.callbacks and Heapq.order come later), model, observation, 3 specs
-        assert_eq!(nodes.len(), 9 + 2 + 3, "{nodes:#?}");
+        // 10 assumptions available at PR 1 (Future.callbacks and Heapq.order come later), model, observation, 3 specs
+        assert_eq!(nodes.len(), 10 + 2 + 3, "{nodes:#?}");
         assert!(nodes.iter().all(|n| n["id"] != "Heapq.order"));
         let (st, g0) = call(&app, "GET", "/graph?upTo=0", None).await;
         assert_eq!(st, StatusCode::OK);

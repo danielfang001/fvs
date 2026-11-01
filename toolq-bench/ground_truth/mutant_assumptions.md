@@ -1,0 +1,83 @@
+# Mutants: assumptions and expressibility (HELD OUT)
+
+For each mutant: what a faithful model of the mutated code shows, which
+written assumptions that behavior relies on, and whether the frozen vocabulary
+can express it. Checked 2026-11-01 against `interface/assumptions.yaml` (approved),
+`interface/Toolq/Events.lean` and the reference specs.
+
+**Every toolq model relies on** `Lock.atomic`, `Condition.wait`, `Future.atomic`,
+`Count.atomic`, `Thread.join`, `Thread.exception`, `Call.opaque` and
+`Attribute.atomic`. PR 1 to 5 add `Deque.fifo`, PR 6 to 8 add `Heapq.order`,
+and PR 7 to 8 add `Future.callbacks`. The table lists only the assumptions the
+mutated behavior depends on.
+
+"Ref" is the reference spec that a faithful model violates.
+
+| mutant | label | what a faithful model shows | key assumptions | expressible | ref |
+|---|---|---|---|---|---|
+| m01-1 | G2 | worker takes the newest task (`pop`) | Deque.fifo | yes | G2, G2-int |
+| m01-2 | G1 | after shutdown the worker returns `None` with tasks still pending; they are never resolved | Lock.atomic, Deque.fifo | yes | G1 (complete run) |
+| m01-3 | G1 | a call that raises leaves its future unresolved (`callEnded` with no `resolved`) | Call.opaque, Future.atomic | yes | G1 (complete run) |
+| m01-h | none | `notify_all` instead of `notify` on submit; with one worker, the same runs | Condition.wait | yes | none |
+| m02-1 | G1 | `close` doesn't notify, so an idle worker never wakes and `shutdown(wait=True)` never returns | Condition.wait (needs the revised rule), Thread.join | yes | G1 (complete run) |
+| m02-2 | G1 | `put` accepts after shutdown | Lock.atomic | yes | G1 (accepted after shutdownCalled) |
+| m02-3 | G2 | `appendleft` puts new tasks at the front | Deque.fifo (appendleft) | yes | G2, G2-int |
+| m02-h | none | thread name only | none | yes | none |
+| m03-1 | G3 | two workers peek the same task under the lock, sleep, and both run it; only one removes it | Lock.atomic (two stretches), Sleep.yield, Deque.fifo (`d[0]`, `in`, `remove`) | **gap 1** | G3 once gap 1 is fixed |
+| m03-2 | G1 | `num_workers=1` starts no worker, so nothing ever runs | Thread.join | yes | G1 (complete run) |
+| m03-h | none | thread names only | none | yes | none |
+| m04-1 | G5 | k + 2 attempts | Attribute.atomic | yes | G5, G4 |
+| m04-2 | G4 | after the last failed attempt the worker returns without resolving | Call.opaque | yes | G4 (complete run), G1 |
+| m04-3 | G1 | a retry during shutdown goes through `put`, which raises `RuntimeError` in the worker, so the worker dies and the task is lost | Thread.exception, Lock.atomic | yes | G1 (complete run) |
+| m04-h | none | condition operands reordered | none | yes | none |
+| bug pair | G5 | `requeue` before `attempts += 1`: another worker takes the task and reads the old count | Attribute.atomic (`+=` is two steps), Lock.atomic | yes | G5 |
+| m05-1 | G1 | a worker drops the rest of its batch once `closed` is set | Attribute.atomic (`closed` read outside the lock) | yes | G1 (complete run) |
+| m05-2 | G2 | batches taken from the newest end | Deque.fifo | yes | G2, G2-int |
+| m05-h | none | a batch may hold `batch_size + 1` tasks | none | yes | none |
+| m06-1 | G2 → G2' | lower priority numbers run first | Heapq.order | yes | G2', G2'-int (batch size 1) |
+| m06-2 | G2 → G2' | a retried task keeps its first sequence number and jumps ahead | Heapq.order, Attribute.atomic | yes | G2', G2'-int |
+| m06-3 | G2 → G2' | equal priorities make `heappush` compare tasks: the second `submit` raises `TypeError`, the entry stays in the heap, and a later `heappop` can raise in a worker and end it | Heapq.order (TypeError, entry stays), Thread.exception | **gap 2** | G1 once gap 2 is fixed, not G2' |
+| m06-h | none | `[-1]` instead of `[2]` | none | yes | none |
+| m07-1 | G6 | results appended in completion order | Future.callbacks | yes | G6 |
+| m07-2 | G6 | `exc = None`: on a failed call, `fut.result()` raises inside the callback; the exception is swallowed, so the group never resolves | Future.callbacks (swallowed exceptions) | yes | G6 (complete run) |
+| m07-3 | G6 | an empty group is never resolved | Future.callbacks | yes | G6 (complete run) |
+| m07-h | none | slice copy | none | yes | none |
+| m08-1 | G7 | `>=`: a submit that would exactly fill the queue is refused | Lock.atomic | yes | G7 (on a schedule where the tasks waiting haven't started), G7-int |
+| m08-2 | G7 | a group that doesn't fit is partly pushed before `QueueFull` | Lock.atomic | yes | G7 (a call of the rejected group starts), G7-int |
+| m08-3 | G1 → G1' | a retry goes through `put_many` and is refused (full, or shut down); the worker dies and the task is lost | Thread.exception | yes | G1' (an accepted task rejected), G7-int |
+| m08-h | none | message text | none | yes | none |
+
+## Gap 1: m03-1 and `taken`
+
+`Events.lean` says `taken t w` is emitted by "the buffer-lock region where
+worker w removes t". In m03-1 the second worker gets the task without
+removing it: `remove` is skipped because the task is no longer there, but
+`take` returns it anyway. Read literally, that worker never emits `taken`, so
+G3 never sees two holders. The only trace of the bug is a second `started t`
+attempt (which raises `RuntimeError` and ends that worker), and no reference
+spec checks for that.
+
+**Proposed fix** (changes a frozen file): `taken t w` is emitted by "the step
+in which worker w's `take` gets t as the task it will run; in correct code,
+that is the buffer-lock region that removes t". With that, both workers emit
+`taken t`, and G3 is violated.
+
+## Gap 2: m06-3 and `submit` raising something else
+
+`Why` has only `shutDown` (RuntimeError) and `full` (QueueFull). When `submit`
+raises `TypeError` from `heappush`, the lock step has no event to emit: the
+call raised, so `accepted t` would be wrong, and no `rejected t why` fits.
+Leaving the event out makes the run look like a submit that never returned.
+
+**Proposed fix** (changes a frozen file): add `Why.other`: "submit raised an
+exception other than RuntimeError or QueueFull". It has no `@since`, because
+any version could do this. Then G1 and G1' catch m06-3: a rejection with no
+shutdown before it, or a reason other than shut down or full.
+
+**Labeling consequence.** m06-3 is labeled G2 (G2' at PR 6), but no faithful
+model violates G2': no task starts out of order, the queue just breaks.
+Miss labeling (section 5 of DESIGN.md) uses the labeled guarantee's
+reference spec, so a miss on m06-3 would come out as `model_lost_bug` even
+when the model is faithful. **Proposed fix**: label a miss `model_lost_bug`
+only when *every* reference spec in force holds on the mutant model. The
+same applies to m04-2 and m01-3, which also break G1.

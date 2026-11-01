@@ -45,6 +45,8 @@ pub struct AgentReq {
     pub add_dirs: Vec<PathBuf>,
     /// Exact shell commands the agent may run (e.g. the check tool).
     pub allowed_commands: Vec<String>,
+    /// Environment for the agent's process (inherited by the check tool).
+    pub env: Vec<(String, String)>,
     pub max_usd: f64,
     pub timeout: Duration,
     pub repeat: u32,
@@ -124,6 +126,7 @@ impl Runner {
         if let Some(s) = &req.resume {
             cmd.args(["--resume", s]);
         }
+        cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(d) = req.log_path.parent() {
             std::fs::create_dir_all(d)?;
@@ -319,6 +322,7 @@ echo '{"type":"result","is_error":false,"result":"done","num_turns":2,"total_cos
             resume: None,
             add_dirs: vec![],
             allowed_commands: vec![],
+            env: vec![],
             max_usd: 1.0,
             timeout: Duration::from_secs(30),
             repeat,

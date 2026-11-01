@@ -1,0 +1,497 @@
+//! One PR through the engine (M2: no gate yet).
+//!
+//! 1. The harness builds the PR's snapshot; the engine only sees it through `Visible`.
+//! 2. Ingest the ticket; seed the assumptions this PR can see.
+//! 3. Agent stages, each in the PR's workspace with the check tool: model,
+//!    specs and examples, proofs. After each, the engine runs the check
+//!    itself and gives the agent the failures, up to `rounds` times.
+//! 4. Copy the files into the run's graph repo and run every check again
+//!    there. Those results are the ones that count.
+//! 5. Drafts without a proof get the bounded check; a counterexample is
+//!    replayed by the kernel and recorded as a finding.
+//! 6. Admit: nodes, edges, proof records, gate attempt, review summary; commit
+//!    and tag the graph repo.
+
+pub mod check;
+pub mod prompts;
+pub mod workspace;
+
+use anyhow::{bail, Context, Result};
+use check::{failures, Kind, Pkg};
+use fvs_core::{Paths, Visible};
+use fvs_eval::{snapshot, Bench, Variant};
+use fvs_llm::{AgentOut, AgentReq, Runner};
+use fvs_store::graph::{self, Check, EdgeKind, NewNode, NewPr, ProofRecord, Status};
+use fvs_store::Pool;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct RunCfg {
+    pub eval: String,
+    pub run: String,
+    pub condition: String,
+    pub model: String,
+    pub repeat: u32,
+    pub max_usd_per_call: f64,
+    pub call_timeout: Duration,
+    /// Feedback rounds after the first attempt of a stage.
+    pub rounds: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct PrSummary {
+    pub pr_run_id: i64,
+    pub drafts: Vec<String>,
+    pub proved: Vec<String>,
+    pub bounded: Vec<String>,
+    pub counterexamples: Vec<String>,
+    pub usd: f64,
+    pub calls: u32,
+    pub notes: Vec<String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct DraftInfo {
+    pub name: String,
+    pub level: String,
+    pub covers: Vec<String>,
+    pub doc: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct MetaInfo {
+    files: Vec<String>,
+    commit: String,
+    steps: serde_json::Value,
+    assumptions: Vec<String>,
+}
+
+pub struct Ticket {
+    pub title: String,
+    pub description: String,
+    pub requirements: Vec<(String, String)>,
+}
+
+/// `# #1 Title`, a description, then `- R1. text` lines.
+pub fn parse_ticket(text: &str) -> Ticket {
+    let mut title = String::new();
+    let mut desc = vec![];
+    let mut reqs = vec![];
+    let re = regex::Regex::new(r"^- (R\d+)\.\s*(.*)$").unwrap();
+    let mut in_desc = true;
+    for line in text.lines() {
+        if let Some(t) = line.strip_prefix("# ") {
+            title = t.trim_start_matches(|c: char| c == '#' || c.is_ascii_digit()).trim().to_string();
+        } else if line.starts_with("**Requirements") {
+            in_desc = false;
+        } else if let Some(c) = re.captures(line) {
+            reqs.push((c[1].to_string(), c[2].trim().to_string()));
+        } else if let Some((_, last)) = reqs.last_mut().filter(|_| line.starts_with("  ")) {
+            last.push(' ');
+            last.push_str(line.trim());
+        } else if in_desc && !line.trim().is_empty() {
+            desc.push(line.trim().to_string());
+        }
+    }
+    Ticket { title, description: desc.join(" "), requirements: reqs }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let o = Command::new("git").current_dir(dir).args(args).output()?;
+    if !o.status.success() {
+        bail!("git {args:?} in {}: {}", dir.display(), String::from_utf8_lossy(&o.stderr));
+    }
+    Ok(String::from_utf8(o.stdout)?)
+}
+
+/// The doc comment and body of the top-level declaration whose line contains `start`.
+pub fn extract_decl(src: &str, start: &str) -> Option<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let i = lines.iter().position(|l| l.contains(start))?;
+    let mut a = i;
+    if a > 0 && lines[a - 1].trim_end().ends_with("-/") {
+        a -= 1;
+        while a > 0 && !lines[a].trim_start().starts_with("/--") {
+            a -= 1;
+        }
+    }
+    let top = ["def ", "theorem ", "structure ", "inductive ", "abbrev ", "instance ", "/--", "/-!", "namespace ", "end ", "-- @obs", "open ", "#"];
+    let mut b = i + 1;
+    while b < lines.len() && !top.iter().any(|t| lines[b].starts_with(t)) {
+        b += 1;
+    }
+    Some(lines[a..b].join("\n").trim_end().to_string())
+}
+
+fn between(src: &str, a: &str, b: &str) -> Option<String> {
+    let i = src.find(a)? + a.len();
+    let j = src[i..].find(b)? + i;
+    Some(src[i..j].trim().to_string())
+}
+
+pub struct Engine<'a> {
+    pub paths: &'a Paths,
+    pub pool: &'a Pool,
+    pub cfg: RunCfg,
+    pub runner: Runner,
+}
+
+impl Engine<'_> {
+    fn run_dir(&self) -> PathBuf {
+        self.paths.run_dir(&self.cfg.eval, &self.cfg.run)
+    }
+
+    async fn log_call(&self, pr_run_id: i64, stage: &str, out: &AgentOut, log: &Path) -> Result<()> {
+        let c = graph::LlmCall {
+            stage: stage.into(),
+            model: self.cfg.model.clone(),
+            cache_key: out.cache_key.clone(),
+            cache_hit: out.cache_hit,
+            input_tokens: out.cost.input_tokens,
+            output_tokens: out.cost.output_tokens,
+            cache_read_tokens: out.cost.cache_read_tokens,
+            cache_write_tokens: out.cost.cache_write_tokens,
+            usd: out.cost.usd,
+            wall_seconds: out.cost.wall_seconds,
+            log_path: log.display().to_string(),
+            audit: serde_json::to_string(&out.audit)?,
+        };
+        graph::add_llm_call(self.pool, &self.cfg.run, Some(pr_run_id), &c).await
+    }
+
+    /// One agent stage with feedback rounds. Returns the engine's own final report.
+    async fn stage(&self, ws: &workspace::Workspace, pr_run_id: i64, name: &str, kind: Kind, prompt: String, summary: &mut PrSummary) -> Result<Vec<String>> {
+        let check_cmd = format!("{} {}", self.paths.root.join("engine/bin/fvs-check").display(), name);
+        let logs = self.run_dir().join(format!("logs/pr{:02}", ws.pr));
+        let mut session: Option<String> = None;
+        let mut prompt = prompt;
+        for round in 0..=self.cfg.rounds {
+            let log = logs.join(format!("{name}-{round}.jsonl"));
+            let req = AgentReq {
+                workspace: ws.dir.clone(),
+                prompt: prompt.clone(),
+                model: self.cfg.model.clone(),
+                resume: session.clone(),
+                add_dirs: vec![],
+                allowed_commands: vec![check_cmd.clone()],
+                env: vec![
+                    ("FVS_ROOT".into(), self.paths.root.display().to_string()),
+                    ("FVS_WS".into(), ws.dir.display().to_string()),
+                    ("FVS_PR".into(), ws.pr.to_string()),
+                ],
+                max_usd: self.cfg.max_usd_per_call,
+                timeout: self.cfg.call_timeout,
+                repeat: self.cfg.repeat,
+                log_path: log.clone(),
+            };
+            let out = self.runner.run(&req)?;
+            self.log_call(pr_run_id, name, &out, &log).await?;
+            summary.calls += 1;
+            if !out.cache_hit {
+                summary.usd += out.cost.usd;
+            }
+            if !out.audit.clean() {
+                summary.notes.push(format!("{name} round {round}: audit {:?}", out.audit));
+            }
+            let report = check::run(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr }, kind)?;
+            std::fs::write(logs.join(format!("{name}-{round}.report.txt")), report.join("\n"))?;
+            let fails = failures(&report);
+            // In the specs stage, a draft the model breaks is a finding, not a failure to fix.
+            let blocking: Vec<&&String> = fails.iter().filter(|l| !(kind == Kind::Specs && l.contains("breaks this draft"))).collect();
+            if blocking.is_empty() || round == self.cfg.rounds {
+                summary.notes.push(format!("{name}: {} after {} round(s); agent said: {}", if blocking.is_empty() { "passed" } else { "still failing" }, round + 1, out.result_text.chars().take(600).collect::<String>()));
+                return Ok(report);
+            }
+            session = Some(out.session_id.clone());
+            prompt = prompts::feedback(&report);
+        }
+        unreachable!()
+    }
+
+    pub async fn run_pr(&self, bench: &Bench, pr: u32, variant: &Variant) -> Result<PrSummary> {
+        let mut summary = PrSummary::default();
+        let rd = self.run_dir();
+        let (snap, gdir) = (rd.join("snapshot"), rd.join("graph"));
+
+        // 1. Harness side: the snapshot.
+        let full = self.paths.runs().join("bench-repo");
+        snapshot::ensure_full_repo(bench, &full)?;
+        snapshot::build(bench, &full, pr, variant, &snap)?;
+        let (tag, base) = snapshot::tags_for(pr, variant)?;
+
+        // Run row and graph repo.
+        if !graph::run_exists(self.pool, &self.cfg.run).await? {
+            let config = serde_json::json!({ "model": self.cfg.model, "max_usd_per_call": self.cfg.max_usd_per_call, "rounds": self.cfg.rounds, "gate": "none (M2)" });
+            let commit = git(&self.paths.root, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+            graph::add_run(self.pool, &self.cfg.run, &self.cfg.condition, self.cfg.repeat, commit.trim(), &config.to_string()).await?;
+        }
+        if !gdir.join(".git").is_dir() {
+            std::fs::create_dir_all(&gdir)?;
+            git(&gdir, &["init", "-q", "-b", "main"])?;
+            std::fs::write(gdir.join(".gitignore"), ".lake/\n.fvs/\nlake-manifest.json\n")?;
+        }
+        check::write_lakefile(&gdir, self.paths, &snap.join("interface"))?;
+        let vis = Visible::new(&snap, &gdir)?;
+
+        // 2. Ingest.
+        let ticket = parse_ticket(&vis.read_to_string(Path::new(&format!("tickets/pr{pr:02}.md")))?);
+        let kind = if base.is_none() { "initial" } else { "feature" }; // M3 classifies refactor / optimization / feature
+        let pr_run_id = graph::add_pr(self.pool, &self.cfg.run, &NewPr {
+            pr,
+            tag: tag.clone(),
+            base_tag: base.clone(),
+            variant: variant.as_str().into(),
+            kind: kind.into(),
+            title: ticket.title.clone(),
+            description: ticket.description.clone(),
+        })
+        .await?;
+        summary.pr_run_id = pr_run_id;
+        for (id, t) in &ticket.requirements {
+            graph::add_requirement(self.pool, pr_run_id, id, t).await?;
+        }
+        let assumptions: Vec<graph::Assumption> = serde_yaml::from_str(&vis.read_to_string(Path::new("interface/assumptions.yaml"))?)?;
+        graph::seed_assumptions(self.pool, &self.cfg.run, &assumptions, pr).await?;
+        let locked = graph::locked_specs(self.pool, &self.cfg.run).await?;
+
+        // 3. Agent stages.
+        let ws = workspace::prepare(self.paths, &vis, &rd.join(format!("work/pr{pr:02}")), pr, &tag, base.as_deref())?;
+        let check_cmd = |k: &str| format!("{} {k}", self.paths.root.join("engine/bin/fvs-check").display());
+        let cm = check_cmd("model");
+        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked, check: &cm };
+        let r = self.stage(&ws, pr_run_id, "model", Kind::Model, prompts::model(&c), &mut summary).await?;
+        if !failures(&r).is_empty() {
+            return self.fail(pr_run_id, &format!("model stage failed: {:?}", failures(&r)), summary).await;
+        }
+        let cs = check_cmd("specs");
+        let c = prompts::Ctx { check: &cs, ..c };
+        let r = self.stage(&ws, pr_run_id, "specs", Kind::Specs, prompts::specs(&c), &mut summary).await?;
+        if failures(&r).iter().any(|l| !l.contains("breaks this draft")) {
+            return self.fail(pr_run_id, &format!("specs stage failed: {:?}", failures(&r)), summary).await;
+        }
+        let drafts = parse_drafts(&r)?;
+        summary.drafts = drafts.iter().map(|d| d.name.clone()).collect();
+        let cp = check_cmd("proofs");
+        let c = prompts::Ctx { check: &cp, ..c };
+        self.stage(&ws, pr_run_id, "proofs", Kind::Proofs, prompts::proofs(&c, &summary.drafts), &mut summary).await?;
+
+        // 4. Into the graph repo; the checks that count.
+        workspace::collect(&ws, &vis)?;
+        let pkg = Pkg { paths: self.paths, dir: &gdir, pr };
+        let model_report = check::run(&pkg, Kind::Model)?;
+        let specs_report = check::run(&pkg, Kind::Specs)?;
+        if !failures(&model_report).is_empty() || failures(&specs_report).iter().any(|l| !l.contains("breaks this draft")) {
+            return self.fail(pr_run_id, "the graph repo copy fails its checks", summary).await;
+        }
+        let proofs_report = if pkg.proofs_file().is_file() { check::run(&pkg, Kind::Proofs)? } else { vec![] };
+        let v = pkg.v();
+        let proved: Vec<String> = drafts
+            .iter()
+            .filter(|d| proofs_report.iter().any(|l| l.starts_with("ok") && l.contains(&format!("'Graph.Proofs.{}_{v}'", d.name))))
+            .map(|d| d.name.clone())
+            .collect();
+
+        // 5. Bounded checks and kernel-replayed counterexamples for the rest.
+        let mut cex_of: std::collections::HashMap<String, String> = Default::default();
+        let mut bound_of: std::collections::HashMap<String, String> = Default::default();
+        for d in drafts.iter().filter(|d| !proved.contains(&d.name)) {
+            let lines: Vec<&String> = specs_report.iter().filter(|l| l.contains(&format!("bounded run: {} |", d.name)) || l.contains(&format!("bounded runs: {} |", d.name))).collect();
+            if let Some(bad) = lines.iter().find(|l| l.starts_with("FAIL")) {
+                let confirmed = self.replay(&pkg, &d.name, bad)?;
+                cex_of.insert(d.name.clone(), format!("{}{}", if confirmed { "kernel-checked " } else { "NOT kernel-confirmed " }, bad));
+            } else {
+                bound_of.insert(d.name.clone(), lines.iter().map(|l| l.split("bounded runs: ").nth(1).unwrap_or("").to_string()).collect::<Vec<_>>().join("; "));
+            }
+        }
+        summary.proved = proved.clone();
+        summary.bounded = bound_of.keys().cloned().collect();
+        summary.counterexamples = cex_of.keys().cloned().collect();
+
+        // 6. Admit.
+        self.admit(&pkg, pr_run_id, &tag, &drafts, &proved, &bound_of, &cex_of, &proofs_report, &specs_report, &model_report).await?;
+        git(&gdir, &["add", "-A"])?;
+        git(&gdir, &["-c", "user.name=fvs", "-c", "user.email=fvs@localhost", "commit", "-q", "-m", &format!("PR {pr} ({})", variant.as_str())])?;
+        git(&gdir, &["tag", "-f", &format!("pr-{pr:02}")])?;
+        let head = git(&gdir, &["rev-parse", "--short", "HEAD"])?;
+        graph::set_pr_status(self.pool, pr_run_id, "admitted", Some(head.trim())).await?;
+        Ok(summary)
+    }
+
+    async fn fail(&self, pr_run_id: i64, why: &str, mut summary: PrSummary) -> Result<PrSummary> {
+        // Not a gate layer (M2 has none): the engine's own checks failed.
+        graph::add_gate_attempt(self.pool, pr_run_id, 1, "blocked", Some((1, "engine checks")), why).await?;
+        graph::set_pr_state(self.pool, pr_run_id, "closed").await?;
+        graph::set_pr_status(self.pool, pr_run_id, "failed", None).await?;
+        summary.notes.push(why.to_string());
+        Ok(summary)
+    }
+
+    /// Replay a bounded counterexample in the kernel (`Witness.refutes ... (by decide)`).
+    fn replay(&self, pkg: &Pkg, name: &str, line: &str) -> Result<bool> {
+        let re = regex::Regex::new(r"\| (\{.*?\}) \| cex \(some (\[.*?\])\) \|").unwrap();
+        let Some(c) = re.captures(line) else { return Ok(false) };
+        let (v, k) = (pkg.v(), pkg.prk());
+        let src = format!(
+            "import Graph.Specs.{k}\nimport Graph.{v}\nset_option maxRecDepth 100000\nset_option maxHeartbeats 4000000\n\
+example : ¬ Graph.{v}.model.Satisfies Graph.Specs.{name} :=\n  Fvs.Witness.refutes _ _ ({cfg} : Graph.{v}.Config) {steps} (by decide)\n",
+            cfg = &c[1],
+            steps = &c[2],
+        );
+        let (ok, text) = pkg.eval(&format!("Cex_{name}"), &src, Duration::from_secs(900))?;
+        Ok(ok && !text.contains("error"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn admit(
+        &self,
+        pkg: &Pkg<'_>,
+        pr_run_id: i64,
+        tag: &str,
+        drafts: &[DraftInfo],
+        proved: &[String],
+        bound_of: &std::collections::HashMap<String, String>,
+        cex_of: &std::collections::HashMap<String, String>,
+        proofs_report: &[String],
+        specs_report: &[String],
+        model_report: &[String],
+    ) -> Result<()> {
+        let (run, pool, pr) = (&self.cfg.run, self.pool, pkg.pr);
+        let (v, k) = (pkg.v(), pkg.prk());
+        let model_src = std::fs::read_to_string(pkg.model_file())?;
+        let specs_src = std::fs::read_to_string(pkg.specs_file())?;
+        let meta: MetaInfo = model_report
+            .iter()
+            .find_map(|l| l.strip_prefix("info modelMeta "))
+            .map(serde_json::from_str)
+            .transpose()?
+            .context("no modelMeta in the model report")?;
+
+        // Model and its observation function
+        let model_key = format!("Graph.{v}.model");
+        let mut m = NewNode::new(&model_key, graph::Kind::Model, &[extract_decl(&model_src, "structure State"), extract_decl(&model_src, "inductive Step")].into_iter().flatten().collect::<Vec<_>>().join("\n\n"));
+        m.label = format!("Model v{pr}");
+        m.doc = extract_doc(&model_src).unwrap_or_else(|| format!("Model of {} at {}.", meta.files.join(", "), meta.commit));
+        m.status = Status::Proved;
+        m.introduced_pr = Some(pr);
+        m.pr_run_id = Some(pr_run_id);
+        m.lean_name = Some(model_key.clone());
+        m.file = Some(format!("Graph/{v}.lean"));
+        m.checks = vec![Check { kind: "ok".into(), text: "type-checks".into() }];
+        m.checks.extend(model_report.iter().filter(|l| l.starts_with("ok WF")).map(|l| Check { kind: "ok".into(), text: l.trim_start_matches("ok ").into() }));
+        m.checks.push(Check { kind: "info".into(), text: format!("Describes {} at {}. Not proven to match the code.", meta.files.join(", "), meta.commit) });
+        graph::add_node(pool, run, &m).await?;
+        for f in &meta.files {
+            graph::add_model_source(pool, run, &model_key, f, tag, &meta.steps.to_string()).await?;
+        }
+        for a in &meta.assumptions {
+            // An assumption id the model names but the graph doesn't have is an error in the model's meta.
+            graph::add_edge(pool, run, a, &model_key, EdgeKind::Assumes).await.with_context(|| format!("modelMeta names assumption {a}"))?;
+            graph::add_reuse(pool, run, pr_run_id, a).await?;
+        }
+        let obs_key = format!("Graph.{v}.obs");
+        let mut o = NewNode::new(&obs_key, graph::Kind::Observation, &between(&model_src, "-- @obs begin", "-- @obs end").unwrap_or_default());
+        o.label = format!("Observation v{pr}");
+        o.doc = format!("Which events each step of model v{pr} emits.");
+        o.status = Status::Draft;
+        o.introduced_pr = Some(pr);
+        o.pr_run_id = Some(pr_run_id);
+        o.checks = vec![Check { kind: "pending".into(), text: "Waiting for a person's audit.".into() }];
+        graph::add_node(pool, run, &o).await?;
+        graph::add_edge(pool, run, &model_key, &obs_key, EdgeKind::Observes).await?;
+
+        // Specs
+        let mut lines_shown = 0usize;
+        for d in drafts {
+            let key = format!("Graph.Specs.{}", d.name);
+            let stmt = extract_decl(&specs_src, &format!("def {} ", d.name)).unwrap_or_default();
+            lines_shown += stmt.lines().count();
+            let mut s = NewNode::new(&key, graph::Kind::Spec, &stmt);
+            s.label = d.name.clone();
+            s.level = Some(d.level.clone());
+            s.doc = d.doc.clone();
+            s.introduced_pr = Some(pr);
+            s.pr_run_id = Some(pr_run_id);
+            s.lean_name = Some(key.clone());
+            s.file = Some(format!("Graph/Specs/{k}.lean"));
+            let examples = specs_report.iter().filter(|l| l.starts_with(&format!("ok example {} [", d.name))).count();
+            s.checks = vec![Check { kind: "info".into(), text: format!("Covers {}.", d.covers.join(", ")) }];
+            s.checks.push(Check { kind: "ok".into(), text: format!("{examples} examples behave as expected.") });
+            let (status, result, bound) = if proved.contains(&d.name) {
+                let l = proofs_report.iter().find(|l| l.contains(&format!("'Graph.Proofs.{}_{v}'", d.name))).cloned().unwrap_or_default();
+                s.checks.push(Check { kind: "ok".into(), text: l.trim_start_matches("ok ").into() });
+                s.evidence = Some("proof".into());
+                (Status::Proved, "proved", None)
+            } else if let Some(c) = cex_of.get(&d.name) {
+                s.checks.push(Check { kind: "failed".into(), text: c.clone() });
+                s.blocked_reason = Some("The model breaks it on a bounded run (code bug or spec too strong; decided at review).".into());
+                s.evidence = Some("none".into());
+                (Status::Rejected, "counterexample", None)
+            } else {
+                let b = bound_of.get(&d.name).cloned().unwrap_or_default();
+                s.checks.push(Check { kind: "info".into(), text: format!("Bounded check only, not proved: {b}") });
+                s.evidence = Some("bounded".into());
+                (Status::Bounded, "bounded_ok", Some(b))
+            };
+            s.status = status;
+            graph::add_node(pool, run, &s).await?;
+            if status != Status::Rejected {
+                graph::add_edge(pool, run, &model_key, &key, EdgeKind::Proves).await?;
+                graph::add_edge(pool, run, &obs_key, &key, EdgeKind::Proves).await?;
+            }
+            graph::add_proof(pool, run, pr_run_id, &ProofRecord {
+                spec: key.clone(),
+                model: model_key.clone(),
+                result: result.into(),
+                bound: bound.filter(|b| !b.is_empty()).or_else(|| (result == "bounded_ok").then(|| "see checks".to_string())),
+                trace: cex_of.get(&d.name).cloned(),
+                lean_seconds: None,
+            })
+            .await?;
+            if let Some(c) = cex_of.get(&d.name) {
+                graph::add_finding(pool, run, pr_run_id, &key, c).await?;
+            }
+        }
+        graph::add_gate_attempt(pool, pr_run_id, 1, "passed", None, "No gate yet (M2): the model, drafts, examples and proofs passed their checks.").await?;
+        let waiting = drafts.iter().filter(|d| !cex_of.contains_key(&d.name)).count();
+        graph::set_pr_review(pool, pr_run_id, None, &format!("{waiting} new specs and the observation function wait for review."), lines_shown as u32).await?;
+        graph::set_pr_state(pool, pr_run_id, "merged").await?;
+        Ok(())
+    }
+}
+
+/// The model file's first doc comment (module or declaration), as one sentence.
+fn extract_doc(src: &str) -> Option<String> {
+    let i = src.find("/--").or_else(|| src.find("/-!"))? + 3;
+    let j = src[i..].find("-/")? + i;
+    let text = src[i..j].trim();
+    let para = text.split("\n\n").find(|p| !p.trim_start().starts_with('#'))?;
+    Some(para.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn parse_drafts(report: &[String]) -> Result<Vec<DraftInfo>> {
+    let line = report.iter().find_map(|l| l.strip_prefix("info drafts ")).context("no drafts in the specs report")?;
+    Ok(serde_json::from_str(line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tickets() {
+        let t = parse_ticket(include_str!("../../../../toolq-bench/tickets/pr01.md"));
+        assert_eq!(t.title, "Add a task queue for tool calls");
+        assert_eq!(t.requirements.len(), 4);
+        assert_eq!(t.requirements[0].0, "R1");
+        assert!(t.description.starts_with("Our agent currently calls tools inline"));
+    }
+
+    #[test]
+    fn extracts_declarations() {
+        let src = "namespace X\n\n/-- Doc of a. -/\ndef a : Nat :=\n  1\n\ndef b := 2\n";
+        assert_eq!(extract_decl(src, "def a").unwrap(), "/-- Doc of a. -/\ndef a : Nat :=\n  1");
+    }
+}

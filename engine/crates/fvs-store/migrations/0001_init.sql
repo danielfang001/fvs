@@ -143,7 +143,7 @@ CREATE TABLE reviews (
 CREATE TABLE findings (
   id        INTEGER PRIMARY KEY,
   pr_run_id INTEGER NOT NULL REFERENCES pr_runs(id),
-  kind      TEXT NOT NULL CHECK (kind IN ('code_bug', 'spec_too_strong')),
+  kind      TEXT NOT NULL CHECK (kind IN ('code_bug', 'spec_too_strong', 'undecided')),  -- undecided until review
   spec_id   INTEGER REFERENCES nodes(id),
   trace     TEXT NOT NULL
 );

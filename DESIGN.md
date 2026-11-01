@@ -26,8 +26,9 @@ fvs/
       fvs-llm                agent runner, cache, cost accounting, transcript audit
       fvs-eval               snapshots, mutants, reference-spec harness (only crate that reads ground_truth/)
       fvs-api                HTTP API in the frontend's format (axum)
+      fvs-pipeline           one PR through the engine: workspace, agent stages, check tool, admission
       fvs-cli                `fvs` command
-      (later) fvs-pipeline, fvs-gate
+      (later) fvs-gate
   .toolchain/repl/           leanprover-community/repl, built for Lean 4.34.1 (not in git)
   runs/                      not in git
     bench-repo/              toolq history built by scripts/build_repo.py
@@ -355,3 +356,41 @@ Places where the frontend format doesn't fit, with my recommendation:
    model node as a `checks` entry, and their audit doesn't show as pending.
 3. **`proofHistory.result` is only `ok` or `failed`.** A bounded check that
    passed would show as `ok`, the same as a proof. Recommend adding `bounded`.
+
+## 9. M2: one PR end to end (no gate)
+
+`fvs run-pr --eval E --run R --pr N` runs a PR in six steps:
+1. **Snapshot** (harness side), seen only through `Visible`.
+2. **Ingest**: parse the ticket; seed the assumptions this PR can see.
+3. **Three agent stages** in `runs/E/R/work/prNN/`: model, then specs and
+   examples, then proofs. The agent may run exactly
+   `engine/bin/fvs-check model|specs|proofs`. After each stage the engine
+   runs the check itself and sends the failures back, up to `--rounds` times.
+4. **Graph repo**: the files are copied to `runs/E/R/graph/`, and every check
+   runs again there. Only those results count.
+5. **Unproved drafts** get the bounded check (depth 14, 300,000 run prefixes
+   per config). A counterexample is replayed in the kernel
+   (`Witness.refutes … (by decide)`) and recorded as an `undecided` finding.
+6. **Admission**:
+   - nodes (model, observation, specs) and their edges, including `assumes`
+     edges from `modelMeta`;
+   - model sources and proof records;
+   - a gate attempt saying "no gate yet";
+   - the review summary;
+   - a commit in the graph repo, tagged `pr-NN`.
+
+`fvs review --eval E --run R --reviewer NAME` shows each node waiting for
+review, with its statement, doc and checks. It records approve or reject and
+the minutes spent.
+
+**What the check tool reports.**
+- `model`: soundness checks, build, `modelMeta` as JSON, `WF` on bounded runs
+  of every config.
+- `specs`: 3 to 5 drafts; every example (each draft needs a good example that
+  is a run of the model, and a bad example); a bounded check of every draft on
+  the model.
+- `proofs`: build, then `#print axioms` on every theorem.
+
+**What the agent reads.** `ref/CONVENTIONS.md` (from `lean/docs/`) and
+`ref/Mailbox.lean`, a worked example on a made-up system, so no toolq answer
+is given away.

@@ -364,6 +364,62 @@ pub async fn review_node(pool: &Pool, run_id: &str, key: &str, r: &ReviewIn) -> 
     Ok(())
 }
 
+pub async fn run_exists(pool: &Pool, id: &str) -> Result<bool> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE id = ?").bind(id).fetch_one(pool).await?;
+    Ok(n > 0)
+}
+
+/// Locked specs of a run: (label, doc).
+pub async fn locked_specs(pool: &Pool, run_id: &str) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as("SELECT label, doc FROM nodes WHERE run_id = ? AND kind = 'spec' AND status = 'locked' ORDER BY id")
+        .bind(run_id).fetch_all(pool).await?)
+}
+
+/// Engine-side status of a PR run (`pending`, `admitted`, `failed`).
+pub async fn set_pr_status(pool: &Pool, pr_run_id: i64, status: &str, graph_commit: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE pr_runs SET status = ?, graph_commit = COALESCE(?, graph_commit) WHERE id = ?")
+        .bind(status).bind(graph_commit).bind(pr_run_id).execute(pool).await?;
+    Ok(())
+}
+
+/// A counterexample on the model; whether it is a code bug or a spec that is
+/// too strong is decided at review.
+pub async fn add_finding(pool: &Pool, run_id: &str, pr_run_id: i64, spec: &str, trace: &str) -> Result<()> {
+    let id = node_id(pool, run_id, spec).await?;
+    sqlx::query("INSERT INTO findings (pr_run_id, kind, spec_id, trace) VALUES (?, 'undecided', ?, ?)")
+        .bind(pr_run_id).bind(id).bind(trace).execute(pool).await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LlmCall {
+    pub stage: String,
+    pub model: String,
+    pub cache_key: String,
+    pub cache_hit: bool,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub usd: f64,
+    pub wall_seconds: f64,
+    pub log_path: String,
+    pub audit: String,
+}
+
+pub async fn add_llm_call(pool: &Pool, run_id: &str, pr_run_id: Option<i64>, c: &LlmCall) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO llm_calls (run_id, pr_run_id, stage, model, cache_key, cache_hit, input_tokens, output_tokens,
+           cache_read_tokens, cache_write_tokens, usd, wall_seconds, log_path, audit)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(run_id).bind(pr_run_id).bind(&c.stage).bind(&c.model).bind(&c.cache_key).bind(c.cache_hit)
+    .bind(c.input_tokens as i64).bind(c.output_tokens as i64).bind(c.cache_read_tokens as i64).bind(c.cache_write_tokens as i64)
+    .bind(c.usd).bind(c.wall_seconds).bind(&c.log_path).bind(&c.audit)
+    .execute(pool).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

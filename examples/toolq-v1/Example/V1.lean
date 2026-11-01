@@ -67,7 +67,7 @@ def init (_ : Config) : State :=
 
 def step (c : Config) (s : State) : Step → Option State
   | .submit =>
-    if s.next > c.maxSubmits || s.inSubmit.isSome || s.shut != .none then none
+    if s.next > c.maxSubmits || s.inSubmit.isSome || s.shut == .waiting then none
     else some { s with next := s.next + 1, inSubmit := some s.next }
   | .enqueue =>
     match s.inSubmit with
@@ -92,7 +92,7 @@ def step (c : Config) (s : State) : Step → Option State
     | .running t => some { setFut s t .done with worker := .idle }
     | _ => none
   | .cancel t =>
-    if c.cancels && s.inSubmit.isNone && !(s.cancelTried.contains t) && (fut s t).isSome then
+    if c.cancels && s.inSubmit.isNone && s.shut != .waiting && !(s.cancelTried.contains t) && (fut s t).isSome then
       let s' := { s with cancelTried := s.cancelTried ++ [t] }
       if fut s t == some .pending then some (setFut s' t .cancelled) else some s'
     else none

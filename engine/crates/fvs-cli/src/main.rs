@@ -53,6 +53,30 @@ enum Cmd {
         #[arg(long = "up-to")] up_to: Option<u32>,
         #[arg(long)] out: PathBuf,
     },
+    /// The agent's check tool (engine/bin/fvs-check calls this).
+    Check {
+        kind: String,
+        #[arg(long)] ws: PathBuf,
+        #[arg(long)] pr: u32,
+    },
+    /// Run one PR through the engine.
+    RunPr {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] pr: u32,
+        #[arg(long, default_value = "correct")] variant: String,
+        #[arg(long, default_value = "full")] condition: String,
+        #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+        #[arg(long, default_value_t = 10.0)] max_usd: f64,
+        #[arg(long, default_value_t = 2)] rounds: u32,
+        #[arg(long, default_value_t = 0)] repeat: u32,
+    },
+    /// Review new specs and observation functions waiting for a person.
+    Review {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] reviewer: String,
+    },
     /// Serve one run's graph over HTTP for the frontend.
     Serve {
         #[arg(long)] eval: String,
@@ -125,6 +149,7 @@ async fn main() -> Result<()> {
                 resume: None,
                 add_dirs: vec![],
                 allowed_commands: allow,
+                env: vec![],
                 max_usd,
                 timeout: Duration::from_secs(600),
                 repeat: 0,
@@ -132,6 +157,38 @@ async fn main() -> Result<()> {
             let out = runner.run(&req)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
+        Cmd::Check { kind, ws, pr } => {
+            let report = fvs_pipeline::check::run(
+                &fvs_pipeline::check::Pkg { paths: &paths, dir: &ws, pr },
+                fvs_pipeline::check::Kind::parse(&kind)?,
+            )?;
+            for l in &report {
+                println!("{l}");
+            }
+            let n = fvs_pipeline::check::failures(&report).len();
+            println!("{}", if n == 0 { "ALL OK".to_string() } else { format!("{n} FAIL") });
+        }
+        Cmd::RunPr { eval, run, pr, variant, condition, model, max_usd, rounds, repeat } => {
+            let pool = fvs_store::open(&paths.db(&eval)).await?;
+            let engine = fvs_pipeline::Engine {
+                paths: &paths,
+                pool: &pool,
+                runner: fvs_llm::Runner::new(paths.llm_cache()),
+                cfg: fvs_pipeline::RunCfg {
+                    eval, run, condition, model, repeat, rounds,
+                    max_usd_per_call: max_usd,
+                    call_timeout: Duration::from_secs(3600),
+                },
+            };
+            let s = engine.run_pr(&Bench::new(&paths.bench()), pr, &Variant::parse(&variant)).await?;
+            println!("PR {pr}: drafts {:?}", s.drafts);
+            println!("  proved {:?}\n  bounded only {:?}\n  counterexamples {:?}", s.proved, s.bounded, s.counterexamples);
+            println!("  {} model calls, ${:.2}", s.calls, s.usd);
+            for n in &s.notes {
+                println!("  note: {n}");
+            }
+        }
+        Cmd::Review { eval, run, reviewer } => review(&paths, &eval, &run, &reviewer).await?,
         Cmd::ExampleGraph { eval } => {
             let db = paths.db(&eval);
             if db.exists() {
@@ -164,6 +221,53 @@ async fn main() -> Result<()> {
             } else {
                 println!("stubs: {}", missing.join(", "));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Show each node waiting for review (new specs, observation functions) and
+/// record approve / reject with the minutes spent.
+async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let pool = fvs_store::open(&paths.db(eval)).await?;
+    let g = fvs_store::export::graph(&pool, run, None).await?.graph;
+    let waiting: Vec<_> = g.nodes.iter().filter(|n| n.status == "pending_audit").collect();
+    if waiting.is_empty() {
+        println!("Nothing waits for review.");
+        return Ok(());
+    }
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    for (i, n) in waiting.iter().enumerate() {
+        println!("\n[{}/{}] {} ({:?}{}), PR {}", i + 1, waiting.len(), n.id, n.kind,
+            n.level.as_deref().map(|l| format!(", {l}")).unwrap_or_default(), n.added_in_pr.unwrap_or(0));
+        println!("{}\n", n.doc);
+        println!("{}\n", n.lean);
+        for c in &n.checks {
+            println!("  [{}] {}", c.kind, c.text);
+        }
+        let t0 = std::time::Instant::now();
+        print!("approve / reject / skip? [a/r/s] ");
+        std::io::stdout().flush()?;
+        let answer = lines.next().transpose()?.unwrap_or_default();
+        let minutes = t0.elapsed().as_secs_f64() / 60.0;
+        let decision = match answer.trim() {
+            "a" => "approve",
+            "r" => "reject",
+            _ => continue,
+        };
+        let note = if decision == "reject" {
+            print!("why? ");
+            std::io::stdout().flush()?;
+            Some(lines.next().transpose()?.unwrap_or_default())
+        } else {
+            None
+        };
+        let r = fvs_store::graph::ReviewIn { decision: decision.into(), reviewer: reviewer.into(), minutes: Some(minutes), note };
+        match fvs_store::graph::review_node(&pool, run, &n.id, &r).await {
+            Ok(()) => println!("  {decision}d ({minutes:.1} min)"),
+            Err(e) => println!("  not recorded: {e}"),
         }
     }
     Ok(())

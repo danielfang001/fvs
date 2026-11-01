@@ -3,7 +3,7 @@ import Toolq.Events
 /-!
 # Well-formed traces (trusted, human-audited)
 
-STATUS: draft by Claude for audit, revision 2. Not yet approved.
+STATUS: revision 2, approved and frozen 2026-11-01.
 
 The gate decides strengthen vs weaken by proving `new → old` on every trace
 that satisfies `WF`. Every model must also prove that its own traces satisfy

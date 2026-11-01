@@ -53,7 +53,9 @@ def oneTask : List Ext :=
 
 /-! ## G1' -/
 #guard ok G1p (X oneTask) true
-#guard ok G1p (X [.created [], .shutdownCalled true, .submitCalled 1 [], .accepted 1])  -- no longer required to raise
+-- submit after shutdown raises
+#guard !ok G1p (X [.created [], .shutdownCalled true, .submitCalled 1 [], .accepted 1])
+#guard ok G1p (X [.created [], .shutdownCalled true, .submitCalled 1 [], .rejected 1 .shutDown, .shutdownReturned]) true
 #guard ok G1p (X [.created [.maxPending (some 1)], .submitCalled 1 [], .rejected 1 .full])
 #guard !ok G1p (X [.created [], .submitCalled 1 [], .rejected 1 .shutDown])             -- not shut down
 #guard !ok G1p (X [.created [], .submitCalled 1 [], .accepted 1, .rejected 1 .full])     -- a retry rejected
@@ -131,6 +133,8 @@ def group : List Ext :=
 #guard !ok G6 (X (group ++ [.groupResolved 1 [(2, 1), (1, 1)]]))       -- completion order, not call order
 #guard !ok G6 (X (group ++ [.groupResolved 1 [(1, 1), (2, 1)], .groupResolved 1 [(1, 1), (2, 1)]]))
 #guard !ok G6 (X (group ++ [.groupFailed 1 1]))                         -- call 1 didn't fail
+-- each result needs the call's future resolved with that value, not just the call returning
+#guard !ok G6 (X ((group.take 8) ++ [.callEnded 1 1 .ok, .groupResolved 1 [(1, 1), (2, 1)]]))
 #guard !ok G6 (X group) true                                            -- never resolved
 #guard ok G6 (X [.created [], .groupSubmitCalled 1 [] [], .groupResolved 1 [], .groupAccepted 1]) true
 #guard !ok G6 (X [.created [], .groupSubmitCalled 1 [] [], .groupAccepted 1]) true
@@ -145,6 +149,12 @@ def full1 : List Ext := [.created [.maxPending (some 1)], .submitCalled 1 [], .a
 #guard !ok G7 (X [.created [.maxPending (some 1)], .groupSubmitCalled 1 [1, 2] [], .accepted 1, .rejected 2 .full,
                   .groupRejected 1 .full, .started 1, .callStarted 1 1])
 #guard !ok G7 (X [.created [], .submitCalled 1 []]) true                 -- submit never returned
+-- a group of k: rejected only when not-yet-started + k > max_pending
+def waiting (n : Nat) : List Ext := (List.range n).flatMap fun i => [.submitCalled (i + 1) [], .accepted (i + 1)]
+#guard ok G7 (X ([.created [.maxPending (some 4)]] ++ waiting 3 ++
+  [.groupSubmitCalled 1 [4, 5] [], .rejected 4 .full, .rejected 5 .full, .groupRejected 1 .full]))   -- 3 + 2 > 4
+#guard !ok G7 (X ([.created [.maxPending (some 4)]] ++ waiting 2 ++
+  [.groupSubmitCalled 1 [3, 4] [], .rejected 3 .full, .rejected 4 .full, .groupRejected 1 .full]))   -- 2 + 2 = 4
 
 /-! ## G7-int (max_pending = 1) -/
 def q1 : List Event := X full1

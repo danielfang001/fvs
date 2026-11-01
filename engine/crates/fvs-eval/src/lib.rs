@@ -178,6 +178,32 @@ mod tests {
         assert!(b.truth(4).unwrap().bug_pair.is_some());
     }
 
+    /// The reference specs, ledger and vocabulary are frozen (see `ground_truth/reference/FROZEN`).
+    #[test]
+    fn frozen_files_unchanged() {
+        let b = bench();
+        let manifest = std::fs::read_to_string(b.root.join("ground_truth/reference/FROZEN")).unwrap();
+        let mut n = 0;
+        for line in manifest.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let (hash, path) = line.split_once("  ").unwrap();
+            let bytes = std::fs::read(b.root.join(path)).unwrap_or_else(|_| panic!("frozen file {path} is missing"));
+            let got = sha256_hex(&bytes);
+            assert_eq!(got, hash, "frozen file {path} changed");
+            n += 1;
+        }
+        assert!(n >= 17, "manifest lists only {n} files");
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let out = std::process::Command::new("shasum").args(["-a", "256"]).stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()).spawn().and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().unwrap().write_all(bytes)?;
+                c.wait_with_output()
+            }).unwrap();
+        String::from_utf8(out.stdout).unwrap().split_whitespace().next().unwrap().to_string()
+    }
+
     #[test]
     fn ledger_matches_the_prs() {
         let b = bench();

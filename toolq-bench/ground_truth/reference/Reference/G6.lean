@@ -15,7 +15,7 @@ At every point:
 1. A group future has at most one resolution attempt
    (`groupResolved` or `groupFailed`).
 2. `groupResolved g results`: the tasks in `results` are exactly g's calls,
-   in call order, and each (t, n) has `callEnded t n ok` before it.
+   in call order, and each (t, n) has `resolved t (value n)` before it.
 3. `groupFailed g t`: t is a call of g, and t's future already failed (an
    error, or a successful cancel).
 On complete runs:
@@ -36,7 +36,7 @@ def g6Safe (xs : List Ext) : Bool :=
     | .groupResolved g results =>
       !(pre.any (isGroupResolution g)) && match groupCalls xs g with
         | none => false
-        | some calls => results.map (·.1) == calls && results.all fun (t, n) => pre.any (· == .callEnded t n .ok)
+        | some calls => results.map (·.1) == calls && results.all fun (t, n) => pre.any (· == .resolved t (.value n))
     | .groupFailed g t =>
       !(pre.any (isGroupResolution g)) && match groupCalls xs g with
         | none => false

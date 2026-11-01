@@ -3,7 +3,7 @@ import Fvs.Model
 /-!
 # toolq event vocabulary (trusted, human-audited)
 
-STATUS: revision 2 approved 2026-11-01, with fixes A (group calls) and B (fourth rejected call, dead workers).
+STATUS: revision 2, approved and frozen 2026-11-01.
 
 Every model of toolq emits these events, and every spec (the engine's and the
 held-out reference specs) is written over them.

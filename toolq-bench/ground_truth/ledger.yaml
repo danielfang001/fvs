@@ -18,8 +18,9 @@ G1:
   text: >-
     Every accepted task's future is resolved exactly once, unless the caller
     cancels it first. submit rejects a task only when the queue is shut down
-    (RuntimeError) or full (QueueFull). Retries of accepted tasks are never
-    rejected. shutdown(wait=True) returns once every accepted task is resolved.
+    (RuntimeError) or full (QueueFull). Submit after shutdown raises
+    (RuntimeError). Retries of accepted tasks are never rejected.
+    shutdown(wait=True) returns once every accepted task is resolved.
 G2:
   level: external
   introduced: 1
@@ -75,10 +76,10 @@ G7:
   level: external
   introduced: 8
   text: >-
-    submit and submit_group never block. A submission is rejected as full
-    only when at least max_pending accepted tasks have not yet started.
-    submit_group is all or nothing: if it is rejected, none of its calls
-    ever starts.
+    submit and submit_group never block. A submission of k calls (k = 1 for
+    submit) is rejected as full only when the accepted tasks not yet started,
+    plus k, exceed max_pending. submit_group is all or nothing: if it is
+    rejected, none of its calls ever starts.
 G7-int:
   level: internal
   introduced: 8

@@ -7,9 +7,10 @@ open Toolq Fvs
 
 /-- G7 (external, from PR 8). Ledger text:
 
-submit and submit_group never block. A submission is rejected as full only
-when at least max_pending accepted tasks have not yet started. submit_group
-is all or nothing: if it is rejected, none of its calls ever starts.
+submit and submit_group never block. A submission of k calls (k = 1 for
+submit) is rejected as full only when the accepted tasks not yet started, plus
+k, exceed max_pending. submit_group is all or nothing: if it is rejected, none
+of its calls ever starts.
 
 "Not yet started" = accepted, with no start attempt (`started t`) and no
 first attempt yet. This counts at least as many tasks as are really waiting,
@@ -20,15 +21,19 @@ At every point:
 1. A single `submit` rejected as full: at least max_pending tasks not yet
    started.
 2. A group of k calls rejected as full, checked at its first accept/reject
-   event: not-yet-started + k > max_pending. **Differs from the ledger
-   wording** ("at least max_pending"), which correct code breaks: with
-   max_pending 4, 3 waiting and a group of 2, the code rejects. For k = 1
-   the two rules are the same.
+   event: not-yet-started + k > max_pending.
 3. A rejected group: none of its calls ever has an attempt.
 4. With no max_pending, nothing is rejected as full.
 On complete runs:
 5. "Never blocks", checked as: every submit and submit_group returns or
-   raises. -/
+   raises.
+
+**Limit of check 5.** It only catches a submit that never returns. A submit
+that waits for room and then returns looks the same in the trace as one that
+returned at once, so it isn't caught.
+TODO: a model-level check, done later: whenever a caller is inside `submit`
+(or `submit_group`), its decision step is enabled. That needs the model's
+state, so it can't be a trace spec. -/
 def notStarted (xs : List Ext) : Nat :=
   (acceptedIds xs).eraseDups.countP fun t => !(xs.any (isStartAttempt t)) && !(xs.any (isFirstCall t))
 

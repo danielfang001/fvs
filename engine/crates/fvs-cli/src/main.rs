@@ -50,6 +50,8 @@ enum Cmd {
         #[arg(long)] prompt: String,
         #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
         #[arg(long, default_value_t = 1.0)] max_usd: f64,
+        /// Exact shell command the agent may run (repeatable).
+        #[arg(long = "allow-command")] allow: Vec<String>,
     },
 }
 
@@ -98,7 +100,7 @@ async fn main() -> Result<()> {
                 bail!("{} problems", problems.len());
             }
         }
-        Cmd::Agent { workspace, prompt, model, max_usd } => {
+        Cmd::Agent { workspace, prompt, model, max_usd, allow } => {
             let runner = fvs_llm::Runner::new(paths.llm_cache());
             let req = fvs_llm::AgentReq {
                 log_path: paths.runs().join("agent-logs").join(format!("{}.jsonl", std::process::id())),
@@ -107,7 +109,7 @@ async fn main() -> Result<()> {
                 model,
                 resume: None,
                 add_dirs: vec![],
-                allowed_commands: vec![],
+                allowed_commands: allow,
                 max_usd,
                 timeout: Duration::from_secs(600),
                 repeat: 0,

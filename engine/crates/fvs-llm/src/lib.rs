@@ -16,6 +16,10 @@
 
 pub mod audit;
 
+/// The only tools an agent may have: file tools confined to its workspace,
+/// and Bash limited to exact commands. No web tools, no MCP servers.
+pub const ALLOWED_TOOLS: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "Bash"];
+
 /// Model for every condition (drafting, proving, baselines, back-translation).
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
@@ -104,7 +108,7 @@ impl Runner {
             .args(["--model", &req.model])
             .args(["--output-format", "stream-json", "--verbose"])
             .args(["--restricted", "--safe-mode", "--strict-mcp-config"])
-            .args(["--tools", "Read,Write,Edit,Glob,Grep,Bash"])
+            .args(["--tools", if req.allowed_commands.is_empty() { "Read,Write,Edit,Glob,Grep" } else { "Read,Write,Edit,Glob,Grep,Bash" }])
             .args(["--permission-mode", "acceptEdits"])
             .args(["--permission-prompts", "none"])
             .args(["--max-budget-usd", &format!("{:.2}", req.max_usd)]);
@@ -156,7 +160,12 @@ impl Runner {
         let mut out = parse_result(&events);
         out.cost.wall_seconds = t0.elapsed().as_secs_f64();
         out.audit = audit::audit(&events, &req.workspace, &req.add_dirs, &req.allowed_commands);
-        if timed_out {
+        let bad = out.audit.forbidden_tools();
+        if out.audit.tools.is_empty() || !bad.is_empty() {
+            // Not cached (ok = false): the session could have reached outside the workspace.
+            out.ok = false;
+            out.result_text = format!("refused: session tools {:?}, forbidden {:?}", out.audit.tools, bad);
+        } else if timed_out {
             out.ok = false;
             out.result_text = format!("timeout after {:?}", req.timeout);
         } else if !status.success() && out.session_id.is_empty() {
@@ -292,7 +301,7 @@ mod tests {
             r#"#!/bin/sh
 cat > /dev/null
 echo "spec $(date +%s%N)" > Spec.lean
-echo '{"type":"system","session_id":"s1"}'
+echo '{"type":"system","subtype":"init","session_id":"s1","tools":["Read","Write"],"mcp_servers":[]}'
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/etc/passwd"}}]}}'
 echo '{"type":"result","is_error":false,"result":"done","num_turns":2,"total_cost_usd":0.25,"usage":{"input_tokens":10,"output_tokens":5},"session_id":"s1"}'
 "#,

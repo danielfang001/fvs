@@ -7,8 +7,9 @@ import Toolq.WF
 Source: `toolq/queue.py` at tag `pr-01`. One worker; callers submit up to
 `maxSubmits` tasks, may cancel each one once, and call `shutdown(wait=True)`.
 
-Steps and the code they cover:
-- `submit`: `ToolQueue.submit`, the `with self._cond:` block (one step)
+Steps and the code they cover (one caller thread):
+- `submit`: `ToolQueue.submit` creating the `Task` (assigns the id)
+- `enqueue`: `ToolQueue.submit`, the `with self._cond:` block
 - `take`: `ToolQueue._next`, the `with self._cond:` block, when a task is waiting
 - `exit`: `ToolQueue._next` returning `None`, then `_run` returning
 - `begin`: `_execute`, `set_running_or_notify_cancel` (atomic inside `Future`)
@@ -47,11 +48,12 @@ structure State where
   worker : Wk
   futs : List (Nat × Fut)
   cancelTried : List Nat
+  inSubmit : Option Nat      -- the caller is inside submit with this task, before the lock
   shut : Shut
   deriving Repr
 
 inductive Step where
-  | submit | take | exit | begin | finish (r : Ret)
+  | submit | enqueue | take | exit | begin | finish (r : Ret)
   | cancel (t : Nat) | shutdown | shutdownReturn
   deriving DecidableEq, Repr
 
@@ -61,13 +63,18 @@ def setFut (s : State) (t : Nat) (f : Fut) : State :=
   { s with futs := s.futs.map fun p => if p.1 == t then (t, f) else p }
 
 def init (_ : Config) : State :=
-  { next := 1, pending := [], closed := false, worker := .idle, futs := [], cancelTried := [], shut := .none }
+  { next := 1, pending := [], closed := false, worker := .idle, futs := [], cancelTried := [], inSubmit := none, shut := .none }
 
 def step (c : Config) (s : State) : Step → Option State
   | .submit =>
-    if s.next > c.maxSubmits then none
-    else if s.closed then some { s with next := s.next + 1 }
-    else some { s with next := s.next + 1, pending := s.pending ++ [s.next], futs := s.futs ++ [(s.next, .pending)] }
+    if s.next > c.maxSubmits || s.inSubmit.isSome || s.shut != .none then none
+    else some { s with next := s.next + 1, inSubmit := some s.next }
+  | .enqueue =>
+    match s.inSubmit with
+    | none => none
+    | some t =>
+      if s.closed then some { s with inSubmit := none }
+      else some { s with inSubmit := none, pending := s.pending ++ [t], futs := s.futs ++ [(t, .pending)] }
   | .take =>
     match s.worker, s.pending with
     | .idle, t :: rest => some { s with worker := .holding t, pending := rest }
@@ -85,29 +92,30 @@ def step (c : Config) (s : State) : Step → Option State
     | .running t => some { setFut s t .done with worker := .idle }
     | _ => none
   | .cancel t =>
-    if c.cancels && t < s.next && !(s.cancelTried.contains t) && (fut s t).isSome then
+    if c.cancels && s.inSubmit.isNone && !(s.cancelTried.contains t) && (fut s t).isSome then
       let s' := { s with cancelTried := s.cancelTried ++ [t] }
       if fut s t == some .pending then some (setFut s' t .cancelled) else some s'
     else none
   | .shutdown =>
-    if s.shut == .none then some { s with closed := true, shut := .waiting } else none
+    if s.shut == .none && s.inSubmit.isNone then some { s with closed := true, shut := .waiting } else none
   | .shutdownReturn =>
     if s.shut == .waiting && s.worker == .exited then some { s with shut := .returned } else none
 
 def candidates (_ : Config) (s : State) : List Step :=
-  [.submit, .take, .exit, .begin, .finish .ok, .finish .exc, .finish .baseExc, .shutdown, .shutdownReturn]
+  [.submit, .enqueue, .take, .exit, .begin, .finish .ok, .finish .exc, .finish .baseExc, .shutdown, .shutdownReturn]
     ++ (List.range s.next).map Step.cancel
 
 def obs (_ : Config) (s : State) : Step → List Event
-  | .submit =>
-    let t := s.next
-    [.ext (.submitCalled t []), .ext (if s.closed then .rejected t .shutDown else .accepted t)]
+  | .submit => [.ext (.submitCalled s.next [])]
+  | .enqueue => match s.inSubmit with
+    | some t => [.ext (if s.closed then .rejected t .shutDown else .accepted t)]
+    | none => []
   | .take => match s.worker, s.pending with
     | .idle, t :: _ => [.impl (.taken t 0)]
     | _, _ => []
   | .exit => []
   | .begin => match s.worker with
-    | .holding t => if fut s t == some .cancelled then [.impl (.released t 0)]
+    | .holding t => if fut s t == some .cancelled then [.ext (.started t), .impl (.released t 0)]
                     else [.ext (.started t), .ext (.callStarted t 1)]
     | _ => []
   | .finish r => match s.worker with
@@ -195,6 +203,6 @@ def lifo : Model Ext Impl := { model with step := stepLifo, obs := obsLifo }
 /-- The counterexample found by the bounded check, confirmed by the kernel. -/
 theorem lifo_breaks_order : ¬ lifo.Satisfies startsInOrder.ofExt :=
   Witness.refutes lifo _ ({ maxSubmits := 2, cancels := false } : Config)
-    [.submit, .submit, .take, .begin, .finish .ok, .take, .begin] (by decide)
+    [.submit, .enqueue, .submit, .enqueue, .take, .begin, .finish .ok, .take, .begin] (by decide)
 
 end Example.V1

@@ -110,6 +110,18 @@ The engine stores the assumptions as `assumes` edges.
   against the complete file. For this to work, a `match` on events must end
   with a `_` case, and such files set `match.ignoreUnusedAlts` because in
   early PRs that case may match nothing.
+- **Events record attempts.** A model emits an event for every call that tries
+  to start or resolve a future, including calls Python rejects (a second
+  `set_result`, a start on a cancelled future). Whether Python accepted the
+  call follows from earlier events. Ids and attempt numbers are the model's
+  own counts, never the code's counters. `Events.lean` lists the exact code
+  point that emits each event, per PR.
+- **Settings**: a model emits every setting its version has, with its
+  effective value, defaults included.
+- **`WF`** (decidable): exactly one `created`, and it comes first; each task is
+  submitted at most once (by `submitCalled` or as a call of a
+  `groupSubmitCalled`); no event mentions a task before its submit. The
+  bounded checker tests models against it.
 - Each model's `obs` and `initObs` functions are trusted artifacts: they need
   a person's audit when they are added or changed (an `observation` node). A
   wrong `obs` can make any spec hold.
@@ -185,8 +197,19 @@ the REPL is built from tag v4.34.0 with the toolchain set to 4.34.1.
     root inside `toolq-bench/`.
   - Paths are resolved through symlinks.
   - The snapshot is read-only.
-- **Agents** run with file tools confined to their workspace. Every transcript
-  is audited for reads outside it and for shell commands not on the allow-list.
+- **Agents** have no web or network tools. They get `Read`, `Write`, `Edit`,
+  `Glob` and `Grep`, all confined to the workspace, and get `Bash` only when a
+  stage needs a check command. Even then, only the exact listed commands run;
+  `--permission-prompts none` denies everything else.
+- **The runner checks the tool list.** It reads the tools and MCP servers the
+  session reports at start, and fails the call (without caching it) if
+  anything outside that list appears. Every transcript is audited for reads
+  outside the workspace and for commands not on the allow-list.
+- **Tested with real calls on 2026-11-01.**
+  - Without Bash: the session listed only the five file tools, and web fetch,
+    web search and `curl` were all unavailable.
+  - With Bash limited to `cat a.txt`: that command ran; `curl` and a Python
+    `urllib` request were both denied and flagged.
 
 ## 5. Evaluation additions
 
@@ -239,9 +262,11 @@ Settled:
 - **Frontend format**: received; see section 8.
 
 Still open:
-1. **Vocabulary audit.** `Events.lean` (now with `created` and `Setting`) and
-   `WF.lean` are drafts. Reference specs get written only after you approve them.
-2. **Frontend changes** listed in section 8.
+1. **Vocabulary audit.** Revision 2 of `Events.lean` and `WF.lean` is waiting
+   for approval. Reference specs get written only after that.
+
+The three frontend additions in section 8 were approved; they are being made
+in the frontend repo.
 
 ## 7. M0 status
 

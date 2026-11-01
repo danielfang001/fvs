@@ -3,7 +3,7 @@ import Fvs.Model
 /-!
 # toolq event vocabulary (trusted, human-audited)
 
-STATUS: draft by Claude for audit, revision 2. Not yet approved.
+STATUS: revision 2 approved 2026-11-01, with fixes A (group calls) and B (fourth rejected call, dead workers).
 
 Every model of toolq emits these events, and every spec (the engine's and the
 held-out reference specs) is written over them.
@@ -22,7 +22,13 @@ case may match nothing.
 call that tries to start or resolve a future, including calls Python rejects:
 - `set_running_or_notify_cancel` on a cancelled future returns `False`;
 - `set_result` on a future that is already done raises `InvalidStateError`;
+- `set_running_or_notify_cancel` on a running or done future raises `RuntimeError`;
 - `cancel` on a running or done future returns `False`.
+
+**An exception escaping a worker's loop ends that worker.** The model takes no
+further steps for it. (For example, a second `set_result` raises
+`InvalidStateError`; if nothing catches it, that worker is gone, and the tasks
+it would have run stay unresolved.)
 
 Whether Python accepted an attempt follows from the earlier events, so a spec
 can tell. For example, a second `resolved t` is a rejected attempt. A bug that
@@ -53,6 +59,7 @@ events in code order. "PR k on" means from PR k until a later line says otherwis
 
 - `created ss`: `ToolQueue.__init__`, as the model's `initObs` (before any step).
 - `submitCalled t opts`: `submit` creating its `Task` (the id is assigned here).
+  - Calls of `submit_group` never emit `submitCalled`, even in PR 7 where `submit_group` calls `submit` internally. They are submitted only by `groupSubmitCalled`.  -- @since 7
 - `accepted t` / `rejected t why`: the buffer-lock region that adds or refuses t.
   - PR 1: `submit`'s `with self._cond`.
   - PR 2 on: `TaskBuffer.put`.

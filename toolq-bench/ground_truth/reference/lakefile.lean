@@ -11,4 +11,5 @@ lean_lib Toolq where
   srcDir := "../../interface"
 
 @[default_target]
-lean_lib Reference
+lean_lib Reference where
+  globs := #[.andSubmodules `Reference]

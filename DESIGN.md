@@ -214,9 +214,12 @@ the REPL is built from tag v4.34.0 with the toolchain set to 4.34.1.
 ## 5. Evaluation additions
 
 Both additions use the **reference specs** in `toolq-bench/ground_truth/reference/`.
-These are G1..G7 written by hand as Lean predicates over events. The engine
-can never read them. They are stubs for now (`none`), and
-`fvs reference-status` lists which ones are still missing. They are checked in
+These are the 12 ledger entries written as Lean predicates over events. The
+engine can never read them. `Common.lean` holds shared helpers. A missing
+setting means 1 worker, batch size 1 and no `max_pending`; a missing option
+means 0 retries and priority 0. G2 and G2' use acceptance order, not id order.
+`Tests.lean` has passing and failing traces for each spec, checked at build
+time. `fvs reference-status` lists any that are still stubs. They are checked in
 a per-run `eval-pkg/`, which compiles the run's graph against the complete
 vocabulary next to the reference specs.
 
@@ -262,8 +265,9 @@ Settled:
 - **Frontend format**: received; see section 8.
 
 Still open:
-1. **Vocabulary audit.** Revision 2 of `Events.lean` and `WF.lean` is waiting
-   for approval. Reference specs get written only after that.
+1. **Reference specs: written, awaiting your review before they're frozen.**
+   They are in `ground_truth/reference/Reference/`. The vocabulary (revision 2,
+   with fixes A and B) is approved.
 
 The three frontend additions in section 8 were approved; they are being made
 in the frontend repo.

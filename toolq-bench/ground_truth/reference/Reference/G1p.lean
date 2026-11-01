@@ -1,16 +1,32 @@
-import Fvs.Spec
-import Toolq.Events
+import Reference.Common
+import Reference.G1
+
+set_option match.ignoreUnusedAlts true
 
 namespace Reference
 open Toolq Fvs
 
 /-- G1' (external, from PR 8). Ledger text:
 
-Every accepted task's future is resolved exactly once, unless the caller cancels it first. submit rejects a task only when the queue is shut down (RuntimeError) or full (QueueFull). Retries of accepted tasks are never rejected. shutdown(wait=True) returns once every accepted task is resolved.
+Every accepted task's future is resolved exactly once, unless the caller
+cancels it first. submit rejects a task only when the queue is shut down
+(RuntimeError) or full (QueueFull). Retries of accepted tasks are never
+rejected. shutdown(wait=True) returns once every accepted task is resolved.
 
-STUB: write by hand. `none` means not written yet; the eval harness skips a
-guarantee whose reference spec is `none` and reports it as missing.
-External: write it over `Ext` and lift with `Spec.ofExt`. -/
-def G1p : Option (Spec Event) := none
+Same as G1, except clause 1 becomes:
+1'. `rejected t shutDown` only if a `shutdownCalled` came before. (Whether a
+    `rejected t full` was justified is G7's job.) A task that was accepted
+    is never rejected afterwards.
+The ledger's G1' no longer says "submit after shutdown raises", so an
+`accepted t` after shutdown is not a G1' violation. -/
+def g1pDecided (xs : List Ext) : Bool :=
+  allAt xs fun i e => match e with
+    | .rejected t why =>
+      let pre := xs.take i
+      !(pre.any (isAccepted t)) && (why != .shutDown || pre.any isShutdownCalled)
+    | _ => true
+
+def G1p : Option (Spec Event) := some (Spec.ofExt (boolSpec fun xs done =>
+  g1pDecided xs && resolvedAtMostOnce xs && shutdownWaits xs && (!done || allResolvedAtEnd xs)))
 
 end Reference

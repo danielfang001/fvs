@@ -1,5 +1,6 @@
-import Fvs.Spec
-import Toolq.Events
+import Reference.Common
+
+set_option match.ignoreUnusedAlts true
 
 namespace Reference
 open Toolq Fvs
@@ -8,9 +9,21 @@ open Toolq Fvs
 
 With one worker, tasks make their first attempt in the order they were accepted.
 
-STUB: write by hand. `none` means not written yet; the eval harness skips a
-guarantee whose reference spec is `none` and reports it as missing.
-External: write it over `Ext` and lift with `Spec.ofExt`. -/
-def G2 : Option (Spec Event) := none
+When the run's settings say 1 worker (or don't mention workers): whenever a
+task b makes its first attempt (`callStarted b 1`), every task accepted before
+b has already made its first attempt or been cancelled. Order is the order of
+`accepted` events, not task ids. -/
+def g2Ordered (xs : List Ext) : Bool :=
+  allAt xs fun i e => match e with
+    | .callStarted b 1 =>
+      let pre := xs.take i
+      match acceptedAt xs b with
+      | none => true
+      | some ab => (acceptedIds (xs.take ab)).all fun a =>
+          pre.any (isFirstCall a) || pre.any (fun e => e == .cancelCalled a true)
+    | _ => true
+
+def G2 : Option (Spec Event) := some (Spec.ofExt (boolSpec fun xs _ =>
+  workers xs != 1 || g2Ordered xs))
 
 end Reference

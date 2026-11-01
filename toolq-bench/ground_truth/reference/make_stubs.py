@@ -84,6 +84,8 @@ def main():
                 else "Internal: may use `impl` events.")
         f.write_text(STUB.format(gid=gid, level=level, pr=pr, text=text, hint=hint, name=name))
     for f in out.glob("*.lean"):
+        if f.name in ("Common.lean", "Tests.lean"):
+            continue
         if f.name not in keep:
             if ":= none" in f.read_text():
                 f.unlink()

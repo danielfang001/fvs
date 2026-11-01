@@ -17,3 +17,5 @@ fvs-store.workspace = true
 fvs-lean.workspace = true
 fvs-llm.workspace = true
 fvs-eval.workspace = true
+fvs-api.workspace = true
+serde_yaml.workspace = true

@@ -1,0 +1,182 @@
+//! HTTP API serving one engine run's graph in the Spec Graph Explorer's format.
+//!
+//! - `GET /graph?upTo=<pr>`: the whole `GraphFile`, up to a PR
+//! - `GET /nodes/{id}`: one node, its proof records, and the nodes it depends on and that depend on it
+//! - `GET /prs`, `GET /prs/{number}`
+//! - `POST /reviews/{id}` with `{decision: "approve" | "reject", reviewer, minutes?, note?}`
+//!
+//! Errors come back as `{error: "..."}` with status 404 (unknown node or PR)
+//! or 409 (a review the graph's rules don't allow).
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Json;
+use fvs_store::export::{self, GraphFile};
+use fvs_store::graph::{self, ReviewIn};
+use fvs_store::Pool;
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+
+pub use axum::Router;
+
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> anyhow::Result<()> {
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: Pool,
+    pub run_id: Arc<String>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/graph", get(get_graph))
+        .route("/nodes/{id}", get(get_node))
+        .route("/prs", get(get_prs))
+        .route("/prs/{number}", get(get_pr))
+        .route("/reviews/{id}", post(post_review))
+        // The frontend dev server runs on another port.
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+fn internal(e: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+#[derive(Deserialize)]
+struct GraphQuery {
+    #[serde(rename = "upTo")]
+    up_to: Option<u32>,
+}
+
+async fn full(s: &AppState, up_to: Option<u32>) -> Result<GraphFile, ApiError> {
+    export::graph(&s.pool, &s.run_id, up_to).await.map_err(internal)
+}
+
+async fn get_graph(State(s): State<AppState>, Query(q): Query<GraphQuery>) -> Result<Json<GraphFile>, ApiError> {
+    Ok(Json(full(&s, q.up_to).await?))
+}
+
+async fn get_node(State(s): State<AppState>, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+    let g = full(&s, None).await?.graph;
+    let node = g.nodes.iter().find(|n| n.id == id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node '{id}'")))?;
+    let depends_on: Vec<_> = g.edges.iter().filter(|e| e.to == id).collect();
+    let used_by: Vec<_> = g.edges.iter().filter(|e| e.from == id).collect();
+    let proofs: Vec<_> = g.proof_history.iter().filter(|p| p.spec_id == id || p.model_id == id).collect();
+    Ok(Json(json!({ "node": node, "dependsOn": depends_on, "usedBy": used_by, "proofHistory": proofs })))
+}
+
+async fn get_prs(State(s): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(json!(full(&s, None).await?.graph.prs)))
+}
+
+async fn get_pr(State(s): State<AppState>, Path(number): Path<u32>) -> Result<Json<serde_json::Value>, ApiError> {
+    let g = full(&s, None).await?.graph;
+    let pr = g.prs.into_iter().find(|p| p.number == number).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no PR #{number}")))?;
+    Ok(Json(json!(pr)))
+}
+
+async fn post_review(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<ReviewIn>) -> Result<Json<serde_json::Value>, ApiError> {
+    graph::review_node(&s.pool, &s.run_id, &id, &r).await.map_err(|e| {
+        let msg = e.to_string();
+        let code = if msg.starts_with("unknown node") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT };
+        ApiError(code, msg)
+    })?;
+    get_node(State(s), Path(id)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn app() -> (tempfile::TempDir, Router) {
+        let d = tempfile::tempdir().unwrap();
+        let pool = fvs_store::open(&d.path().join("fvs.db")).await.unwrap();
+        let yaml = include_str!("../../../../toolq-bench/interface/assumptions.yaml");
+        let list: Vec<graph::Assumption> = serde_yaml::from_str(yaml).unwrap();
+        fvs_store::example::build(&pool, &list).await.unwrap();
+        (d, router(AppState { pool, run_id: Arc::new(fvs_store::example::RUN.into()) }))
+    }
+
+    async fn call(app: &Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(b) => {
+                req = req.header("content-type", "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn serves_the_graph() {
+        let (_d, app) = app().await;
+        let (st, g) = call(&app, "GET", "/graph", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let nodes = g["graph"]["nodes"].as_array().unwrap();
+        // 9 assumptions available at PR 1 (Future.callbacks and Heapq.order come later), model, observation, 3 specs
+        assert_eq!(nodes.len(), 9 + 2 + 3, "{nodes:#?}");
+        assert!(nodes.iter().all(|n| n["id"] != "Heapq.order"));
+        let (st, g0) = call(&app, "GET", "/graph?upTo=0", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(g0["graph"]["prs"].as_array().unwrap().len(), 0);
+        // Assumptions were seeded at PR 1, so a view before PR 1 shows nothing.
+        assert!(g0["graph"]["nodes"].as_array().unwrap().is_empty());
+        let (st, pr) = call(&app, "GET", "/prs/1", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pr["type"], "initial");
+        assert_eq!(pr["added"].as_array().unwrap().len(), 5);
+        let (st, _) = call(&app, "GET", "/prs/9", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, n) = call(&app, "GET", "/nodes/Example.V1.model", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(n["node"]["codeRef"]["paths"][0], "toolq/queue.py");
+        assert_eq!(n["dependsOn"].as_array().unwrap().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn reviews_change_status() {
+        let (_d, app) = app().await;
+        let (_, n) = call(&app, "GET", "/nodes/Example.V1.startsInOrder", None).await;
+        assert_eq!(n["node"]["status"], "pending_audit");
+        let (st, n) = call(&app, "POST", "/reviews/Example.V1.startsInOrder", Some(json!({"decision": "approve", "reviewer": "test", "minutes": 1.5}))).await;
+        assert_eq!(st, StatusCode::OK, "{n}");
+        assert_eq!(n["node"]["status"], "audited");
+        // Already locked: no second review.
+        let (st, _) = call(&app, "POST", "/reviews/Example.V1.startsInOrder", Some(json!({"decision": "reject", "reviewer": "test"}))).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        // The observation function has dependents, so rejecting it is refused.
+        let (st, e) = call(&app, "POST", "/reviews/Example.V1.obs", Some(json!({"decision": "reject", "reviewer": "test"}))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{e}");
+        // Rejecting a spec with no dependents blocks it, with the note as the reason.
+        let (st, n) = call(&app, "POST", "/reviews/Example.V1.allResolved", Some(json!({"decision": "reject", "reviewer": "test", "note": "too weak"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(n["node"]["status"], "blocked");
+        assert_eq!(n["node"]["blockedReason"], "too weak");
+        let (st, _) = call(&app, "POST", "/reviews/nope", Some(json!({"decision": "approve", "reviewer": "test"}))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+}

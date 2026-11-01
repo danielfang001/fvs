@@ -21,6 +21,12 @@ CREATE TABLE pr_runs (
   pr_kind   TEXT CHECK (pr_kind IN ('refactor', 'optimization', 'feature', 'initial')),
   status    TEXT NOT NULL DEFAULT 'pending',
   graph_commit TEXT,                      -- graph repo commit after admission
+  title       TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  state       TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('merged', 'open', 'closed')),
+  reviewer       TEXT,                    -- NULL while the review is waiting
+  review_summary TEXT NOT NULL DEFAULT '',
+  review_lines   INTEGER NOT NULL DEFAULT 0,
   UNIQUE (run_id, pr, variant)
 );
 
@@ -36,17 +42,30 @@ CREATE TABLE requirements (
 CREATE TABLE nodes (
   id            INTEGER PRIMARY KEY,
   run_id        TEXT NOT NULL REFERENCES runs(id),
+  pr_run_id     INTEGER REFERENCES pr_runs(id),  -- the PR run that created it; NULL for axioms
+  seeded_at_pr  INTEGER,                  -- axioms: first PR they were available to (they stay hidden before it)
+  key           TEXT NOT NULL,            -- stable string id served to the frontend (usually the Lean name)
+  label         TEXT NOT NULL,
   kind          TEXT NOT NULL CHECK (kind IN ('axiom', 'model', 'observation', 'lemma', 'spec')),
   level         TEXT CHECK (level IN ('external', 'internal')),
   lean_name     TEXT,
   file          TEXT,
   graph_commit  TEXT,
   statement     TEXT NOT NULL,
-  doc           TEXT,
+  doc           TEXT NOT NULL DEFAULT '',
+  doc_provenance TEXT NOT NULL DEFAULT 'model' CHECK (doc_provenance IN ('human', 'model', 'model_confirmed')),
+  preservation  INTEGER NOT NULL DEFAULT 0,  -- lemmas: "new model behaves like the old one"
+  checks        TEXT NOT NULL DEFAULT '[]',  -- JSON list of {kind, text}
+  blocked_reason TEXT,
   status        TEXT NOT NULL CHECK (status IN ('draft', 'proved', 'bounded', 'locked', 'rejected', 'superseded')),
   evidence      TEXT CHECK (evidence IN ('proof', 'bounded', 'none')),
-  introduced_pr INTEGER NOT NULL,
-  superseded_by INTEGER REFERENCES nodes(id)
+  introduced_pr INTEGER,                  -- NULL for axioms (written assumptions), which exist before any PR
+  superseded_by INTEGER REFERENCES nodes(id),
+  UNIQUE (run_id, key),
+  CHECK ((kind = 'axiom') = (introduced_pr IS NULL)),
+  CHECK (kind = 'spec' OR level IS NULL),
+  CHECK (kind <> 'spec' OR level IS NOT NULL),
+  CHECK ((status = 'rejected') = (blocked_reason IS NOT NULL))
 );
 
 CREATE TABLE model_sources (
@@ -57,8 +76,9 @@ CREATE TABLE model_sources (
   PRIMARY KEY (model_id, file)
 );
 
--- 'proves': A is used to prove B. 'assumes': model B relies on assumption A.
--- 'observes': observation function A belongs to model B. Blast radius follows all three.
+-- `dst` depends on `src`. 'proves': src is used to prove dst. 'assumes': model dst
+-- relies on assumption src. 'observes': dst is the observation function of model src.
+-- Blast radius follows all three.
 CREATE TABLE edges (
   run_id  TEXT NOT NULL REFERENCES runs(id),
   src     INTEGER NOT NULL REFERENCES nodes(id),
@@ -153,6 +173,25 @@ CREATE TABLE lean_calls (
   cpu_seconds REAL,
   ok          INTEGER NOT NULL,
   log_path    TEXT
+);
+
+-- Gate attempts for a PR, in order (what the frontend shows per PR).
+CREATE TABLE gate_attempts (
+  pr_run_id    INTEGER NOT NULL REFERENCES pr_runs(id),
+  attempt      INTEGER NOT NULL,
+  result       TEXT NOT NULL CHECK (result IN ('passed', 'blocked', 'bug_found')),
+  layer_number INTEGER,
+  layer_name   TEXT,
+  reason       TEXT NOT NULL,
+  PRIMARY KEY (pr_run_id, attempt),
+  CHECK ((result = 'passed') = (layer_number IS NULL))
+);
+
+-- Existing nodes a PR built on (also the numerator of the graph hit rate).
+CREATE TABLE pr_reuse (
+  pr_run_id INTEGER NOT NULL REFERENCES pr_runs(id),
+  node_id   INTEGER NOT NULL REFERENCES nodes(id),
+  PRIMARY KEY (pr_run_id, node_id)
 );
 
 -- Eval harness only. One row per (run, PR, variant) scored.

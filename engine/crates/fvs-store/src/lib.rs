@@ -1,6 +1,10 @@
 //! The database: one SQLite file per eval run, in WAL mode so several engine
 //! runs of the same eval can write at once.
 
+pub mod example;
+pub mod export;
+pub mod graph;
+
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;

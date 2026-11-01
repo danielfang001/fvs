@@ -13,7 +13,7 @@
 //! author and dates), and the reflog is expired so the correct version can't
 //! be recovered from it.
 
-use crate::{apply_edits, strip::strip_since, Bench, Variant};
+use crate::{apply_edits, strip::{strip_since, strip_since_yaml}, Bench, Variant};
 use anyhow::{bail, Context, Result};
 use fvs_core::visible::SNAPSHOT_MARKER;
 use std::path::Path;
@@ -112,6 +112,8 @@ fn copy_stripped(src: &Path, dst: &Path, pr: u32) -> Result<()> {
             copy_stripped(&p, &to, pr)?;
         } else if p.extension().is_some_and(|x| x == "lean") {
             std::fs::write(&to, strip_since(&std::fs::read_to_string(&p)?, pr))?;
+        } else if p.extension().is_some_and(|x| x == "yaml") {
+            std::fs::write(&to, strip_since_yaml(&std::fs::read_to_string(&p)?, pr))?;
         } else {
             std::fs::copy(&p, &to)?;
         }

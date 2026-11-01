@@ -1,0 +1,432 @@
+//! Writing the spec graph: runs, PR runs, nodes, edges, proof records, gate
+//! attempts and reviews.
+//!
+//! Edges are checked when inserted, with the same rules the frontend's
+//! `validate()` applies: both ends exist, `assumes` goes from an assumption to
+//! a model, `observes` from a model to its observation, nothing admitted
+//! depends on a blocked node or on a node from a later PR, and no cycles.
+
+use crate::Pool;
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Axiom,
+    Model,
+    Observation,
+    Lemma,
+    Spec,
+}
+
+/// The engine's own node status. `export` maps it to the frontend's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Not admitted yet; never exported.
+    Draft,
+    /// Proved; for specs and observations, waiting for review.
+    Proved,
+    /// Checked only up to a bound; for specs, waiting for review.
+    Bounded,
+    /// Reviewed and approved (specs, observations). Agents may reuse it, never edit it.
+    Locked,
+    /// Blocked at the gate or rejected in review.
+    Rejected,
+    /// A locked spec replaced through an approved spec change.
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeKind {
+    Proves,
+    Assumes,
+    Observes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub kind: String, // ok | failed | pending | info
+    pub text: String,
+}
+
+macro_rules! text_enum {
+    ($t:ty { $($v:ident => $s:literal),* }) => {
+        impl $t {
+            pub fn as_str(&self) -> &'static str { match self { $(Self::$v => $s),* } }
+            pub fn parse(s: &str) -> Result<Self> { match s { $($s => Ok(Self::$v),)* _ => bail!("unknown value {s}") } }
+        }
+    };
+}
+text_enum!(Kind { Axiom => "axiom", Model => "model", Observation => "observation", Lemma => "lemma", Spec => "spec" });
+text_enum!(Status { Draft => "draft", Proved => "proved", Bounded => "bounded", Locked => "locked", Rejected => "rejected", Superseded => "superseded" });
+text_enum!(EdgeKind { Proves => "proves", Assumes => "assumes", Observes => "observes" });
+
+#[derive(Clone, Debug)]
+pub struct NewNode {
+    pub key: String,
+    pub label: String,
+    pub kind: Kind,
+    pub level: Option<String>, // external | internal, specs only
+    pub lean_name: Option<String>,
+    pub file: Option<String>,
+    pub statement: String,
+    pub doc: String,
+    pub doc_provenance: String, // human | model | model_confirmed
+    pub preservation: bool,
+    pub checks: Vec<Check>,
+    pub status: Status,
+    pub evidence: Option<String>, // proof | bounded | none
+    /// `None` for axioms.
+    pub introduced_pr: Option<u32>,
+    pub pr_run_id: Option<i64>,
+    pub blocked_reason: Option<String>,
+}
+
+impl NewNode {
+    pub fn new(key: &str, kind: Kind, statement: &str) -> NewNode {
+        NewNode {
+            key: key.into(),
+            label: key.into(),
+            kind,
+            level: None,
+            lean_name: None,
+            file: None,
+            statement: statement.into(),
+            doc: String::new(),
+            doc_provenance: "model".into(),
+            preservation: false,
+            checks: vec![],
+            status: Status::Draft,
+            evidence: None,
+            introduced_pr: None,
+            pr_run_id: None,
+            blocked_reason: None,
+        }
+    }
+}
+
+pub async fn add_run(pool: &Pool, id: &str, condition: &str, repeat: u32, engine_commit: &str, config: &str) -> Result<()> {
+    sqlx::query("INSERT INTO runs (id, condition, repeat_index, engine_commit, config) VALUES (?, ?, ?, ?, ?)")
+        .bind(id).bind(condition).bind(repeat).bind(engine_commit).bind(config)
+        .execute(pool).await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct NewPr {
+    pub pr: u32,
+    pub tag: String,
+    pub base_tag: Option<String>,
+    pub variant: String,
+    pub kind: String, // initial | refactor | optimization | feature
+    pub title: String,
+    pub description: String,
+}
+
+pub async fn add_pr(pool: &Pool, run_id: &str, p: &NewPr) -> Result<i64> {
+    let r = sqlx::query(
+        "INSERT INTO pr_runs (run_id, pr, tag, base_tag, variant, pr_kind, title, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(run_id).bind(p.pr).bind(&p.tag).bind(&p.base_tag).bind(&p.variant).bind(&p.kind).bind(&p.title).bind(&p.description)
+    .execute(pool).await?;
+    Ok(r.last_insert_rowid())
+}
+
+pub async fn add_requirement(pool: &Pool, pr_run_id: i64, rid: &str, text: &str) -> Result<()> {
+    sqlx::query("INSERT INTO requirements (pr_run_id, rid, text) VALUES (?, ?, ?)")
+        .bind(pr_run_id).bind(rid).bind(text).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn set_pr_state(pool: &Pool, pr_run_id: i64, state: &str) -> Result<()> {
+    sqlx::query("UPDATE pr_runs SET state = ? WHERE id = ?").bind(state).bind(pr_run_id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn set_pr_review(pool: &Pool, pr_run_id: i64, reviewer: Option<&str>, summary: &str, lines: u32) -> Result<()> {
+    sqlx::query("UPDATE pr_runs SET reviewer = ?, review_summary = ?, review_lines = ? WHERE id = ?")
+        .bind(reviewer).bind(summary).bind(lines).bind(pr_run_id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn add_node(pool: &Pool, run_id: &str, n: &NewNode) -> Result<i64> {
+    if (n.kind == Kind::Axiom) != n.introduced_pr.is_none() {
+        bail!("{}: axioms (and only axioms) have no PR", n.key);
+    }
+    let r = sqlx::query(
+        "INSERT INTO nodes (run_id, pr_run_id, key, label, kind, level, lean_name, file, statement, doc, doc_provenance,
+           preservation, checks, status, evidence, introduced_pr, blocked_reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(run_id).bind(n.pr_run_id).bind(&n.key).bind(&n.label).bind(n.kind.as_str()).bind(&n.level)
+    .bind(&n.lean_name).bind(&n.file).bind(&n.statement).bind(&n.doc).bind(&n.doc_provenance)
+    .bind(n.preservation).bind(serde_json::to_string(&n.checks)?).bind(n.status.as_str())
+    .bind(&n.evidence).bind(n.introduced_pr).bind(&n.blocked_reason)
+    .execute(pool).await?;
+    Ok(r.last_insert_rowid())
+}
+
+struct NodeInfo {
+    id: i64,
+    kind: Kind,
+    status: Status,
+    pr: Option<u32>,
+}
+
+async fn node_info(pool: &Pool, run_id: &str, key: &str) -> Result<NodeInfo> {
+    let row = sqlx::query("SELECT id, kind, status, introduced_pr FROM nodes WHERE run_id = ? AND key = ?")
+        .bind(run_id).bind(key).fetch_optional(pool).await?
+        .ok_or_else(|| anyhow!("unknown node '{key}'"))?;
+    Ok(NodeInfo {
+        id: row.get("id"),
+        kind: Kind::parse(row.get::<String, _>("kind").as_str())?,
+        status: Status::parse(row.get::<String, _>("status").as_str())?,
+        pr: row.get::<Option<u32>, _>("introduced_pr"),
+    })
+}
+
+/// Look up a node's database id by its key.
+pub async fn node_id(pool: &Pool, run_id: &str, key: &str) -> Result<i64> {
+    Ok(node_info(pool, run_id, key).await?.id)
+}
+
+/// Add "`to` depends on `from`", after checking the frontend's rules.
+pub async fn add_edge(pool: &Pool, run_id: &str, from: &str, to: &str, kind: EdgeKind) -> Result<()> {
+    let f = node_info(pool, run_id, from).await?;
+    let t = node_info(pool, run_id, to).await?;
+    match kind {
+        EdgeKind::Assumes if f.kind != Kind::Axiom || t.kind != Kind::Model => {
+            bail!("assumes edge {from} -> {to} must go from an assumption to a model")
+        }
+        EdgeKind::Observes if f.kind != Kind::Model || t.kind != Kind::Observation => {
+            bail!("observes edge {from} -> {to} must go from a model to an observation")
+        }
+        _ => {}
+    }
+    if f.status == Status::Rejected && t.status != Status::Rejected {
+        bail!("'{to}' is admitted but would depend on blocked node '{from}'");
+    }
+    let order = |p: Option<u32>| p.map(|x| x as i64).unwrap_or(-1);
+    if order(f.pr) > order(t.pr) {
+        bail!("'{to}' (#{:?}) would depend on '{from}' from a later PR (#{:?})", t.pr, f.pr);
+    }
+    // Cycle: does `from` already depend (transitively) on `to`?
+    let mut stack = vec![f.id];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(n) = stack.pop() {
+        if n == t.id {
+            bail!("edge {from} -> {to} would make a dependency cycle");
+        }
+        if seen.insert(n) {
+            let deps: Vec<i64> = sqlx::query_scalar("SELECT src FROM edges WHERE dst = ?").bind(n).fetch_all(pool).await?;
+            stack.extend(deps);
+        }
+    }
+    sqlx::query("INSERT INTO edges (run_id, src, dst, kind) VALUES (?, ?, ?, ?)")
+        .bind(run_id).bind(f.id).bind(t.id).bind(kind.as_str())
+        .execute(pool).await?;
+    Ok(())
+}
+
+/// A written modeling assumption, as listed in the system's `assumptions.yaml`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Assumption {
+    pub id: String,
+    pub rule: String,
+    pub doc: String,
+    #[serde(default = "one")]
+    pub since: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// Insert the assumptions available at PR `pr` that the run doesn't have yet.
+/// Each one remembers the first PR it was available to, so earlier views of
+/// the graph don't show it.
+pub async fn seed_assumptions(pool: &Pool, run_id: &str, list: &[Assumption], pr: u32) -> Result<Vec<String>> {
+    let mut added = vec![];
+    for a in list.iter().filter(|a| a.since <= pr) {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE run_id = ? AND key = ?")
+            .bind(run_id).bind(&a.id).fetch_one(pool).await?;
+        if exists > 0 {
+            continue;
+        }
+        let mut n = NewNode::new(&a.id, Kind::Axiom, &format!("-- Written modeling assumption (not a Lean axiom).\n-- {}", a.rule));
+        n.doc = a.doc.clone();
+        n.doc_provenance = "human".into();
+        n.status = Status::Locked;
+        n.checks = vec![Check { kind: "info".into(), text: "Written modeling assumption. Not proven.".into() }];
+        let id = add_node(pool, run_id, &n).await?;
+        sqlx::query("UPDATE nodes SET seeded_at_pr = ? WHERE id = ?").bind(pr).bind(id).execute(pool).await?;
+        added.push(a.id.clone());
+    }
+    Ok(added)
+}
+
+/// A file a model describes, at a repo commit, with which lines each step covers.
+pub async fn add_model_source(pool: &Pool, run_id: &str, model: &str, file: &str, commit: &str, step_lines: &str) -> Result<()> {
+    let id = node_id(pool, run_id, model).await?;
+    sqlx::query("INSERT INTO model_sources (model_id, file, repo_commit, step_lines) VALUES (?, ?, ?, ?)")
+        .bind(id).bind(file).bind(commit).bind(step_lines).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn add_reuse(pool: &Pool, run_id: &str, pr_run_id: i64, key: &str) -> Result<()> {
+    let id = node_id(pool, run_id, key).await?;
+    sqlx::query("INSERT OR IGNORE INTO pr_reuse (pr_run_id, node_id) VALUES (?, ?)").bind(pr_run_id).bind(id).execute(pool).await?;
+    Ok(())
+}
+
+/// Result of re-proving (or bounded-checking) a spec on a model.
+#[derive(Clone, Debug)]
+pub struct ProofRecord {
+    pub spec: String,
+    pub model: String,
+    pub result: String, // proved | bounded_ok | counterexample | failed | timeout
+    pub bound: Option<String>,
+    pub trace: Option<String>,
+    pub lean_seconds: Option<f64>,
+}
+
+pub async fn add_proof(pool: &Pool, run_id: &str, pr_run_id: i64, p: &ProofRecord) -> Result<()> {
+    if (p.result == "bounded_ok") != p.bound.is_some() {
+        bail!("proof of {} on {}: a bound is given exactly for bounded results", p.spec, p.model);
+    }
+    let s = node_info(pool, run_id, &p.spec).await?;
+    let m = node_info(pool, run_id, &p.model).await?;
+    if s.kind != Kind::Spec || m.kind != Kind::Model {
+        bail!("proof record must name a spec and a model");
+    }
+    sqlx::query("INSERT INTO proof_history (pr_run_id, spec_id, model_id, result, bound, trace, lean_seconds) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .bind(pr_run_id).bind(s.id).bind(m.id).bind(&p.result).bind(&p.bound).bind(&p.trace).bind(p.lean_seconds)
+        .execute(pool).await?;
+    Ok(())
+}
+
+pub async fn add_gate_attempt(pool: &Pool, pr_run_id: i64, attempt: u32, result: &str, layer: Option<(u32, &str)>, reason: &str) -> Result<()> {
+    sqlx::query("INSERT INTO gate_attempts (pr_run_id, attempt, result, layer_number, layer_name, reason) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(pr_run_id).bind(attempt).bind(result).bind(layer.map(|l| l.0)).bind(layer.map(|l| l.1)).bind(reason)
+        .execute(pool).await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ReviewIn {
+    pub decision: String, // approve | reject
+    pub reviewer: String,
+    pub minutes: Option<f64>,
+    pub note: Option<String>,
+}
+
+/// Record a review of a node waiting for one (a proved or bounded spec, or an
+/// observation function). Approve locks it; reject blocks it. Rejecting a node
+/// that admitted nodes depend on is refused, since they would depend on a
+/// blocked node.
+pub async fn review_node(pool: &Pool, run_id: &str, key: &str, r: &ReviewIn) -> Result<()> {
+    let n = node_info(pool, run_id, key).await?;
+    let waiting = match n.kind {
+        Kind::Spec => matches!(n.status, Status::Proved | Status::Bounded),
+        Kind::Observation => matches!(n.status, Status::Draft | Status::Proved),
+        _ => false,
+    };
+    if !waiting {
+        bail!("'{key}' is not waiting for review");
+    }
+    let (status, reason) = match r.decision.as_str() {
+        "approve" => (Status::Locked, None),
+        "reject" => {
+            let dependents: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM edges e JOIN nodes d ON d.id = e.dst WHERE e.src = ? AND d.status <> 'rejected'",
+            )
+            .bind(n.id).fetch_one(pool).await?;
+            if dependents > 0 {
+                bail!("'{key}' has {dependents} admitted dependents; reject them first");
+            }
+            (Status::Rejected, Some(r.note.clone().unwrap_or_else(|| format!("rejected in review by {}", r.reviewer))))
+        }
+        d => bail!("decision must be approve or reject, not {d}"),
+    };
+    let pr_run_id: Option<i64> = sqlx::query_scalar("SELECT pr_run_id FROM nodes WHERE id = ?").bind(n.id).fetch_one(pool).await?;
+    let Some(pr_run_id) = pr_run_id else { bail!("'{key}' has no PR run") };
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE nodes SET status = ?, blocked_reason = ? WHERE id = ?")
+        .bind(status.as_str()).bind(&reason).bind(n.id).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO reviews (pr_run_id, node_id, reviewer, decision, minutes, note) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(pr_run_id).bind(n.id).bind(&r.reviewer).bind(&r.decision).bind(r.minutes).bind(&r.note)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn setup() -> (tempfile::TempDir, Pool, i64, i64) {
+        let d = tempfile::tempdir().unwrap();
+        let pool = crate::open(&d.path().join("fvs.db")).await.unwrap();
+        add_run(&pool, "r", "full", 0, "x", "{}").await.unwrap();
+        let mk = |pr: u32| NewPr { pr, tag: format!("pr-0{pr}"), base_tag: None, variant: "correct".into(), kind: "feature".into(), title: "t".into(), description: "d".into() };
+        let p1 = add_pr(&pool, "r", &mk(1)).await.unwrap();
+        let p2 = add_pr(&pool, "r", &mk(2)).await.unwrap();
+        let node = |key: &str, kind: Kind, pr: Option<u32>, prid: Option<i64>, status: Status| {
+            let mut n = NewNode::new(key, kind, "x");
+            n.introduced_pr = pr;
+            n.pr_run_id = prid;
+            n.status = status;
+            if kind == Kind::Spec { n.level = Some("external".into()) }
+            if status == Status::Rejected { n.blocked_reason = Some("no".into()) }
+            n
+        };
+        for n in [
+            node("A", Kind::Axiom, None, None, Status::Locked),
+            node("m1", Kind::Model, Some(1), Some(p1), Status::Proved),
+            node("s1", Kind::Spec, Some(1), Some(p1), Status::Locked),
+            node("s2", Kind::Spec, Some(2), Some(p2), Status::Proved),
+            node("bad", Kind::Lemma, Some(1), Some(p1), Status::Rejected),
+        ] {
+            add_node(&pool, "r", &n).await.unwrap();
+        }
+        (d, pool, p1, p2)
+    }
+
+    #[tokio::test]
+    async fn edge_rules() {
+        let (_d, pool, _, _) = setup().await;
+        add_edge(&pool, "r", "A", "m1", EdgeKind::Assumes).await.unwrap();
+        add_edge(&pool, "r", "m1", "s1", EdgeKind::Proves).await.unwrap();
+        add_edge(&pool, "r", "s1", "s2", EdgeKind::Proves).await.unwrap();
+        let err = |r: Result<()>| r.unwrap_err().to_string();
+        assert!(err(add_edge(&pool, "r", "s2", "m1", EdgeKind::Proves).await).contains("later PR"));
+        assert!(err(add_edge(&pool, "r", "s1", "m1", EdgeKind::Proves).await).contains("cycle"));
+        assert!(err(add_edge(&pool, "r", "bad", "s1", EdgeKind::Proves).await).contains("blocked"));
+        assert!(err(add_edge(&pool, "r", "m1", "s1", EdgeKind::Assumes).await).contains("assumption to a model"));
+        assert!(err(add_edge(&pool, "r", "m1", "s1", EdgeKind::Observes).await).contains("model to an observation"));
+        assert!(err(add_edge(&pool, "r", "nope", "s1", EdgeKind::Proves).await).contains("unknown node"));
+    }
+
+    #[tokio::test]
+    async fn node_rules() {
+        let (_d, pool, p1, _) = setup().await;
+        // A spec without a level, an axiom with a PR, and a duplicate key are refused.
+        let mut s = NewNode::new("s9", Kind::Spec, "x");
+        s.introduced_pr = Some(1);
+        s.pr_run_id = Some(p1);
+        assert!(add_node(&pool, "r", &s).await.is_err());
+        let mut a = NewNode::new("A2", Kind::Axiom, "x");
+        a.introduced_pr = Some(1);
+        assert!(add_node(&pool, "r", &a).await.is_err());
+        let mut m = NewNode::new("m1", Kind::Model, "x");
+        m.introduced_pr = Some(1);
+        assert!(add_node(&pool, "r", &m).await.is_err());
+        // A bounded proof record needs its bound.
+        let rec = ProofRecord { spec: "s1".into(), model: "m1".into(), result: "bounded_ok".into(), bound: None, trace: None, lean_seconds: None };
+        assert!(add_proof(&pool, "r", p1, &rec).await.is_err());
+    }
+}

@@ -1,0 +1,98 @@
+# Written modeling assumptions for toolq (trusted, human-audited).
+#
+# STATUS: draft by Claude for audit. Not yet approved.
+#
+# These become the graph's assumption nodes. They are not Lean axioms; each
+# one is a rule models follow (mostly about which code is one atomic step).
+# Models list the ones they rely on, which become `assumes` edges, so a
+# changed assumption reaches every model and spec that depends on it.
+#
+# `since`: the first PR the engine sees the entry (default 1). The snapshot
+# leaves out later entries, like the `-- @since` lines in Events.lean.
+
+- id: Lock.atomic
+  rule: A `with` block on a `threading.Lock` or `threading.Condition` is one step.
+  doc: >-
+    Code inside `with lock:` runs as one uninterruptible step. No other thread
+    acts on the state that lock guards in the middle of it.
+
+- id: Condition.wait
+  rule: >-
+    A thread in `while not ready: cond.wait()` is blocked exactly while `ready`
+    is false; once it is true, the thread's next step is enabled.
+  doc: >-
+    Waiting on a condition releases the lock and costs nothing; a waiter wakes
+    up once the state it waits for holds. Known risk: this assumes no lost
+    wake-ups. Real `notify(n)` wakes at most n waiters, so a model can show
+    progress the code might not make if a notify is missing.
+
+- id: Future.atomic
+  rule: >-
+    Each of `set_running_or_notify_cancel`, `set_result`, `set_exception` and
+    `cancel` on a `concurrent.futures.Future` is one step, with Python's
+    documented results.
+  doc: >-
+    A future's methods each happen at once (the future has its own lock).
+    `set_running_or_notify_cancel` returns False on a cancelled future and
+    raises RuntimeError on a running or done one; `set_result` and
+    `set_exception` raise InvalidStateError on a done future; `cancel` succeeds
+    only on a pending future.
+
+- id: Future.callbacks
+  since: 7
+  rule: >-
+    Done callbacks run in the thread that resolves the future, right after the
+    state change and outside the future's lock. `add_done_callback` on a done
+    future runs the callback at once, in the calling thread.
+  doc: >-
+    When a future finishes, its callbacks run immediately in whichever thread
+    finished it. Adding a callback to an already finished future runs it right
+    away.
+
+- id: Count.atomic
+  rule: '`next()` on an `itertools.count` is one step.'
+  doc: >-
+    Task ids from a shared counter are unique and increase in the order
+    `next()` is called (the GIL makes the call atomic).
+
+- id: Deque.fifo
+  rule: '`append` adds at the right end of a `collections.deque`; `popleft` removes from the left end.'
+  doc: A deque used this way is a first-in, first-out queue.
+
+- id: Heapq.order
+  since: 6
+  rule: >-
+    `heapq.heappop` removes and returns the smallest entry; tuples compare
+    element by element, left to right.
+  doc: >-
+    A heap of (priority, sequence, task) tuples gives back the entry with the
+    smallest priority value first, and among equal priorities the smallest
+    sequence number.
+
+- id: Thread.join
+  rule: '`thread.join()` returns once the thread''s target function has returned or raised.'
+  doc: Joining a thread waits until it has finished.
+
+- id: Thread.exception
+  rule: >-
+    An exception that escapes a thread's target function ends that thread; the
+    other threads keep running.
+  doc: >-
+    If something raises inside a worker and nothing catches it, that worker
+    stops for good. The queue keeps running with the others.
+
+- id: Call.opaque
+  rule: >-
+    On each call, the caller's function returns, raises an `Exception`, or
+    raises a `BaseException`, and touches no queue state.
+  doc: >-
+    The tool call being run is a black box: any call may succeed or fail, and it
+    doesn't reach into the queue.
+
+- id: Attribute.atomic
+  rule: >-
+    A single read or write of an attribute is one step; `x.a += 1` is a read
+    and then a write.
+  doc: >-
+    Reading or setting one field happens at once, but incrementing a shared
+    field is two steps, so another thread can act in between.

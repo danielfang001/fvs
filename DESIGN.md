@@ -25,8 +25,9 @@ fvs/
       fvs-lean               REPL pool, soundness checks
       fvs-llm                agent runner, cache, cost accounting, transcript audit
       fvs-eval               snapshots, mutants, reference-spec harness (only crate that reads ground_truth/)
+      fvs-api                HTTP API in the frontend's format (axum)
       fvs-cli                `fvs` command
-      (later) fvs-pipeline, fvs-gate, fvs-api
+      (later) fvs-pipeline, fvs-gate
   .toolchain/repl/           leanprover-community/repl, built for Lean 4.34.1 (not in git)
   runs/                      not in git
     bench-repo/              toolq history built by scripts/build_repo.py
@@ -52,7 +53,9 @@ correct code.
 | `requirements` | ticket requirement |
 | `nodes` | `axiom` (written assumption), `model`, `observation` (a model's obs function), `lemma`, `spec` |
 | `model_sources` | file a model describes, with commit and step-to-lines map |
-| `edges` | `proves` (A used to prove B), `assumes` (model relies on assumption), `observes` (obs function of model) |
+| `edges` | "`dst` depends on `src`": `proves` (src used to prove dst), `assumes` (model dst relies on assumption src), `observes` (dst is the observation function of model src) |
+| `gate_attempts` | gate attempt per PR, as the frontend shows it |
+| `pr_reuse` | existing node a PR built on (also the graph hit rate's numerator) |
 | `proof_history` | locked spec re-proved (or bounded-checked) on a model version |
 | `spec_changes` | add / strengthen / weaken / remove / unchanged, declared or not, justifying requirement |
 | `examples`, `gate_log`, `reviews`, `findings` | as in the brief |
@@ -291,6 +294,38 @@ Done, with tests:
 `fvs` commands: `db-init`, `snapshot`, `repl`, `hygiene`, `reference-status`.
 
 ## 8. Frontend format (Spec Graph Explorer)
+
+**M1 status: done.** `fvs-store/src/export.rs` builds the frontend's
+`GraphFile` from one engine run. It includes correct-code PR runs only, so
+mutant runs never show up. `fvs-api` serves it:
+- `GET /graph?upTo=`
+- `GET /nodes/{id}`, which returns the node, its dependencies, its dependents
+  and its proof records
+- `GET /prs`, `GET /prs/{n}`
+- `POST /reviews/{id}`: approve locks the node, reject blocks it. Rejecting a
+  node that admitted nodes depend on is refused (409).
+
+Inserting an edge checks the same rules as the frontend's `validate()`.
+`tools/validate_graph.ts` runs the frontend's own `validate()` on an export.
+
+**Example graph.** `fvs example-graph` builds one from the hand-written
+PR 1 model, and it passes `validate()`. Commands:
+
+```
+fvs example-graph --eval example
+fvs serve --eval example --run example-pr1          # http://127.0.0.1:8787
+fvs export --eval example --run example-pr1 --out graph.json
+(cd spec-graph-explorer && npx vite-node <fvs>/tools/validate_graph.ts graph.json)
+```
+
+**Seed assumptions** come from `toolq-bench/interface/assumptions.yaml`
+(a draft waiting for audit). Each has a `since` PR. The snapshot leaves out
+later entries, and the store inserts an assumption only from its PR on and
+hides it from earlier views. This keeps `heapq` (PR 6) and done callbacks
+(PR 7) from reaching the engine early.
+
+The original mapping notes follow.
+
 
 Source: `spec-graph-explorer/docs/schema.md`. The API (M1) serves
 `{ graph: { nodes, edges, prs, proofHistory }, meta }`, built from one

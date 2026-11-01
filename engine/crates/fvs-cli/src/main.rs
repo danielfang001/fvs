@@ -44,6 +44,21 @@ enum Cmd {
     },
     /// Which reference specs (held out) are still stubs.
     ReferenceStatus,
+    /// Build the example graph (hand-written PR 1 model) into runs/<eval>/fvs.db.
+    ExampleGraph { #[arg(long, default_value = "example")] eval: String },
+    /// Write one run's graph in the frontend's JSON format.
+    Export {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long = "up-to")] up_to: Option<u32>,
+        #[arg(long)] out: PathBuf,
+    },
+    /// Serve one run's graph over HTTP for the frontend.
+    Serve {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long, default_value_t = 8787)] port: u16,
+    },
     /// One agent call in a workspace folder (through the cache).
     Agent {
         #[arg(long)] workspace: PathBuf,
@@ -116,6 +131,30 @@ async fn main() -> Result<()> {
             };
             let out = runner.run(&req)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Cmd::ExampleGraph { eval } => {
+            let db = paths.db(&eval);
+            if db.exists() {
+                bail!("{} exists; pick another --eval or delete it", db.display());
+            }
+            let pool = fvs_store::open(&db).await?;
+            let list: Vec<fvs_store::graph::Assumption> =
+                serde_yaml::from_str(&std::fs::read_to_string(paths.bench().join("interface/assumptions.yaml"))?)?;
+            fvs_store::example::build(&pool, &list).await?;
+            println!("{} (run {})", db.display(), fvs_store::example::RUN);
+        }
+        Cmd::Export { eval, run, up_to, out } => {
+            let pool = fvs_store::open(&paths.db(&eval)).await?;
+            let g = fvs_store::export::graph(&pool, &run, up_to).await?;
+            std::fs::write(&out, serde_json::to_string_pretty(&g)?)?;
+            println!("{}", out.display());
+        }
+        Cmd::Serve { eval, run, port } => {
+            let pool = fvs_store::open(&paths.db(&eval)).await?;
+            let app = fvs_api::router(fvs_api::AppState { pool, run_id: std::sync::Arc::new(run) });
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+            println!("serving on http://127.0.0.1:{port}");
+            fvs_api::serve(listener, app).await?;
         }
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");

@@ -298,7 +298,9 @@ Done, with tests:
 
 **M1 status: done.** `fvs-store/src/export.rs` builds the frontend's
 `GraphFile` from one engine run. It includes correct-code PR runs only, so
-mutant runs never show up. `fvs-api` serves it:
+mutant runs never show up. `fvs serve` serves the explorer itself at `/`
+(the built `spec-graph-explorer/dist/`, rebuilt when its sources changed) and
+the API under `/api`. It prints one line to stdout, the URL to open. The API:
 - `GET /graph?upTo=`
 - `GET /nodes/{id}`, which returns the node, its dependencies, its dependents
   and its proof records
@@ -314,7 +316,7 @@ PR 1 model, and it passes `validate()`. Commands:
 
 ```
 fvs example-graph --eval example
-fvs serve --eval example --run example-pr1          # http://127.0.0.1:8787
+fvs serve --eval example --run example-pr1 --ui <spec-graph-explorer>   # prints http://127.0.0.1:8787/
 fvs export --eval example --run example-pr1 --out graph.json
 (cd spec-graph-explorer && npx vite-node <fvs>/tools/validate_graph.ts graph.json)
 ```

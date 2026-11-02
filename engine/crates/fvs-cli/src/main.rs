@@ -1,7 +1,7 @@
 //! `fvs` command line. M0 exposes the building blocks; `ingest`, `run-pr`,
 //! `review`, `eval` and `report` arrive with their milestones.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use fvs_core::Paths;
 use fvs_eval::{snapshot, Bench, Variant};
@@ -77,11 +77,16 @@ enum Cmd {
         #[arg(long)] run: String,
         #[arg(long)] reviewer: String,
     },
-    /// Serve one run's graph over HTTP for the frontend.
+    /// Serve one run's graph in the Spec Graph Explorer. Prints the URL to open.
     Serve {
         #[arg(long)] eval: String,
         #[arg(long)] run: String,
         #[arg(long, default_value_t = 8787)] port: u16,
+        /// The spec-graph-explorer folder (rebuilt when its sources changed),
+        /// or a built dist/ folder. Defaults to $FVS_UI.
+        #[arg(long)] ui: Option<PathBuf>,
+        /// Serve only the API, under /api.
+        #[arg(long)] api_only: bool,
     },
     /// One agent call in a workspace folder (through the cache).
     Agent {
@@ -206,11 +211,24 @@ async fn main() -> Result<()> {
             std::fs::write(&out, serde_json::to_string_pretty(&g)?)?;
             println!("{}", out.display());
         }
-        Cmd::Serve { eval, run, port } => {
-            let pool = fvs_store::open(&paths.db(&eval)).await?;
-            let app = fvs_api::router(fvs_api::AppState { pool, run_id: std::sync::Arc::new(run) });
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-            println!("serving on http://127.0.0.1:{port}");
+        Cmd::Serve { eval, run, port, ui, api_only } => {
+            let db = paths.db(&eval);
+            if !db.exists() {
+                bail!("no database for eval '{eval}' at {}", db.display());
+            }
+            let pool = fvs_store::open(&db).await?;
+            if !fvs_store::graph::run_exists(&pool, &run).await? {
+                bail!("eval '{eval}' has no run '{run}'");
+            }
+            let ui = if api_only { None } else { Some(explorer_dist(&paths, ui)?) };
+            let app = fvs_api::app(fvs_api::AppState { pool, run_id: std::sync::Arc::new(run) }, ui.as_deref());
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .with_context(|| format!("port {port} is taken; pass --port"))?;
+            match ui {
+                Some(_) => println!("http://127.0.0.1:{port}/"),
+                None => println!("http://127.0.0.1:{port}/api/graph"),
+            }
             fvs_api::serve(listener, app).await?;
         }
         Cmd::ReferenceStatus => {
@@ -224,6 +242,48 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The explorer's built files. Given the explorer's source folder, rebuild
+/// `dist/` first when anything it is built from is newer (build output goes to stderr).
+fn explorer_dist(paths: &Paths, ui: Option<PathBuf>) -> Result<PathBuf> {
+    let dir = ui
+        .or_else(|| std::env::var_os("FVS_UI").map(PathBuf::from))
+        .context("pass --ui <spec-graph-explorer folder>, or set FVS_UI to it")?;
+    if !dir.join("package.json").exists() {
+        if dir.join("index.html").exists() {
+            return Ok(dir);
+        }
+        bail!("{} is neither the spec-graph-explorer folder nor a built dist/", dir.display());
+    }
+    let dist = dir.join("dist");
+    let built = std::fs::metadata(dist.join("index.html")).and_then(|m| m.modified()).ok();
+    let sources = ["src", "index.html", "package.json", "vite.config.ts"].map(|p| dir.join(p));
+    if built.is_none_or(|b| sources.iter().any(|p| newer_than(p, b))) {
+        eprintln!("building the explorer in {}", dir.display());
+        // npm writes its progress to stdout; send it to stderr so stdout holds only the URL.
+        let ok = std::process::Command::new("python3")
+            .arg(paths.memcap())
+            .args(["--gb", "2", "--", "npm", "run", "build"])
+            .current_dir(&dir)
+            .stdout(std::io::stderr())
+            .status()?
+            .success();
+        if !ok {
+            bail!("npm run build failed in {}", dir.display());
+        }
+    }
+    Ok(dist)
+}
+
+/// Whether any file at or under `p` was modified after `t`.
+fn newer_than(p: &std::path::Path, t: std::time::SystemTime) -> bool {
+    let Ok(m) = std::fs::metadata(p) else { return false };
+    if m.is_dir() {
+        std::fs::read_dir(p).into_iter().flatten().flatten().any(|e| newer_than(&e.path(), t))
+    } else {
+        m.modified().is_ok_and(|x| x > t)
+    }
 }
 
 /// Show each node waiting for review (new specs, observation functions) and

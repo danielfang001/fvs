@@ -293,7 +293,8 @@ impl Engine<'_> {
         let locked = graph::locked_specs(self.pool, &self.cfg.run).await?;
 
         // 3. Agent stages.
-        let ws = workspace::prepare(self.paths, &vis, &rd.join(format!("work/pr{pr:02}")), pr, &tag, base.as_deref())?;
+        let work = self.paths.work_dir(&self.cfg.eval, &self.cfg.run)?.join(format!("pr{pr:02}"));
+        let ws = workspace::prepare(self.paths, &vis, &work, pr, &tag, base.as_deref())?;
         // The prompts say `<script> model` etc.; the allowed command is built the same way in `stage`.
         let script = self.paths.root.join("engine/bin/fvs-check").display().to_string();
         let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked, check: &script };

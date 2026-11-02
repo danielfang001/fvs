@@ -203,8 +203,22 @@ the REPL is built from tag v4.34.0 with the toolchain set to 4.34.1.
   - The snapshot is read-only.
 - **Agents** have no web or network tools. They get `Read`, `Write`, `Edit`,
   `Glob` and `Grep`, all confined to the workspace, and get `Bash` only when a
-  stage needs a check command. Even then, only the exact listed commands run;
-  `--permission-prompts none` denies everything else.
+  stage needs a check command. Even then, only the exact listed commands and
+  Claude Code's read-only commands (`cat`, `ls`, `grep` and the like, on paths
+  inside the workspace) run; `--permission-prompts none` denies everything else.
+- **No git history in reach** (fixed 2026-11-02). Git is one of those read-only
+  commands, and from a workspace inside the fvs checkout `git log` and
+  `git show` reached the checkout's history, which holds the answer key. Runs
+  `full-0` and `full-2` printed commit subjects and freeze tag names this way
+  (no file contents). Three layers now:
+  1. Work folders live outside the checkout (`FVS_WORK`, default `~/.fvs-work`),
+     and the runner refuses to start an agent if git finds any repository
+     from its workspace.
+  2. `GIT_CEILING_DIRECTORIES` stops git from searching above the workspace.
+  3. `--disallowedTools Bash(git:*)` denies every git command.
+  Probed with real calls: from a folder inside the checkout the call is refused;
+  from `~/.fvs-work`, `git --version`, `git log` and
+  `git -C <checkout> log` are all denied, and the check command still runs.
 - **The runner checks the tool list.** It reads the tools and MCP servers the
   session reports at start, and fails the call (without caching it) if
   anything outside that list appears. Every transcript is audited for reads

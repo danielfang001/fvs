@@ -104,6 +104,7 @@ impl Runner {
     }
 
     fn call(&self, req: &AgentReq) -> Result<AgentOut> {
+        no_git_above(&req.workspace)?;
         let mut cmd = Command::new(&self.claude_bin);
         cmd.current_dir(&req.workspace)
             .arg("-p")
@@ -119,6 +120,9 @@ impl Runner {
             for c in &req.allowed_commands {
                 cmd.arg(format!("Bash({c})"));
             }
+            // Read-only commands run without approval inside the workspace, and git is
+            // one of them. The workspace has no history the agent needs (diff.patch has it).
+            cmd.args(["--disallowedTools", "Bash(git:*)", "Bash(git *)"]);
         }
         for d in &req.add_dirs {
             cmd.arg("--add-dir").arg(d);
@@ -127,6 +131,10 @@ impl Runner {
             cmd.args(["--resume", s]);
         }
         cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
+        // Second layer: git may not look for a repository above the workspace.
+        if let Some(parent) = req.workspace.parent() {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(d) = req.log_path.parent() {
             std::fs::create_dir_all(d)?;
@@ -292,9 +300,36 @@ fn restore(dir: &Path, req: &AgentReq) -> Result<AgentOut> {
     Ok(out)
 }
 
+/// Refuse to start an agent in a folder from which git finds a repository: the
+/// folder itself, or any folder above it (such as the fvs checkout, whose history
+/// holds the answer key).
+pub fn no_git_above(ws: &Path) -> Result<()> {
+    let o = Command::new("git").arg("-C").arg(ws).args(["rev-parse", "--absolute-git-dir"]).env_remove("GIT_CEILING_DIRECTORIES").env_remove("GIT_DIR").output()?;
+    if o.status.success() {
+        bail!(
+            "refusing to run an agent in {}: git finds the repository {} from there, and its history may hold held-out files",
+            ws.display(),
+            String::from_utf8_lossy(&o.stdout).trim()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_a_workspace_that_can_see_a_git_repo() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join("a/ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        no_git_above(&ws).unwrap();
+        // A repository above the workspace, like the fvs checkout above runs/.
+        assert!(Command::new("git").arg("-C").arg(d.path()).args(["init", "-q"]).status().unwrap().success());
+        let e = no_git_above(&ws).unwrap_err().to_string();
+        assert!(e.contains("refusing to run an agent"), "{e}");
+    }
 
     /// A fake `claude` that writes a file into the workspace and prints a result event.
     fn fake_claude(dir: &Path) -> String {

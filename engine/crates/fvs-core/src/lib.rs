@@ -2,7 +2,7 @@
 
 pub mod visible;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -55,6 +55,22 @@ impl Paths {
     }
     pub fn run_dir(&self, eval_id: &str, run_id: &str) -> PathBuf {
         self.eval_dir(eval_id).join(run_id)
+    }
+    /// Where agent work folders go: `FVS_WORK`, or `~/.fvs-work`. Never inside the
+    /// fvs checkout: from a folder inside it, `git log` and `git show` reach the
+    /// checkout's history, which holds the answer key (found 2026-11-02).
+    pub fn work_root(&self) -> Result<PathBuf> {
+        let root = match std::env::var_os("FVS_WORK") {
+            Some(d) => PathBuf::from(d),
+            None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".fvs-work"),
+        };
+        if is_within(&root, &self.root) {
+            bail!("the work root {} is inside the fvs checkout; set FVS_WORK to a folder outside it", root.display());
+        }
+        Ok(root)
+    }
+    pub fn work_dir(&self, eval_id: &str, run_id: &str) -> Result<PathBuf> {
+        Ok(self.work_root()?.join(eval_id).join(run_id))
     }
     /// Shared across eval runs, so a rerun reuses earlier model calls.
     pub fn llm_cache(&self) -> PathBuf {

@@ -183,6 +183,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(pr["type"], "initial");
         assert_eq!(pr["added"].as_array().unwrap().len(), 5);
+        assert_eq!(pr["timing"], json!({"wallSeconds": 930.0, "agentSeconds": 792.0, "checkSeconds": 95.5}));
         let (st, _) = call(&app, "GET", "/api/prs/9", None).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         let (st, n) = call(&app, "GET", "/api/nodes/Example.V1.model", None).await;

@@ -14,16 +14,18 @@ pub struct KeyRow<'a> {
     pub trace: Option<&'a str>,
 }
 
-/// Record one answer-key check of a PR: all its rows share one timestamp.
+/// Record one answer-key check of a PR. Its rows share a check number, one
+/// higher than the PR's previous check.
 pub async fn add_answer_key_check(pool: &Pool, run: &str, pr: u32, key_version: &str, rows: &[KeyRow<'_>]) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let (now,): (String,) = sqlx::query_as("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetch_one(&mut *tx).await?;
+    let (no,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(check_no), 0) + 1 FROM answer_key_checks WHERE run_id = ? AND pr = ?")
+        .bind(run).bind(pr).fetch_one(&mut *tx).await?;
     for r in rows {
         sqlx::query(
-            "INSERT INTO answer_key_checks (run_id, pr, key_version, checked_at, guarantee, config, result, complete, trace)
+            "INSERT INTO answer_key_checks (run_id, pr, check_no, key_version, guarantee, config, result, complete, trace)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(run).bind(pr).bind(key_version).bind(&now)
+        .bind(run).bind(pr).bind(no).bind(key_version)
         .bind(r.guarantee).bind(r.config).bind(r.result).bind(r.complete).bind(r.trace)
         .execute(&mut *tx)
         .await?;
@@ -36,7 +38,7 @@ pub async fn add_answer_key_check(pool: &Pool, run: &str, pr: u32, key_version: 
 /// requires the latest answer-key check of the PR to be against `key_version`
 /// (the answer key as it is now) and to have no violated or missing spec.
 pub async fn answer_key_blocker(pool: &Pool, run: &str, pr: u32, key_version: &str) -> Result<Option<String>> {
-    let latest = sqlx::query("SELECT checked_at, key_version FROM answer_key_checks WHERE run_id = ? AND pr = ? ORDER BY checked_at DESC LIMIT 1")
+    let latest = sqlx::query("SELECT check_no, checked_at, key_version FROM answer_key_checks WHERE run_id = ? AND pr = ? ORDER BY check_no DESC LIMIT 1")
         .bind(run).bind(pr)
         .fetch_optional(pool)
         .await?;
@@ -44,11 +46,12 @@ pub async fn answer_key_blocker(pool: &Pool, run: &str, pr: u32, key_version: &s
         return Ok(Some(format!("PR {pr} of run {run} has no answer-key check")));
     };
     let at: String = latest.get("checked_at");
+    let no: i64 = latest.get("check_no");
     if latest.get::<String, _>("key_version") != key_version {
         return Ok(Some(format!("PR {pr}'s latest answer-key check ({at}) used an older answer key; check again")));
     }
-    let bad = sqlx::query("SELECT guarantee, result FROM answer_key_checks WHERE run_id = ? AND pr = ? AND checked_at = ? AND result != 'holds' ORDER BY guarantee")
-        .bind(run).bind(pr).bind(&at)
+    let bad = sqlx::query("SELECT guarantee, result FROM answer_key_checks WHERE run_id = ? AND pr = ? AND check_no = ? AND result != 'holds' ORDER BY guarantee")
+        .bind(run).bind(pr).bind(no)
         .fetch_all(pool)
         .await?;
     if bad.is_empty() {

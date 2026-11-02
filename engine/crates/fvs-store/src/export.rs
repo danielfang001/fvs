@@ -98,6 +98,18 @@ pub struct Pr {
     pub added: Vec<String>,
     pub gate: Vec<GateAttempt>,
     pub review: Review,
+    /// How long the engine took on this PR. Absent for runs from before timing was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Timing>,
+}
+
+/// Seconds. `agent` and `checks` are parts of `wall`; the rest is the engine's own work.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Timing {
+    pub wall_seconds: f64,
+    pub agent_seconds: f64,
+    pub check_seconds: f64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -163,7 +175,7 @@ fn served_result(r: &str) -> &'static str {
 pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<GraphFile> {
     let max = up_to.unwrap_or(u32::MAX) as i64;
     let prs_rows = sqlx::query(
-        "SELECT id, pr, title, description, pr_kind, state, reviewer, review_summary, review_lines
+        "SELECT id, pr, title, description, pr_kind, state, reviewer, review_summary, review_lines, wall_seconds
          FROM pr_runs WHERE run_id = ? AND variant = 'correct' AND pr <= ? ORDER BY pr",
     )
     .bind(run_id).bind(max).fetch_all(pool).await?;
@@ -254,6 +266,15 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
                 }),
                 reason: g.get("reason"),
             }).collect();
+        let timing = match r.get::<Option<f64>, _>("wall_seconds") {
+            None => None,
+            Some(wall_seconds) => {
+                let sum = |table: &str| format!("SELECT COALESCE(SUM(wall_seconds), 0.0) FROM {table} WHERE pr_run_id = ?");
+                let agent_seconds: f64 = sqlx::query_scalar(&sum("llm_calls")).bind(prid).fetch_one(pool).await?;
+                let check_seconds: f64 = sqlx::query_scalar(&sum("lean_calls")).bind(prid).fetch_one(pool).await?;
+                Some(Timing { wall_seconds, agent_seconds, check_seconds })
+            }
+        };
         prs.push(Pr {
             number,
             title: r.get("title"),
@@ -265,6 +286,7 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
             added,
             gate,
             review: Review { reviewer: r.get("reviewer"), summary: r.get("review_summary"), lines: r.get("review_lines") },
+            timing,
         });
     }
 

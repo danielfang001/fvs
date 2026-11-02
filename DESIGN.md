@@ -447,7 +447,10 @@ is given away.
   `wall_seconds` on `pr_runs`, whether it admits, fails or errors. Every Lean
   check it runs is a `lean_calls` row with its own `wall_seconds` (stage
   checks, admission checks, counterexample replays); agent calls already had
-  `llm_calls.wall_seconds`. `fvs run-pr` prints the split, for example
+  `llm_calls.wall_seconds`. Both call tables also have `started_at` and
+  `finished_at` (to the millisecond), so a finished run can be replayed in
+  order. Run `full-2` predates this; its times were filled in from its log
+  files' modification times. `fvs run-pr` prints the split, for example
   `took 23m 10s: agent 18m 02s, Lean checks 4m 51s, other 17s`.
 - **First attempt** (run `full-0`): the prompt named the wrong check command,
   so the agent couldn't run the check tool. It still produced a model the

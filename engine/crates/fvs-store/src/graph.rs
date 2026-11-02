@@ -396,8 +396,11 @@ pub async fn set_pr_wall_time(pool: &Pool, pr_run_id: i64, wall_seconds: f64) ->
 
 /// One Lean job the pipeline ran (a stage check, or a counterexample replay).
 pub async fn add_lean_call(pool: &Pool, run_id: &str, pr_run_id: i64, stage: &str, kind: &str, wall_seconds: f64, ok: bool, log_path: Option<&str>) -> Result<()> {
-    sqlx::query("INSERT INTO lean_calls (run_id, pr_run_id, stage, kind, wall_seconds, ok, log_path) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .bind(run_id).bind(pr_run_id).bind(stage).bind(kind).bind(wall_seconds).bind(ok).bind(log_path)
+    sqlx::query(&format!(
+        "INSERT INTO lean_calls (run_id, pr_run_id, stage, kind, wall_seconds, ok, log_path, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, {STARTED}, {NOW})"
+    ))
+    .bind(run_id).bind(pr_run_id).bind(stage).bind(kind).bind(wall_seconds).bind(ok).bind(log_path).bind(wall_seconds)
         .execute(pool).await?;
     Ok(())
 }
@@ -427,15 +430,20 @@ pub struct LlmCall {
     pub audit: String,
 }
 
+/// SQL for "now" and "now minus the bound number of seconds", to the millisecond.
+/// Call rows are written as the call ends, so these are its end and start.
+const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+const STARTED: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', printf('-%.3f seconds', ?))";
+
 pub async fn add_llm_call(pool: &Pool, run_id: &str, pr_run_id: Option<i64>, c: &LlmCall) -> Result<()> {
-    sqlx::query(
+    sqlx::query(&format!(
         "INSERT INTO llm_calls (run_id, pr_run_id, stage, model, cache_key, cache_hit, input_tokens, output_tokens,
-           cache_read_tokens, cache_write_tokens, usd, wall_seconds, log_path, audit)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
+           cache_read_tokens, cache_write_tokens, usd, wall_seconds, log_path, audit, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {STARTED}, {NOW})"
+    ))
     .bind(run_id).bind(pr_run_id).bind(&c.stage).bind(&c.model).bind(&c.cache_key).bind(c.cache_hit)
     .bind(c.input_tokens as i64).bind(c.output_tokens as i64).bind(c.cache_read_tokens as i64).bind(c.cache_write_tokens as i64)
-    .bind(c.usd).bind(c.wall_seconds).bind(&c.log_path).bind(&c.audit)
+    .bind(c.usd).bind(c.wall_seconds).bind(&c.log_path).bind(&c.audit).bind(c.wall_seconds)
     .execute(pool).await?;
     Ok(())
 }
@@ -458,6 +466,10 @@ mod tests {
         assert_eq!(gap, 754);
         let (secs,): (f64,) = sqlx::query_as("SELECT SUM(wall_seconds) FROM lean_calls WHERE pr_run_id = ?").bind(p1).fetch_one(&pool).await.unwrap();
         assert_eq!(secs, 41.5);
+        // Each call has its start and end; they are its duration apart.
+        let (gap,): (f64,) = sqlx::query_as("SELECT (julianday(finished_at) - julianday(started_at)) * 86400 FROM lean_calls WHERE pr_run_id = ?")
+            .bind(p1).fetch_one(&pool).await.unwrap();
+        assert!((gap - 41.5).abs() < 0.01, "{gap}");
     }
 
     async fn setup() -> (tempfile::TempDir, Pool, i64, i64) {

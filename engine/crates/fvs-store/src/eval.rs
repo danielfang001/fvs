@@ -1,0 +1,88 @@
+//! Eval-harness records. The engine never reads these.
+
+use crate::Pool;
+use anyhow::Result;
+use sqlx::Row;
+
+/// One row of an answer-key check (see `fvs_eval::answer_key`).
+pub struct KeyRow<'a> {
+    pub guarantee: &'a str,
+    pub config: &'a str,
+    /// 'holds', 'violated' or 'missing'.
+    pub result: &'a str,
+    pub complete: Option<bool>,
+    pub trace: Option<&'a str>,
+}
+
+/// Record one answer-key check of a PR: all its rows share one timestamp.
+pub async fn add_answer_key_check(pool: &Pool, run: &str, pr: u32, key_version: &str, rows: &[KeyRow<'_>]) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let (now,): (String,) = sqlx::query_as("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetch_one(&mut *tx).await?;
+    for r in rows {
+        sqlx::query(
+            "INSERT INTO answer_key_checks (run_id, pr, key_version, checked_at, guarantee, config, result, complete, trace)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(run).bind(pr).bind(key_version).bind(&now)
+        .bind(r.guarantee).bind(r.config).bind(r.result).bind(r.complete).bind(r.trace)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Why a PR's eval results can't be scored yet; `None` means they can. Scoring
+/// requires the latest answer-key check of the PR to be against `key_version`
+/// (the answer key as it is now) and to have no violated or missing spec.
+pub async fn answer_key_blocker(pool: &Pool, run: &str, pr: u32, key_version: &str) -> Result<Option<String>> {
+    let latest = sqlx::query("SELECT checked_at, key_version FROM answer_key_checks WHERE run_id = ? AND pr = ? ORDER BY checked_at DESC LIMIT 1")
+        .bind(run).bind(pr)
+        .fetch_optional(pool)
+        .await?;
+    let Some(latest) = latest else {
+        return Ok(Some(format!("PR {pr} of run {run} has no answer-key check")));
+    };
+    let at: String = latest.get("checked_at");
+    if latest.get::<String, _>("key_version") != key_version {
+        return Ok(Some(format!("PR {pr}'s latest answer-key check ({at}) used an older answer key; check again")));
+    }
+    let bad = sqlx::query("SELECT guarantee, result FROM answer_key_checks WHERE run_id = ? AND pr = ? AND checked_at = ? AND result != 'holds' ORDER BY guarantee")
+        .bind(run).bind(pr).bind(&at)
+        .fetch_all(pool)
+        .await?;
+    if bad.is_empty() {
+        return Ok(None);
+    }
+    let list: Vec<String> = bad.iter().map(|r| format!("{} {}", r.get::<String, _>("guarantee"), r.get::<String, _>("result"))).collect();
+    Ok(Some(format!(
+        "PR {pr}'s answer-key check ({at}) is not clean: {}. Investigate: fix the engine's model or the answer key, then check again",
+        list.join(", ")
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scoring_waits_for_a_clean_current_check() {
+        let d = tempfile::tempdir().unwrap();
+        let pool = crate::open(&d.path().join("fvs.db")).await.unwrap();
+        crate::graph::add_run(&pool, "r", "full", 0, "abc", "{}").await.unwrap();
+        let row = |g, result| KeyRow { guarantee: g, config: "{}", result, complete: Some(true), trace: None };
+
+        assert!(answer_key_blocker(&pool, "r", 1, "v2").await.unwrap().unwrap().contains("no answer-key check"));
+        add_answer_key_check(&pool, "r", 1, "v2", &[row("G1", "violated"), row("G2", "holds")]).await.unwrap();
+        let why = answer_key_blocker(&pool, "r", 1, "v2").await.unwrap().unwrap();
+        assert!(why.contains("G1 violated") && !why.contains("G2"), "{why}");
+        // A later clean check clears it...
+        add_answer_key_check(&pool, "r", 1, "v2", &[row("G1", "holds"), row("G2", "holds")]).await.unwrap();
+        assert_eq!(answer_key_blocker(&pool, "r", 1, "v2").await.unwrap(), None);
+        // ...until the answer key changes.
+        assert!(answer_key_blocker(&pool, "r", 1, "v3").await.unwrap().unwrap().contains("older answer key"));
+        // A stub counts against it too.
+        add_answer_key_check(&pool, "r", 1, "v3", &[row("G1", "holds"), row("G3", "missing")]).await.unwrap();
+        assert!(answer_key_blocker(&pool, "r", 1, "v3").await.unwrap().unwrap().contains("G3 missing"));
+    }
+}

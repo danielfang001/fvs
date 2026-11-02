@@ -2,7 +2,7 @@
 
 For each mutant: what a faithful model of the mutated code shows, which
 written assumptions that behavior relies on, and whether the frozen vocabulary
-can express it. Checked 2026-11-01 against `interface/assumptions.yaml` (approved),
+can express it. Checked 2026-11-01 (updated 2026-11-02 for revision 3; see `reference/CHANGELOG.md`) against `interface/assumptions.yaml` (approved),
 `interface/Toolq/Events.lean` and the reference specs.
 
 **Every toolq model relies on** `Lock.atomic`, `Condition.wait`, `Future.atomic`,
@@ -23,7 +23,7 @@ mutated behavior depends on.
 | m02-2 | G1 | `put` accepts after shutdown | Lock.atomic | yes | G1 (accepted after shutdownCalled) |
 | m02-3 | G2 | `appendleft` puts new tasks at the front | Deque.fifo (appendleft) | yes | G2, G2-int |
 | m02-h | none | thread name only | none | yes | none |
-| m03-1 | G3 | two workers peek the same task under the lock, sleep, and both run it; only one removes it | Lock.atomic (two stretches), Sleep.yield, Deque.fifo (`d[0]`, `in`, `remove`) | **gap 1** | G3 once gap 1 is fixed |
+| m03-1 | G3 | two workers peek the same task under the lock, sleep, and both run it; only one removes it | Lock.atomic (two stretches), Sleep.yield, Deque.fifo (`d[0]`, `in`, `remove`) | yes (gap 1, fixed in revision 3) | G3 |
 | m03-2 | G1 | `num_workers=1` starts no worker, so nothing ever runs | Thread.join | yes | G1 (complete run) |
 | m03-h | none | thread names only | none | yes | none |
 | m04-1 | G5 | k + 2 attempts | Attribute.atomic | yes | G5, G4 |
@@ -36,7 +36,7 @@ mutated behavior depends on.
 | m05-h | none | a batch may hold `batch_size + 1` tasks | none | yes | none |
 | m06-1 | G2 → G2' | lower priority numbers run first | Heapq.order | yes | G2', G2'-int (batch size 1) |
 | m06-2 | G2 → G2' | a retried task keeps its first sequence number and jumps ahead | Heapq.order, Attribute.atomic | yes | G2', G2'-int |
-| m06-3 | G2 → G2' | equal priorities make `heappush` compare tasks: the second `submit` raises `TypeError`, the entry stays in the heap, and a later `heappop` can raise in a worker and end it | Heapq.order (TypeError, entry stays), Thread.exception | **gap 2** | G1 once gap 2 is fixed, not G2' |
+| m06-3 | G1 (was G2) | equal priorities make `heappush` compare tasks: the second `submit` raises `TypeError`, the entry stays in the heap, and a later `heappop` can raise in a worker and end it | Heapq.order (TypeError, entry stays), Thread.exception | yes (gap 2, fixed in revision 3) | G1, not G2' |
 | m06-h | none | `[-1]` instead of `[2]` | none | yes | none |
 | m07-1 | G6 | results appended in completion order | Future.callbacks | yes | G6 |
 | m07-2 | G6 | `exc = None`: on a failed call, `fut.result()` raises inside the callback; the exception is swallowed, so the group never resolves | Future.callbacks (swallowed exceptions) | yes | G6 (complete run) |
@@ -47,7 +47,7 @@ mutated behavior depends on.
 | m08-3 | G1 → G1' | a retry goes through `put_many` and is refused (full, or shut down); the worker dies and the task is lost | Thread.exception | yes | G1' (an accepted task rejected), G7-int |
 | m08-h | none | message text | none | yes | none |
 
-## Gap 1: m03-1 and `taken`
+## Gap 1: m03-1 and `taken` (fixed in revision 3, 2026-11-02)
 
 `Events.lean` says `taken t w` is emitted by "the buffer-lock region where
 worker w removes t". In m03-1 the second worker gets the task without
@@ -62,7 +62,7 @@ in which worker w's `take` gets t as the task it will run; in correct code,
 that is the buffer-lock region that removes t". With that, both workers emit
 `taken t`, and G3 is violated.
 
-## Gap 2: m06-3 and `submit` raising something else
+## Gap 2: m06-3 and `submit` raising something else (fixed in revision 3, 2026-11-02)
 
 `Why` has only `shutDown` (RuntimeError) and `full` (QueueFull). When `submit`
 raises `TypeError` from `heappush`, the lock step has no event to emit: the
@@ -82,7 +82,7 @@ when the model is faithful. **Proposed fix**: label a miss `model_lost_bug`
 only when *every* reference spec in force holds on the mutant model. The
 same applies to m04-2 and m01-3, which also break G1.
 
-## Gap 3: shutdown returns can't be paired with their calls (found by the M2 run)
+## Gap 3: shutdown returns can't be paired with their calls (found by the M2 run; fixed in revision 3, 2026-11-02)
 
 Found 2026-11-01 by bounded-checking the reference specs on the engine's PR 1
 model (`runs/m2/full-1`). The engine's model lets two threads call `shutdown`,

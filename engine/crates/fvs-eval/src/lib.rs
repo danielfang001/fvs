@@ -1,6 +1,7 @@
 //! The eval harness. The only crate that reads `toolq-bench/ground_truth/`
 //! and `toolq-bench/versions/`.
 
+pub mod answer_key;
 pub mod reference;
 pub mod snapshot;
 pub mod strip;

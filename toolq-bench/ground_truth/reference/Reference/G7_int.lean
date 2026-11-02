@@ -15,7 +15,8 @@ At each submission's decision (its first `accepted`/`rejected` event; a group
 of k calls is decided as one), with q = tasks waiting in the queue just
 before it:
 1. `rejected _ full` exactly when max_pending is set and q + k > max_pending,
-   unless the submission was refused because of shutdown.
+   unless the submission was refused for another reason (shutdown, or
+   `other`, which is G1's job).
 2. Retries are exempt: `requeued` is never checked against max_pending, and a
    task that was accepted is never accepted or rejected again. -/
 def g7IntDecided (evs : List Event) : Bool :=
@@ -34,7 +35,7 @@ def g7IntDecided (evs : List Event) : Bool :=
         | none => false
       fresh && (!first || match why with
         | some .full => over
-        | some .shutDown => true
+        | some .shutDown | some .other => true
         | none => !over)
     match e with
     | .ext (.accepted t) => decide t none

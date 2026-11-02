@@ -36,7 +36,9 @@ mutants:
                   task.seq = next(self._seq)
               heapq.heappush(self._heap, (-task.priority, task.seq, task))
 - id: m06-3
-  guarantee: G2
+  # Relabelled G2 -> G1 on 2026-11-02 (reference CHANGELOG, revision 3): no task
+  # starts out of order; submit raises TypeError, which breaks G1.
+  guarantee: G1
   desc: 'No tie-breaker: equal priorities compare Task objects and submit crashes.'
   edits:
   - file: toolq/buffer.py

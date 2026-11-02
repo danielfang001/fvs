@@ -123,8 +123,8 @@ def obs (_ : Config) (s : State) : Step → List Event
       [.ext (.callEnded t 1 r), .ext (.resolved t (if r == .ok then .value 1 else .error 1)), .impl (.released t 0)]
     | _ => []
   | .cancel t => [.ext (.cancelCalled t (fut s t == some .pending))]
-  | .shutdown => [.ext (.shutdownCalled true)]
-  | .shutdownReturn => [.ext .shutdownReturned]
+  | .shutdown => [.ext (.shutdownCalled 1 true)]  -- one shutdown call, id 1
+  | .shutdownReturn => [.ext (.shutdownReturned 1)]
 
 def model : Model Ext Impl where
   Config := Config
@@ -139,8 +139,8 @@ def model : Model Ext Impl where
 
 /-! ## Specs (examples of each kind) -/
 
-def isShutdownCalled : Ext → Bool | .shutdownCalled _ => true | _ => false
-def isShutdownReturned : Ext → Bool | .shutdownReturned => true | _ => false
+def isShutdownCalled : Ext → Bool | .shutdownCalled _ _ => true | _ => false
+def isShutdownReturned : Ext → Bool | .shutdownReturned _ => true | _ => false
 def resolvedId : Ext → Option Nat | .resolved t _ => some t | _ => none
 def startedId : Ext → Option Nat | .started t => some t | _ => none
 def acceptedId : Ext → Option Nat | .accepted t => some t | _ => none

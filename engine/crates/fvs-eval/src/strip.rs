@@ -48,6 +48,35 @@ fn since(line: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// Words that name a feature, by the PR that adds it.
+    const FEATURES: &[(u32, &[&str])] = &[
+        (4, &["retr", "requeue"]),
+        (5, &["batch"]),
+        (6, &["priorit", "heap"]),
+        (7, &["group", "callback"]),
+        (8, &["queuefull", "max_pending", "maxpending", "put_many", "why.full", "| full"]),
+    ];
+
+    /// Every interface file, stripped for each PR, mentions no feature of a later PR
+    /// (in code or comments). Revision 3 found `WF.lean` mentioning group calls.
+    #[test]
+    fn interface_reveals_no_later_feature() {
+        let dir = fvs_core::Paths::discover().unwrap().bench().join("interface");
+        let files = [("Toolq/Events.lean", false), ("Toolq/WF.lean", false), ("assumptions.yaml", true)];
+        for pr in 1..=8 {
+            for (f, yaml) in files {
+                let src = std::fs::read_to_string(dir.join(f)).unwrap();
+                let text = if yaml { strip_since_yaml(&src, pr) } else { strip_since(&src, pr) }.to_lowercase();
+                for (from, words) in FEATURES.iter().filter(|(from, _)| *from > pr) {
+                    for w in *words {
+                        let at = text.lines().find(|l| l.contains(w));
+                        assert!(at.is_none(), "PR {pr} copy of {f} mentions `{w}` (a PR {from} feature): {}", at.unwrap());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn keeps_lines_up_to_the_pr() {
         let src = "inductive Opt where\n  | retries (k : Nat)  -- @since 4\n  | priority (p : Int)  -- @since 6\n  deriving Repr\n";

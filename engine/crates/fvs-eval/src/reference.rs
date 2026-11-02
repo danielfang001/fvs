@@ -2,11 +2,15 @@
 //! written by hand as Lean predicates over toolq events. Used for two things:
 //!
 //! 1. **Labeling misses.** When a condition fails to catch a harmful mutant,
-//!    say why: the engine's model of the mutated code doesn't show the bug
-//!    (`model_lost_bug`), the model shows it but no spec in the graph rejects
-//!    it (`spec_too_weak`), or a spec that would have rejected it was removed
-//!    or weakened during the PR and the gate let that through
-//!    (`gate_let_through`).
+//!    say why: the engine's model of the mutated code shows no bug, because
+//!    every reference spec in force holds on it (`model_lost_bug`); the model
+//!    shows it but no spec in the graph rejects it (`spec_too_weak`); or a spec
+//!    that would have rejected it was removed or weakened during the PR and
+//!    the gate let that through (`gate_let_through`).
+//!
+//!    All specs in force count, not only the mutant's labelled guarantee: a
+//!    mutant can break a guarantee other than its label (m01-3 and m04-2 also
+//!    break G1), and a faithful model of it then still shows the bug.
 //! 2. **Coverage after each PR**, independent of which PRs have mutants.
 //!
 //! The checks run in a separate Lean package per run (`eval-pkg/`) that
@@ -40,10 +44,10 @@ impl MissLabel {
 /// What the harness found out about one missed mutant.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct MissFacts {
-    /// Bounded check of the broken guarantee's reference spec on the engine's
-    /// model of the mutated code: `Some(true)` = found a violating run,
-    /// `None` = reference spec not written yet.
-    pub reference_violated: Option<bool>,
+    /// Bounded check of every reference spec in force at the PR on the
+    /// engine's model of the mutated code: (ledger id, found a violating run),
+    /// with `None` for a spec that is still a stub.
+    pub in_force: Vec<(String, Option<bool>)>,
     /// Some spec locked before this PR has a counterexample on the mutant
     /// model, but the PR removed or weakened it.
     pub dropped_spec_would_catch: bool,
@@ -51,13 +55,21 @@ pub struct MissFacts {
     pub mutated_lines_covered: Option<bool>,
 }
 
-/// `None` when the reference spec is missing, so the miss can't be labeled.
+/// `None` when some reference spec in force is missing (or none was checked),
+/// so the miss can't be labeled.
 pub fn label(f: &MissFacts) -> Option<MissLabel> {
-    match f.reference_violated? {
-        false => Some(MissLabel::ModelLostBug),
-        true if f.dropped_spec_would_catch => Some(MissLabel::GateLetThrough),
-        true => Some(MissLabel::SpecTooWeak),
+    if f.in_force.is_empty() {
+        return None;
     }
+    let mut any = false;
+    for (_, v) in &f.in_force {
+        any |= (*v)?;
+    }
+    Some(match any {
+        false => MissLabel::ModelLostBug,
+        true if f.dropped_spec_would_catch => MissLabel::GateLetThrough,
+        true => MissLabel::SpecTooWeak,
+    })
 }
 
 /// Lean name of a ledger id: `G1'` -> `Reference.G1p`, `G2'-int` -> `Reference.G2p_int`
@@ -133,12 +145,17 @@ mod tests {
     fn labels() {
         let mut f = MissFacts::default();
         assert_eq!(label(&f), None);
-        f.reference_violated = Some(false);
+        f.in_force = vec![("G1".into(), Some(false)), ("G2".into(), Some(false))];
         assert_eq!(label(&f), Some(MissLabel::ModelLostBug));
-        f.reference_violated = Some(true);
+        // m06-3: labelled G2 before revision 3, but the model breaks G1. The
+        // model shows the bug, so the miss is not the model's fault.
+        f.in_force = vec![("G1".into(), Some(true)), ("G2".into(), Some(false))];
         assert_eq!(label(&f), Some(MissLabel::SpecTooWeak));
         f.dropped_spec_would_catch = true;
         assert_eq!(label(&f), Some(MissLabel::GateLetThrough));
+        // A stub in force means the miss can't be labeled.
+        f.in_force.push(("G3".into(), None));
+        assert_eq!(label(&f), None);
     }
 
     #[test]

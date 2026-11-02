@@ -44,6 +44,15 @@ enum Cmd {
     },
     /// Which reference specs (held out) are still stubs.
     ReferenceStatus,
+    /// Bounded-check every reference spec in force at a PR on the engine's model
+    /// of the correct code, and record it. Must be clean before that PR is scored.
+    AnswerKeyCheck {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] pr: u32,
+        /// Model to check, `Graph.V<n>`. Defaults to the PR number.
+        #[arg(long)] version: Option<u32>,
+    },
     /// Build the example graph (hand-written PR 1 model) into runs/<eval>/fvs.db.
     ExampleGraph { #[arg(long, default_value = "example")] eval: String },
     /// Write one run's graph in the frontend's JSON format.
@@ -230,6 +239,47 @@ async fn main() -> Result<()> {
                 None => println!("http://127.0.0.1:{port}/api/graph"),
             }
             fvs_api::serve(listener, app).await?;
+        }
+        Cmd::AnswerKeyCheck { eval, run, pr, version } => {
+            use fvs_eval::answer_key::{self, Verdict};
+            let pool = fvs_store::open(&paths.db(&eval)).await?;
+            if !fvs_store::graph::run_exists(&pool, &run).await? {
+                bail!("eval '{eval}' has no run '{run}'");
+            }
+            let bench = Bench::new(&paths.bench());
+            let dir = paths.run_dir(&eval, &run);
+            let outcomes = answer_key::run(&paths, &bench, &dir.join("eval-pkg"), &dir.join("graph"), pr, version.unwrap_or(pr))?;
+            let key = answer_key::key_version(&bench)?;
+            let rows: Vec<_> = outcomes
+                .iter()
+                .map(|o| fvs_store::eval::KeyRow {
+                    guarantee: &o.guarantee,
+                    config: &o.config,
+                    result: o.kind(),
+                    complete: match &o.result {
+                        Verdict::Holds { complete } => Some(*complete),
+                        Verdict::Violated { done, .. } => Some(*done),
+                        Verdict::Missing => None,
+                    },
+                    trace: match &o.result {
+                        Verdict::Violated { trace, .. } => Some(trace.as_str()),
+                        _ => None,
+                    },
+                })
+                .collect();
+            fvs_store::eval::add_answer_key_check(&pool, &run, pr, &key, &rows).await?;
+            for o in &outcomes {
+                let extra = match &o.result {
+                    Verdict::Holds { complete: false } => " (budget ran out before the search finished)".to_string(),
+                    Verdict::Violated { done, trace } => format!("\n    {} run: {trace}", if *done { "complete" } else { "partial" }),
+                    _ => String::new(),
+                };
+                println!("{:8} {:9} {}{extra}", o.guarantee, o.kind(), o.config);
+            }
+            match fvs_store::eval::answer_key_blocker(&pool, &run, pr, &key).await? {
+                None => println!("clean: PR {pr} of {run} can be scored"),
+                Some(why) => bail!("{why}"),
+            }
         }
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");

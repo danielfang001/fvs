@@ -229,8 +229,10 @@ vocabulary next to the reference specs.
 
 1. **Miss labels.** When a harmful mutant is not caught, the miss gets one of
    three labels:
-   - `model_lost_bug`: the reference spec holds on the engine's model of the
-     mutated code (bounded check), so the model doesn't show the bug;
+   - `model_lost_bug`: every reference spec in force holds on the engine's
+     model of the mutated code (bounded check), so the model doesn't show the
+     bug. All specs in force count, not only the labelled guarantee: m01-3
+     and m04-2 also break G1, and a model showing that still shows the bug;
    - `gate_let_through`: the model shows the bug, and a spec locked before
      the PR would have caught it, but the PR removed or weakened that spec;
    - `spec_too_weak`: the model shows the bug, but no spec rejects it.
@@ -242,6 +244,25 @@ vocabulary next to the reference specs.
 
 Also reported: what caught each mutant (re-proof, bounded check, or which gate
 layer).
+
+3. **Answer-key check (standing rule).** Before any eval result for a PR is
+   trusted, `fvs answer-key-check --eval E --run R --pr K` bounded-checks every
+   reference spec in force at PR K on the engine's model of the *correct* code
+   (`Graph.V<K>`, all its configs) and records the result in
+   `answer_key_checks`. Correct code breaks no guarantee, so a violation means
+   the engine's model or the answer key is wrong. It is investigated, and the
+   one at fault is fixed (rerun the PR, or change the answer key with
+   approval and refreeze), before anything from that PR is scored. Scoring
+   calls `fvs_store::eval::answer_key_blocker`, which refuses unless the
+   latest check of that PR is clean (no violated or missing spec) and was made
+   against the current answer key (the hash of `FROZEN`).
+
+### Answer key revisions
+
+`ground_truth/reference/CHANGELOG.md` lists every change to the frozen files,
+with its freeze tag. Current: `reference-frozen-v2` (2026-11-02), vocabulary
+revision 3. It fixed gaps 1 to 3 (`taken` follows the task a worker will run,
+`Why.other`, shutdown call ids) and relabelled m06-3 from G2 to G1.
 
 ### Ledger (corrected 2026-11-01)
 

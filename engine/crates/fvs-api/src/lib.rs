@@ -6,6 +6,7 @@
 //! - `GET /nodes/{id}`: one node, its proof records, and the nodes it depends on and that depend on it
 //! - `GET /prs`, `GET /prs/{number}`
 //! - `POST /reviews/{id}` with `{decision: "approve" | "reject", reviewer, minutes?, note?}`
+//! - `GET /events?after=<id>&limit=<n>`, `GET /status`: the live view (DESIGN.md section 10)
 //!
 //! Errors come back as `{error: "..."}` with status 404 (unknown node or PR)
 //! or 409 (a review the graph's rules don't allow).
@@ -53,6 +54,8 @@ pub fn router(state: AppState) -> Router {
         .route("/prs", get(get_prs))
         .route("/prs/{number}", get(get_pr))
         .route("/reviews/{id}", post(post_review))
+        .route("/events", get(get_events))
+        .route("/status", get(get_status))
         // Without this, a mistyped API path would get the explorer's index.html.
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "no such API route".into()) })
         // The frontend dev server runs on another port.
@@ -105,12 +108,30 @@ async fn get_pr(State(s): State<AppState>, Path(number): Path<u32>) -> Result<Js
     Ok(Json(json!(pr)))
 }
 
+#[derive(Deserialize)]
+struct EventsQuery {
+    after: Option<i64>,
+    limit: Option<u32>,
+}
+
+async fn get_events(State(s): State<AppState>, Query(q): Query<EventsQuery>) -> Result<Json<serde_json::Value>, ApiError> {
+    let events = fvs_store::events::after(&s.pool, &s.run_id, q.after.unwrap_or(0), q.limit.unwrap_or(500)).await.map_err(internal)?;
+    let last_id = events.last().map(|e| e.id).unwrap_or(q.after.unwrap_or(0));
+    Ok(Json(json!({ "events": events, "lastId": last_id })))
+}
+
+async fn get_status(State(s): State<AppState>) -> Result<Json<fvs_store::events::Status>, ApiError> {
+    Ok(Json(fvs_store::events::status(&s.pool, &s.run_id).await.map_err(internal)?))
+}
+
 async fn post_review(State(s): State<AppState>, Path(id): Path<String>, Json(r): Json<ReviewIn>) -> Result<Json<serde_json::Value>, ApiError> {
     graph::review_node(&s.pool, &s.run_id, &id, &r).await.map_err(|e| {
         let msg = e.to_string();
         let code = if msg.starts_with("unknown node") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT };
         ApiError(code, msg)
     })?;
+    let pr = full(&s, None).await?.graph.nodes.iter().find(|n| n.id == id).and_then(|n| n.added_in_pr);
+    let _ = fvs_store::events::add(&s.pool, &s.run_id, pr, "graph_changed", json!({ "reason": "reviewed" })).await;
     get_node(State(s), Path(id)).await
 }
 
@@ -190,6 +211,26 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(n["node"]["codeRef"]["paths"][0], "toolq/queue.py");
         assert_eq!(n["dependsOn"].as_array().unwrap().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn serves_events_and_status() {
+        let (_d, app) = test_app().await;
+        let (st, e) = call(&app, "GET", "/api/events", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(e, json!({"events": [], "lastId": 0}));
+        let (_, s) = call(&app, "GET", "/api/status", None).await;
+        assert_eq!(s["active"], serde_json::Value::Null);
+        assert_eq!(s["prs"][0]["status"], "admitted");
+        // A review tells the live view the graph changed.
+        call(&app, "POST", "/api/reviews/Example.V1.startsInOrder", Some(json!({"decision": "approve", "reviewer": "test"}))).await;
+        let (_, e) = call(&app, "GET", "/api/events?after=0", None).await;
+        assert_eq!(e["events"][0]["kind"], "graph_changed");
+        assert_eq!(e["events"][0]["data"]["reason"], "reviewed");
+        assert_eq!(e["events"][0]["pr"], 1);
+        let (_, e2) = call(&app, "GET", &format!("/api/events?after={}", e["lastId"]), None).await;
+        assert_eq!(e2["events"], json!([]));
+        assert_eq!(e2["lastId"], e["lastId"]);
     }
 
     #[tokio::test]

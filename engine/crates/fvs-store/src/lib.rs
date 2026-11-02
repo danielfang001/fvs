@@ -2,6 +2,7 @@
 //! runs of the same eval can write at once.
 
 pub mod eval;
+pub mod events;
 pub mod example;
 pub mod export;
 pub mod graph;

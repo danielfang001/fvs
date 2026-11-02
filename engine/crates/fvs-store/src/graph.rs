@@ -382,6 +382,15 @@ pub async fn set_pr_status(pool: &Pool, pr_run_id: i64, status: &str, graph_comm
     Ok(())
 }
 
+pub async fn pr_status(pool: &Pool, pr_run_id: i64) -> Result<String> {
+    Ok(sqlx::query_scalar("SELECT status FROM pr_runs WHERE id = ?").bind(pr_run_id).fetch_one(pool).await?)
+}
+
+/// Money spent on a PR run's agent calls (cache hits cost nothing).
+pub async fn pr_usd(pool: &Pool, pr_run_id: i64) -> Result<f64> {
+    Ok(sqlx::query_scalar("SELECT COALESCE(SUM(usd), 0.0) FROM llm_calls WHERE pr_run_id = ? AND cache_hit = 0").bind(pr_run_id).fetch_one(pool).await?)
+}
+
 /// Record a PR run's duration, ending now. Called once, when the run admits, fails or errors.
 pub async fn set_pr_wall_time(pool: &Pool, pr_run_id: i64, wall_seconds: f64) -> Result<()> {
     sqlx::query(

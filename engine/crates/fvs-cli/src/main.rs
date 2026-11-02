@@ -391,7 +391,10 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
         };
         let r = fvs_store::graph::ReviewIn { decision: decision.into(), reviewer: reviewer.into(), minutes: Some(minutes), note };
         match fvs_store::graph::review_node(&pool, run, &n.id, &r).await {
-            Ok(()) => println!("  {} ({minutes:.1} min)", if decision == "approve" { "approved" } else { "rejected" }),
+            Ok(()) => {
+                println!("  {} ({minutes:.1} min)", if decision == "approve" { "approved" } else { "rejected" });
+                let _ = fvs_store::events::add(&pool, run, n.added_in_pr, "graph_changed", serde_json::json!({ "reason": "reviewed" })).await;
+            }
             Err(e) => println!("  not recorded: {e}"),
         }
     }

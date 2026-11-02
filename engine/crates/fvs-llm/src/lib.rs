@@ -75,6 +75,7 @@ struct Entry {
     deleted: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Runner {
     pub cache_dir: PathBuf,
     /// The `claude` binary; tests point this at a fake.
@@ -85,6 +86,12 @@ impl Runner {
     pub fn new(cache_dir: PathBuf) -> Runner {
         let claude_bin = std::env::var("FVS_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
         Runner { cache_dir, claude_bin }
+    }
+
+    /// Whether `run` would answer `req` from the cache (so no session runs).
+    pub fn is_cached(&self, req: &AgentReq) -> Result<bool> {
+        let key = cache_key(req, &hash_tree(&req.workspace)?);
+        Ok(self.cache_dir.join(&key).join("entry.json").is_file())
     }
 
     pub fn run(&self, req: &AgentReq) -> Result<AgentOut> {

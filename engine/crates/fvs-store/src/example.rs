@@ -115,5 +115,6 @@ pub async fn build(pool: &Pool, assumptions: &[Assumption]) -> Result<()> {
     add_gate_attempt(pool, pr, 1, "passed", None, "First PR: no locked specs yet. Three new external specs, one proved and two bounded.").await?;
     set_pr_review(pool, pr, None, "3 new external specs and the observation function wait for review.", 3).await?;
     set_pr_state(pool, pr, "merged").await?;
+    set_pr_status(pool, pr, "admitted", None).await?;
     Ok(())
 }

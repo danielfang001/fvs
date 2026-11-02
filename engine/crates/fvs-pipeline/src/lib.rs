@@ -13,6 +13,7 @@
 //!    and tag the graph repo.
 
 pub mod check;
+pub mod live;
 pub mod prompts;
 pub mod workspace;
 
@@ -167,6 +168,11 @@ impl Engine<'_> {
         graph::add_llm_call(self.pool, &self.cfg.run, Some(pr_run_id), &c).await
     }
 
+    /// Append a live-view event. Never fails the run.
+    async fn event(&self, pr: u32, kind: &str, data: serde_json::Value) {
+        let _ = fvs_store::events::add(self.pool, &self.cfg.run, Some(pr), kind, data).await;
+    }
+
     /// One agent stage with feedback rounds. Returns the engine's own final report.
     async fn stage(&self, ws: &workspace::Workspace, pr_run_id: i64, name: &str, kind: Kind, prompt: String, summary: &mut PrSummary) -> Result<Vec<String>> {
         let check_cmd = format!("{} {}", self.paths.root.join("engine/bin/fvs-check").display(), name);
@@ -192,7 +198,24 @@ impl Engine<'_> {
                 repeat: self.cfg.repeat,
                 log_path: log.clone(),
             };
-            let out = self.runner.run(&req)?;
+            self.event(ws.pr, "stage_started", serde_json::json!({ "stage": name, "round": round })).await;
+            // Follow the session's log while it runs, unless the answer comes from the cache.
+            let follower = if self.runner.is_cached(&req)? {
+                None
+            } else {
+                Some(live::Follower::start(self.pool.clone(), self.cfg.run.clone(), ws.pr, name.to_string(), round, log.clone()))
+            };
+            // The call blocks for minutes; run it off the async threads so the follower keeps going.
+            let (runner, call) = (self.runner.clone(), req.clone());
+            let result = tokio::task::spawn_blocking(move || runner.run(&call)).await?;
+            if let Some(f) = follower {
+                f.finish().await;
+            }
+            let out = result?;
+            self.event(ws.pr, "agent_call_finished", serde_json::json!({
+                "stage": name, "round": round, "seconds": out.cost.wall_seconds,
+                "usd": if out.cache_hit { 0.0 } else { out.cost.usd }, "cacheHit": out.cache_hit,
+            })).await;
             self.log_call(pr_run_id, name, &out, &log).await?;
             summary.calls += 1;
             summary.agent_seconds += out.cost.wall_seconds;
@@ -203,12 +226,13 @@ impl Engine<'_> {
                 summary.notes.push(format!("{name} round {round}: audit {:?}", out.audit));
             }
             let report_path = logs.join(format!("{name}-{round}.report.txt"));
-            let report = self.check(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr }, kind, pr_run_id, name, Some(&report_path), summary).await?;
+            let report = self.check(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr }, kind, pr_run_id, name, round, Some(&report_path), summary).await?;
             std::fs::write(&report_path, report.join("\n"))?;
             let fails = failures(&report);
             // In the specs stage, a draft the model breaks is a finding, not a failure to fix.
             let blocking: Vec<&&String> = fails.iter().filter(|l| !(kind == Kind::Specs && l.contains("breaks this draft"))).collect();
             if blocking.is_empty() || round == self.cfg.rounds {
+                self.event(ws.pr, "stage_finished", serde_json::json!({ "stage": name, "ok": blocking.is_empty() })).await;
                 summary.notes.push(format!("{name}: {} after {} round(s); agent said: {}", if blocking.is_empty() { "passed" } else { "still failing" }, round + 1, out.result_text.chars().take(600).collect::<String>()));
                 return Ok(report);
             }
@@ -219,11 +243,16 @@ impl Engine<'_> {
     }
 
     /// Run `check::run`, timing it and logging it in `lean_calls`.
-    async fn check(&self, pkg: &Pkg<'_>, kind: Kind, pr_run_id: i64, stage: &str, log: Option<&Path>, summary: &mut PrSummary) -> Result<Vec<String>> {
+    async fn check(&self, pkg: &Pkg<'_>, kind: Kind, pr_run_id: i64, stage: &str, round: u32, log: Option<&Path>, summary: &mut PrSummary) -> Result<Vec<String>> {
         let t0 = std::time::Instant::now();
         let report = check::run(pkg, kind)?;
         let secs = t0.elapsed().as_secs_f64();
         summary.check_seconds += secs;
+        let fails = failures(&report);
+        self.event(pkg.pr, "check_finished", serde_json::json!({
+            "stage": stage, "round": round, "seconds": secs, "ok": fails.is_empty(), "failCount": fails.len(),
+            "fails": fails.iter().take(20).map(|l| live::clip(l, 300)).collect::<Vec<_>>(),
+        })).await;
         let log = log.map(|p| p.display().to_string());
         let kind = format!("check {}", format!("{kind:?}").to_lowercase());
         graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, stage, &kind, secs, failures(&report).is_empty(), log.as_deref()).await?;
@@ -239,6 +268,21 @@ impl Engine<'_> {
         let wall = t0.elapsed().as_secs_f64();
         if let Some(id) = pr_run_id {
             graph::set_pr_wall_time(self.pool, id, wall).await?;
+            let (status, usd, error) = match &result {
+                Ok(s) => {
+                    let st: String = graph::pr_status(self.pool, id).await.unwrap_or_default();
+                    (if st == "admitted" { "admitted" } else { "failed" }, s.usd, None)
+                }
+                Err(e) => {
+                    graph::set_pr_status(self.pool, id, "error", None).await?;
+                    (
+                        "error",
+                        graph::pr_usd(self.pool, id).await.unwrap_or(0.0),
+                        Some(live::clip(&format!("{e:#}"), 1000)),
+                    )
+                }
+            };
+            self.event(pr, "run_finished", serde_json::json!({ "status": status, "seconds": wall, "usd": usd, "error": error })).await;
         }
         let mut summary = result?;
         summary.wall_seconds = wall;
@@ -285,6 +329,7 @@ impl Engine<'_> {
         .await?;
         summary.pr_run_id = pr_run_id;
         *id_out = Some(pr_run_id);
+        self.event(pr, "run_started", serde_json::json!({ "variant": variant.as_str(), "model": self.cfg.model })).await;
         for (id, t) in &ticket.requirements {
             graph::add_requirement(self.pool, pr_run_id, id, t).await?;
         }
@@ -311,14 +356,16 @@ impl Engine<'_> {
         self.stage(&ws, pr_run_id, "proofs", Kind::Proofs, prompts::proofs(&c, &summary.drafts), &mut summary).await?;
 
         // 4. Into the graph repo; the checks that count.
+        self.event(pr, "stage_started", serde_json::json!({ "stage": "admission", "round": 0 })).await;
         workspace::collect(&ws, &vis)?;
         let pkg = Pkg { paths: self.paths, dir: &gdir, pr };
-        let model_report = self.check(&pkg, Kind::Model, pr_run_id, "admission", None, &mut summary).await?;
-        let specs_report = self.check(&pkg, Kind::Specs, pr_run_id, "admission", None, &mut summary).await?;
+        let model_report = self.check(&pkg, Kind::Model, pr_run_id, "admission", 0, None, &mut summary).await?;
+        let specs_report = self.check(&pkg, Kind::Specs, pr_run_id, "admission", 0, None, &mut summary).await?;
         if !failures(&model_report).is_empty() || failures(&specs_report).iter().any(|l| !l.contains("breaks this draft")) {
+            self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
             return self.fail(pr_run_id, "the graph repo copy fails its checks", summary).await;
         }
-        let proofs_report = if pkg.proofs_file().is_file() { self.check(&pkg, Kind::Proofs, pr_run_id, "admission", None, &mut summary).await? } else { vec![] };
+        let proofs_report = if pkg.proofs_file().is_file() { self.check(&pkg, Kind::Proofs, pr_run_id, "admission", 0, None, &mut summary).await? } else { vec![] };
         let v = pkg.v();
         let proved: Vec<String> = drafts
             .iter()
@@ -353,6 +400,8 @@ impl Engine<'_> {
         git(&gdir, &["tag", "-f", &format!("pr-{pr:02}")])?;
         let head = git(&gdir, &["rev-parse", "--short", "HEAD"])?;
         graph::set_pr_status(self.pool, pr_run_id, "admitted", Some(head.trim())).await?;
+        self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": true })).await;
+        self.event(pr, "graph_changed", serde_json::json!({ "reason": "admitted" })).await;
         Ok(summary)
     }
 

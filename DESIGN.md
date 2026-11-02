@@ -460,7 +460,10 @@ is given away.
   `llm_calls.wall_seconds`. Both call tables also have `started_at` and
   `finished_at` (to the millisecond), so a finished run can be replayed in
   order. Run `full-2` predates this; its times were filled in from its log
-  files' modification times. `fvs run-pr` prints the split, for example
+  files' modification times. **Durations count only time the machine was
+  awake** (the clock they use stops during sleep); start and end times are
+  clock times. So a run that spanned a closed lid shows, for example,
+  `wall_seconds` of 43 minutes between a start and end 1h 54m apart (`full-3`). `fvs run-pr` prints the split, for example
   `took 23m 10s: agent 18m 02s, Lean checks 4m 51s, other 17s`.
 - **First attempt** (run `full-0`): the prompt named the wrong check command,
   so the agent couldn't run the check tool. It still produced a model the

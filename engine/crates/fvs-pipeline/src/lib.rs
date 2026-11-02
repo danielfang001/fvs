@@ -150,7 +150,7 @@ impl Engine<'_> {
         self.paths.run_dir(&self.cfg.eval, &self.cfg.run)
     }
 
-    async fn log_call(&self, pr_run_id: i64, stage: &str, out: &AgentOut, log: &Path) -> Result<()> {
+    async fn log_call(&self, pr_run_id: i64, stage: &str, out: &AgentOut, log: &Path, started_at: String) -> Result<()> {
         let c = graph::LlmCall {
             stage: stage.into(),
             model: self.cfg.model.clone(),
@@ -164,6 +164,7 @@ impl Engine<'_> {
             wall_seconds: out.cost.wall_seconds,
             log_path: log.display().to_string(),
             audit: serde_json::to_string(&out.audit)?,
+            started_at: Some(started_at),
         };
         graph::add_llm_call(self.pool, &self.cfg.run, Some(pr_run_id), &c).await
     }
@@ -205,6 +206,7 @@ impl Engine<'_> {
             } else {
                 Some(live::Follower::start(self.pool.clone(), self.cfg.run.clone(), ws.pr, name.to_string(), round, log.clone()))
             };
+            let started_at = fvs_store::iso(std::time::SystemTime::now());
             // The call blocks for minutes; run it off the async threads so the follower keeps going.
             let (runner, call) = (self.runner.clone(), req.clone());
             let result = tokio::task::spawn_blocking(move || runner.run(&call)).await?;
@@ -216,7 +218,7 @@ impl Engine<'_> {
                 "stage": name, "round": round, "seconds": out.cost.wall_seconds,
                 "usd": if out.cache_hit { 0.0 } else { out.cost.usd }, "cacheHit": out.cache_hit,
             })).await;
-            self.log_call(pr_run_id, name, &out, &log).await?;
+            self.log_call(pr_run_id, name, &out, &log, started_at).await?;
             summary.calls += 1;
             summary.agent_seconds += out.cost.wall_seconds;
             if !out.cache_hit {
@@ -244,7 +246,7 @@ impl Engine<'_> {
 
     /// Run `check::run`, timing it and logging it in `lean_calls`.
     async fn check(&self, pkg: &Pkg<'_>, kind: Kind, pr_run_id: i64, stage: &str, round: u32, log: Option<&Path>, summary: &mut PrSummary) -> Result<Vec<String>> {
-        let t0 = std::time::Instant::now();
+        let (t0, started_at) = (std::time::Instant::now(), fvs_store::iso(std::time::SystemTime::now()));
         let report = check::run(pkg, kind)?;
         let secs = t0.elapsed().as_secs_f64();
         summary.check_seconds += secs;
@@ -255,7 +257,7 @@ impl Engine<'_> {
         })).await;
         let log = log.map(|p| p.display().to_string());
         let kind = format!("check {}", format!("{kind:?}").to_lowercase());
-        graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, stage, &kind, secs, failures(&report).is_empty(), log.as_deref()).await?;
+        graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, stage, &kind, secs, failures(&report).is_empty(), log.as_deref(), Some(&started_at)).await?;
         Ok(report)
     }
 
@@ -329,6 +331,7 @@ impl Engine<'_> {
         .await?;
         summary.pr_run_id = pr_run_id;
         *id_out = Some(pr_run_id);
+        graph::set_pr_started(self.pool, pr_run_id).await?;
         self.event(pr, "run_started", serde_json::json!({ "variant": variant.as_str(), "model": self.cfg.model })).await;
         for (id, t) in &ticket.requirements {
             graph::add_requirement(self.pool, pr_run_id, id, t).await?;
@@ -379,11 +382,11 @@ impl Engine<'_> {
         for d in drafts.iter().filter(|d| !proved.contains(&d.name)) {
             let lines: Vec<&String> = specs_report.iter().filter(|l| l.contains(&format!("bounded run: {} |", d.name)) || l.contains(&format!("bounded runs: {} |", d.name))).collect();
             if let Some(bad) = lines.iter().find(|l| l.starts_with("FAIL")) {
-                let t0 = std::time::Instant::now();
+                let (t0, started_at) = (std::time::Instant::now(), fvs_store::iso(std::time::SystemTime::now()));
                 let confirmed = self.replay(&pkg, &d.name, bad)?;
                 let secs = t0.elapsed().as_secs_f64();
                 summary.check_seconds += secs;
-                graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, "admission", "replay", secs, confirmed, None).await?;
+                graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, "admission", "replay", secs, confirmed, None, Some(&started_at)).await?;
                 cex_of.insert(d.name.clone(), format!("{}{}", if confirmed { "kernel-checked " } else { "NOT kernel-confirmed " }, bad));
             } else {
                 bound_of.insert(d.name.clone(), lines.iter().map(|l| l.split("bounded runs: ").nth(1).unwrap_or("").to_string()).collect::<Vec<_>>().join("; "));

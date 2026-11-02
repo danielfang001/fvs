@@ -15,6 +15,13 @@ use std::time::Duration;
 
 pub type Pool = SqlitePool;
 
+/// A clock time as ISO, UTC, to the millisecond. Take it when something starts:
+/// durations are measured on a clock that stops while the machine sleeps, so
+/// "end minus duration" is not the start time.
+pub fn iso(t: std::time::SystemTime) -> String {
+    export::iso_ms(t)
+}
+
 /// Open (creating if needed) the database at `path` and apply migrations.
 pub async fn open(path: &Path) -> Result<Pool> {
     if let Some(dir) = path.parent() {

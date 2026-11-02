@@ -32,11 +32,11 @@ pub async fn build(pool: &Pool, assumptions: &[Assumption]) -> Result<()> {
     let call = |stage: &str, secs: f64| LlmCall {
         stage: stage.into(), model: "example".into(), cache_key: format!("example-{stage}"), cache_hit: false,
         input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
-        usd: 0.0, wall_seconds: secs, log_path: String::new(), audit: "{}".into(),
+        usd: 0.0, wall_seconds: secs, log_path: String::new(), audit: "{}".into(), started_at: None,
     };
     add_llm_call(pool, RUN, Some(pr), &call("model", 412.0)).await?;
     add_llm_call(pool, RUN, Some(pr), &call("specs", 380.0)).await?;
-    add_lean_call(pool, RUN, pr, "model", "check model", 95.5, true, None).await?;
+    add_lean_call(pool, RUN, pr, "model", "check model", 95.5, true, None, None).await?;
     set_pr_wall_time(pool, pr, 930.0).await?;
     let seeded = seed_assumptions(pool, RUN, assumptions, 1).await?;
 

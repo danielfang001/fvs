@@ -391,12 +391,20 @@ pub async fn pr_usd(pool: &Pool, pr_run_id: i64) -> Result<f64> {
     Ok(sqlx::query_scalar("SELECT COALESCE(SUM(usd), 0.0) FROM llm_calls WHERE pr_run_id = ? AND cache_hit = 0").bind(pr_run_id).fetch_one(pool).await?)
 }
 
-/// Record a PR run's duration, ending now. Called once, when the run admits, fails or errors.
+/// Mark a PR run as starting now (clock time).
+pub async fn set_pr_started(pool: &Pool, pr_run_id: i64) -> Result<()> {
+    sqlx::query("UPDATE pr_runs SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(pr_run_id).execute(pool).await?;
+    Ok(())
+}
+
+/// Record a PR run's duration, ending now. Called once, when the run admits, fails
+/// or errors. `wall_seconds` counts only time the machine was awake, so it can be
+/// shorter than finished_at minus started_at.
 pub async fn set_pr_wall_time(pool: &Pool, pr_run_id: i64, wall_seconds: f64) -> Result<()> {
     sqlx::query(
         "UPDATE pr_runs SET wall_seconds = ?1,
-           finished_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-           started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', printf('-%d seconds', CAST(?1 AS INTEGER)))
+           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+           started_at = COALESCE(started_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', printf('-%d seconds', CAST(?1 AS INTEGER))))
          WHERE id = ?2",
     )
     .bind(wall_seconds).bind(pr_run_id).execute(pool).await?;
@@ -404,12 +412,12 @@ pub async fn set_pr_wall_time(pool: &Pool, pr_run_id: i64, wall_seconds: f64) ->
 }
 
 /// One Lean job the pipeline ran (a stage check, or a counterexample replay).
-pub async fn add_lean_call(pool: &Pool, run_id: &str, pr_run_id: i64, stage: &str, kind: &str, wall_seconds: f64, ok: bool, log_path: Option<&str>) -> Result<()> {
+pub async fn add_lean_call(pool: &Pool, run_id: &str, pr_run_id: i64, stage: &str, kind: &str, wall_seconds: f64, ok: bool, log_path: Option<&str>, started_at: Option<&str>) -> Result<()> {
     sqlx::query(&format!(
         "INSERT INTO lean_calls (run_id, pr_run_id, stage, kind, wall_seconds, ok, log_path, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, {STARTED}, {NOW})"
+         VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, {STARTED}), {NOW})"
     ))
-    .bind(run_id).bind(pr_run_id).bind(stage).bind(kind).bind(wall_seconds).bind(ok).bind(log_path).bind(wall_seconds)
+    .bind(run_id).bind(pr_run_id).bind(stage).bind(kind).bind(wall_seconds).bind(ok).bind(log_path).bind(started_at).bind(wall_seconds)
         .execute(pool).await?;
     Ok(())
 }
@@ -437,6 +445,8 @@ pub struct LlmCall {
     pub wall_seconds: f64,
     pub log_path: String,
     pub audit: String,
+    /// When the call started (`fvs_store::iso`); None for "end minus duration".
+    pub started_at: Option<String>,
 }
 
 /// SQL for "now" and "now minus the bound number of seconds", to the millisecond.
@@ -448,11 +458,11 @@ pub async fn add_llm_call(pool: &Pool, run_id: &str, pr_run_id: Option<i64>, c: 
     sqlx::query(&format!(
         "INSERT INTO llm_calls (run_id, pr_run_id, stage, model, cache_key, cache_hit, input_tokens, output_tokens,
            cache_read_tokens, cache_write_tokens, usd, wall_seconds, log_path, audit, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {STARTED}, {NOW})"
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, {STARTED}), {NOW})"
     ))
     .bind(run_id).bind(pr_run_id).bind(&c.stage).bind(&c.model).bind(&c.cache_key).bind(c.cache_hit)
     .bind(c.input_tokens as i64).bind(c.output_tokens as i64).bind(c.cache_read_tokens as i64).bind(c.cache_write_tokens as i64)
-    .bind(c.usd).bind(c.wall_seconds).bind(&c.log_path).bind(&c.audit).bind(c.wall_seconds)
+    .bind(c.usd).bind(c.wall_seconds).bind(&c.log_path).bind(&c.audit).bind(&c.started_at).bind(c.wall_seconds)
     .execute(pool).await?;
     Ok(())
 }
@@ -463,9 +473,16 @@ mod tests {
 
     #[tokio::test]
     async fn records_how_long_a_pr_run_took() {
-        let (_d, pool, p1, _) = setup().await;
+        let (_d, pool, p1, p2) = setup().await;
         set_pr_wall_time(&pool, p1, 754.6).await.unwrap();
-        add_lean_call(&pool, "r", p1, "model", "check model", 41.5, true, Some("logs/model-0.report.txt")).await.unwrap();
+        add_lean_call(&pool, "r", p1, "model", "check model", 41.5, true, Some("logs/model-0.report.txt"), None).await.unwrap();
+        // A start time given explicitly wins over "end minus duration" (the machine may have slept).
+        add_lean_call(&pool, "r", p1, "specs", "check specs", 1.0, true, None, Some("2026-11-02T21:39:25.000Z")).await.unwrap();
+        let (s,): (String,) = sqlx::query_as("SELECT started_at FROM lean_calls WHERE stage = 'specs'").fetch_one(&pool).await.unwrap();
+        assert_eq!(s, "2026-11-02T21:39:25.000Z");
+        set_pr_started(&pool, p2).await.unwrap();
+        let (s2,): (Option<String>,) = sqlx::query_as("SELECT started_at FROM pr_runs WHERE id = ?").bind(p2).fetch_one(&pool).await.unwrap();
+        assert!(s2.is_some());
         let (wall, started, finished): (f64, String, String) =
             sqlx::query_as("SELECT wall_seconds, started_at, finished_at FROM pr_runs WHERE id = ?").bind(p1).fetch_one(&pool).await.unwrap();
         assert_eq!(wall, 754.6);
@@ -473,10 +490,10 @@ mod tests {
         let (gap,): (i64,) = sqlx::query_as("SELECT CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', ?) AS INTEGER)")
             .bind(&finished).bind(&started).fetch_one(&pool).await.unwrap();
         assert_eq!(gap, 754);
-        let (secs,): (f64,) = sqlx::query_as("SELECT SUM(wall_seconds) FROM lean_calls WHERE pr_run_id = ?").bind(p1).fetch_one(&pool).await.unwrap();
+        let (secs,): (f64,) = sqlx::query_as("SELECT SUM(wall_seconds) FROM lean_calls WHERE pr_run_id = ? AND stage = 'model'").bind(p1).fetch_one(&pool).await.unwrap();
         assert_eq!(secs, 41.5);
         // Each call has its start and end; they are its duration apart.
-        let (gap,): (f64,) = sqlx::query_as("SELECT (julianday(finished_at) - julianday(started_at)) * 86400 FROM lean_calls WHERE pr_run_id = ?")
+        let (gap,): (f64,) = sqlx::query_as("SELECT (julianday(finished_at) - julianday(started_at)) * 86400 FROM lean_calls WHERE pr_run_id = ? AND stage = 'model'")
             .bind(p1).fetch_one(&pool).await.unwrap();
         assert!((gap - 41.5).abs() < 0.01, "{gap}");
     }

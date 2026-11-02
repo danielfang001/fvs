@@ -429,6 +429,12 @@ is given away.
   14): G2 and G2-int hold. G1 is violated by a false alarm, from a vocabulary
   gap where shutdown returns can't be paired with their calls. See gap 3 in
   `ground_truth/mutant_assumptions.md`.
+- **Timing** (added 2026-11-02): each PR run records its start, end and
+  `wall_seconds` on `pr_runs`, whether it admits, fails or errors. Every Lean
+  check it runs is a `lean_calls` row with its own `wall_seconds` (stage
+  checks, admission checks, counterexample replays); agent calls already had
+  `llm_calls.wall_seconds`. `fvs run-pr` prints the split, for example
+  `took 23m 10s: agent 18m 02s, Lean checks 4m 51s, other 17s`.
 - **First attempt** (run `full-0`): the prompt named the wrong check command,
   so the agent couldn't run the check tool. It still produced a model the
   engine verified (2 proved, 3 bounded), for $7.75. Fixed, and a test now ties

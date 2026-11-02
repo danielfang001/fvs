@@ -382,6 +382,26 @@ pub async fn set_pr_status(pool: &Pool, pr_run_id: i64, status: &str, graph_comm
     Ok(())
 }
 
+/// Record a PR run's duration, ending now. Called once, when the run admits, fails or errors.
+pub async fn set_pr_wall_time(pool: &Pool, pr_run_id: i64, wall_seconds: f64) -> Result<()> {
+    sqlx::query(
+        "UPDATE pr_runs SET wall_seconds = ?1,
+           finished_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+           started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', printf('-%d seconds', CAST(?1 AS INTEGER)))
+         WHERE id = ?2",
+    )
+    .bind(wall_seconds).bind(pr_run_id).execute(pool).await?;
+    Ok(())
+}
+
+/// One Lean job the pipeline ran (a stage check, or a counterexample replay).
+pub async fn add_lean_call(pool: &Pool, run_id: &str, pr_run_id: i64, stage: &str, kind: &str, wall_seconds: f64, ok: bool, log_path: Option<&str>) -> Result<()> {
+    sqlx::query("INSERT INTO lean_calls (run_id, pr_run_id, stage, kind, wall_seconds, ok, log_path) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .bind(run_id).bind(pr_run_id).bind(stage).bind(kind).bind(wall_seconds).bind(ok).bind(log_path)
+        .execute(pool).await?;
+    Ok(())
+}
+
 /// A counterexample on the model; whether it is a code bug or a spec that is
 /// too strong is decided at review.
 pub async fn add_finding(pool: &Pool, run_id: &str, pr_run_id: i64, spec: &str, trace: &str) -> Result<()> {
@@ -423,6 +443,22 @@ pub async fn add_llm_call(pool: &Pool, run_id: &str, pr_run_id: Option<i64>, c: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn records_how_long_a_pr_run_took() {
+        let (_d, pool, p1, _) = setup().await;
+        set_pr_wall_time(&pool, p1, 754.6).await.unwrap();
+        add_lean_call(&pool, "r", p1, "model", "check model", 41.5, true, Some("logs/model-0.report.txt")).await.unwrap();
+        let (wall, started, finished): (f64, String, String) =
+            sqlx::query_as("SELECT wall_seconds, started_at, finished_at FROM pr_runs WHERE id = ?").bind(p1).fetch_one(&pool).await.unwrap();
+        assert_eq!(wall, 754.6);
+        // started_at is finished_at minus the 754 whole seconds.
+        let (gap,): (i64,) = sqlx::query_as("SELECT CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', ?) AS INTEGER)")
+            .bind(&finished).bind(&started).fetch_one(&pool).await.unwrap();
+        assert_eq!(gap, 754);
+        let (secs,): (f64,) = sqlx::query_as("SELECT SUM(wall_seconds) FROM lean_calls WHERE pr_run_id = ?").bind(p1).fetch_one(&pool).await.unwrap();
+        assert_eq!(secs, 41.5);
+    }
 
     async fn setup() -> (tempfile::TempDir, Pool, i64, i64) {
         let d = tempfile::tempdir().unwrap();

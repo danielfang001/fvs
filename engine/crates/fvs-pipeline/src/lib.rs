@@ -51,6 +51,11 @@ pub struct PrSummary {
     pub usd: f64,
     pub calls: u32,
     pub notes: Vec<String>,
+    /// The whole PR run, start to finish.
+    pub wall_seconds: f64,
+    /// Inside it: agent calls (fresh ones; a cache hit takes about no time) and Lean checks.
+    pub agent_seconds: f64,
+    pub check_seconds: f64,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -190,14 +195,16 @@ impl Engine<'_> {
             let out = self.runner.run(&req)?;
             self.log_call(pr_run_id, name, &out, &log).await?;
             summary.calls += 1;
+            summary.agent_seconds += out.cost.wall_seconds;
             if !out.cache_hit {
                 summary.usd += out.cost.usd;
             }
             if !out.audit.clean() {
                 summary.notes.push(format!("{name} round {round}: audit {:?}", out.audit));
             }
-            let report = check::run(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr }, kind)?;
-            std::fs::write(logs.join(format!("{name}-{round}.report.txt")), report.join("\n"))?;
+            let report_path = logs.join(format!("{name}-{round}.report.txt"));
+            let report = self.check(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr }, kind, pr_run_id, name, Some(&report_path), summary).await?;
+            std::fs::write(&report_path, report.join("\n"))?;
             let fails = failures(&report);
             // In the specs stage, a draft the model breaks is a finding, not a failure to fix.
             let blocking: Vec<&&String> = fails.iter().filter(|l| !(kind == Kind::Specs && l.contains("breaks this draft"))).collect();
@@ -211,7 +218,34 @@ impl Engine<'_> {
         unreachable!()
     }
 
+    /// Run `check::run`, timing it and logging it in `lean_calls`.
+    async fn check(&self, pkg: &Pkg<'_>, kind: Kind, pr_run_id: i64, stage: &str, log: Option<&Path>, summary: &mut PrSummary) -> Result<Vec<String>> {
+        let t0 = std::time::Instant::now();
+        let report = check::run(pkg, kind)?;
+        let secs = t0.elapsed().as_secs_f64();
+        summary.check_seconds += secs;
+        let log = log.map(|p| p.display().to_string());
+        let kind = format!("check {}", format!("{kind:?}").to_lowercase());
+        graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, stage, &kind, secs, failures(&report).is_empty(), log.as_deref()).await?;
+        Ok(report)
+    }
+
+    /// One PR, start to finish. Records how long it took (`pr_runs.wall_seconds`)
+    /// whether it admits, fails its checks or stops with an error.
     pub async fn run_pr(&self, bench: &Bench, pr: u32, variant: &Variant) -> Result<PrSummary> {
+        let t0 = std::time::Instant::now();
+        let mut pr_run_id = None;
+        let result = self.run_pr_steps(bench, pr, variant, &mut pr_run_id).await;
+        let wall = t0.elapsed().as_secs_f64();
+        if let Some(id) = pr_run_id {
+            graph::set_pr_wall_time(self.pool, id, wall).await?;
+        }
+        let mut summary = result?;
+        summary.wall_seconds = wall;
+        Ok(summary)
+    }
+
+    async fn run_pr_steps(&self, bench: &Bench, pr: u32, variant: &Variant, id_out: &mut Option<i64>) -> Result<PrSummary> {
         let mut summary = PrSummary::default();
         let rd = self.run_dir();
         let (snap, gdir) = (rd.join("snapshot"), rd.join("graph"));
@@ -250,6 +284,7 @@ impl Engine<'_> {
         })
         .await?;
         summary.pr_run_id = pr_run_id;
+        *id_out = Some(pr_run_id);
         for (id, t) in &ticket.requirements {
             graph::add_requirement(self.pool, pr_run_id, id, t).await?;
         }
@@ -277,12 +312,12 @@ impl Engine<'_> {
         // 4. Into the graph repo; the checks that count.
         workspace::collect(&ws, &vis)?;
         let pkg = Pkg { paths: self.paths, dir: &gdir, pr };
-        let model_report = check::run(&pkg, Kind::Model)?;
-        let specs_report = check::run(&pkg, Kind::Specs)?;
+        let model_report = self.check(&pkg, Kind::Model, pr_run_id, "admission", None, &mut summary).await?;
+        let specs_report = self.check(&pkg, Kind::Specs, pr_run_id, "admission", None, &mut summary).await?;
         if !failures(&model_report).is_empty() || failures(&specs_report).iter().any(|l| !l.contains("breaks this draft")) {
             return self.fail(pr_run_id, "the graph repo copy fails its checks", summary).await;
         }
-        let proofs_report = if pkg.proofs_file().is_file() { check::run(&pkg, Kind::Proofs)? } else { vec![] };
+        let proofs_report = if pkg.proofs_file().is_file() { self.check(&pkg, Kind::Proofs, pr_run_id, "admission", None, &mut summary).await? } else { vec![] };
         let v = pkg.v();
         let proved: Vec<String> = drafts
             .iter()
@@ -296,7 +331,11 @@ impl Engine<'_> {
         for d in drafts.iter().filter(|d| !proved.contains(&d.name)) {
             let lines: Vec<&String> = specs_report.iter().filter(|l| l.contains(&format!("bounded run: {} |", d.name)) || l.contains(&format!("bounded runs: {} |", d.name))).collect();
             if let Some(bad) = lines.iter().find(|l| l.starts_with("FAIL")) {
+                let t0 = std::time::Instant::now();
                 let confirmed = self.replay(&pkg, &d.name, bad)?;
+                let secs = t0.elapsed().as_secs_f64();
+                summary.check_seconds += secs;
+                graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, "admission", "replay", secs, confirmed, None).await?;
                 cex_of.insert(d.name.clone(), format!("{}{}", if confirmed { "kernel-checked " } else { "NOT kernel-confirmed " }, bad));
             } else {
                 bound_of.insert(d.name.clone(), lines.iter().map(|l| l.split("bounded runs: ").nth(1).unwrap_or("").to_string()).collect::<Vec<_>>().join("; "));

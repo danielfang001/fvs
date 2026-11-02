@@ -198,6 +198,11 @@ async fn main() -> Result<()> {
             println!("PR {pr}: drafts {:?}", s.drafts);
             println!("  proved {:?}\n  bounded only {:?}\n  counterexamples {:?}", s.proved, s.bounded, s.counterexamples);
             println!("  {} model calls, ${:.2}", s.calls, s.usd);
+            let other = (s.wall_seconds - s.agent_seconds - s.check_seconds).max(0.0);
+            println!(
+                "  took {}: agent {}, Lean checks {}, other {}",
+                duration(s.wall_seconds), duration(s.agent_seconds), duration(s.check_seconds), duration(other)
+            );
             for n in &s.notes {
                 println!("  note: {n}");
             }
@@ -292,6 +297,16 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `754.2` -> `12m 34s`.
+fn duration(secs: f64) -> String {
+    let s = secs.round() as u64;
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, x) => format!("{x}s"),
+        (0, m, x) => format!("{m}m {x:02}s"),
+        (h, m, x) => format!("{h}h {m:02}m {x:02}s"),
+    }
 }
 
 /// The explorer's built files. Given the explorer's source folder, rebuild

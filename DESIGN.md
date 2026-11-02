@@ -304,12 +304,22 @@ Settled:
 - **Frontend format**: received; see section 8.
 
 Still open:
-1. **Reference specs: written, awaiting your review before they're frozen.**
-   They are in `ground_truth/reference/Reference/`. The vocabulary (revision 2,
-   with fixes A and B) is approved.
+1. **The answer-key check must finish its test cases before we grade.** (Noted
+   2026-11-02.) It only tries the test cases (configs) the engine's agent wrote
+   into its model, and it gives up on large ones after 300,000 runs. On PR 1 of
+   `full-2` it "passed", but the two-shutdown case behind the M2 false alarm
+   was one of the unfinished ones. Before M5 grading: make every model include
+   one smallest test case (one task, one of each kind of call), by a rule in
+   `CONVENTIONS.md` that `fvs-check model` enforces, and have the answer-key
+   check treat "passed but unfinished" on every case as not good enough.
+2. **`Events.lean` points at a held-out file.** The revision 3 status line says
+   "see `ground_truth/reference/CHANGELOG.md` in the bench". The engine can't
+   read it, but the vocabulary shouldn't name held-out paths. Fix needs
+   approval and a refreeze (`reference-frozen-v3`).
 
-The three frontend additions in section 8 were approved; they are being made
-in the frontend repo.
+Settled since: the reference specs were reviewed and frozen
+(`reference-frozen-v1`, then `-v2`); the three frontend additions in section 8
+are in the frontend repo.
 
 ## 7. M0 status
 
@@ -456,3 +466,45 @@ is given away.
   so the agent couldn't run the check tool. It still produced a model the
   engine verified (2 proved, 3 bounded), for $7.75. Fixed, and a test now ties
   the prompt to the allowed command.
+
+## 10. Live view (read-only)
+
+The frontend shows a run as it happens. It never changes anything: starting
+runs and approving nodes stay on the command line.
+
+**How it works.** The engine appends one row per event to an `events` table as
+the run goes. `fvs serve` (a separate process; SQLite in WAL mode lets it read
+while `run-pr` writes) serves them. The browser polls about once a second for
+events after the last id it has. On a `graph_changed` event it fetches
+`api/graph` again; it never rebuilds the graph from events, so the graph has
+one source of truth. A push stream (SSE) can replace polling later without
+changing anything else. Events are for a person watching: they never go into
+an agent's folder, and answer-key results never appear in them.
+
+**API** (all under `/api`, JSON, camelCase):
+- `GET /events?after=<id>&limit=<n>` -> `{ events: Event[], lastId: number }`.
+  Oldest first; `after` defaults to 0, `limit` to 500 (at most 2000).
+- `GET /status` -> `{ run, active, prs, lastEventId }`:
+  - `active`: `{ pr, stage, round, since }` while a stage runs, else `null`;
+  - `prs`: `[{ pr, status, startedAt, finishedAt, wallSeconds, usd }]`, with
+    `status` one of `running`, `admitted`, `failed`, `error`.
+- `GET /graph` as before.
+
+**Event** = `{ id, pr, at, kind, data }`. `at` is an ISO time. `pr` is null
+only for events not about one PR. Kinds and their `data`:
+
+| kind | data |
+|---|---|
+| `run_started` | `{ variant, model }` |
+| `stage_started` | `{ stage, round }`; stage is `model`, `specs`, `proofs` or `admission` |
+| `agent_text` | `{ stage, round, text }`, the agent's words, at most 1000 characters |
+| `agent_tool` | `{ stage, round, tool, target }`, e.g. `Edit` and a file path, or `Bash` and the command |
+| `agent_tool_result` | `{ stage, round, tool, ok, preview }`, preview at most 600 characters |
+| `agent_call_finished` | `{ stage, round, seconds, usd, cacheHit }` |
+| `check_finished` | `{ stage, round, seconds, ok, failCount, fails }`, fails = the first 20 FAIL lines |
+| `stage_finished` | `{ stage, ok }` |
+| `graph_changed` | `{ reason }`, `admitted` or `reviewed` |
+| `run_finished` | `{ status, seconds, usd, error? }`, status `admitted`, `failed` or `error` |
+
+A cached agent call has no `agent_*` step events, only `agent_call_finished`
+with `cacheHit: true`.

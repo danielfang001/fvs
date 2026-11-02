@@ -116,8 +116,9 @@ struct EventsQuery {
 
 async fn get_events(State(s): State<AppState>, Query(q): Query<EventsQuery>) -> Result<Json<serde_json::Value>, ApiError> {
     let events = fvs_store::events::after(&s.pool, &s.run_id, q.after.unwrap_or(0), q.limit.unwrap_or(500)).await.map_err(internal)?;
-    let last_id = events.last().map(|e| e.id).unwrap_or(q.after.unwrap_or(0));
-    Ok(Json(json!({ "events": events, "lastId": last_id })))
+    // The newest id the engine has, so a client knows to ask again when `limit` cut the batch short.
+    let last_id = fvs_store::events::last_id(&s.pool, &s.run_id).await.map_err(internal)?;
+    Ok(Json(json!({ "run": s.run_id.as_str(), "events": events, "lastId": last_id })))
 }
 
 async fn get_status(State(s): State<AppState>) -> Result<Json<fvs_store::events::Status>, ApiError> {
@@ -218,7 +219,7 @@ mod tests {
         let (_d, app) = test_app().await;
         let (st, e) = call(&app, "GET", "/api/events", None).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(e, json!({"events": [], "lastId": 0}));
+        assert_eq!(e, json!({"run": fvs_store::example::RUN, "events": [], "lastId": 0}));
         let (_, s) = call(&app, "GET", "/api/status", None).await;
         assert_eq!(s["active"], serde_json::Value::Null);
         assert_eq!(s["prs"][0]["status"], "admitted");
@@ -228,6 +229,9 @@ mod tests {
         assert_eq!(e["events"][0]["kind"], "graph_changed");
         assert_eq!(e["events"][0]["data"]["reason"], "reviewed");
         assert_eq!(e["events"][0]["pr"], 1);
+        // lastId is the engine's newest id, also when the batch was cut short.
+        let (_, cut) = call(&app, "GET", "/api/events?after=0&limit=1", None).await;
+        assert_eq!(cut["lastId"], e["lastId"]);
         let (_, e2) = call(&app, "GET", &format!("/api/events?after={}", e["lastId"]), None).await;
         assert_eq!(e2["events"], json!([]));
         assert_eq!(e2["lastId"], e["lastId"]);

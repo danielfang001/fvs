@@ -72,9 +72,12 @@ pub struct Status {
 
 /// What the run is doing now. `active` is the stage most recently started, if no
 /// `stage_finished` or `run_finished` came after it.
+pub async fn last_id(pool: &Pool, run: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM events WHERE run_id = ?").bind(run).fetch_one(pool).await?)
+}
+
 pub async fn status(pool: &Pool, run: &str) -> Result<Status> {
-    let last_event_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM events WHERE run_id = ?")
-        .bind(run).fetch_one(pool).await?;
+    let last_event_id = last_id(pool, run).await?;
     let last = sqlx::query(
         "SELECT pr, at, kind, data FROM events WHERE run_id = ? AND kind IN ('stage_started', 'stage_finished', 'run_finished')
          ORDER BY id DESC LIMIT 1",

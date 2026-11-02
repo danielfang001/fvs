@@ -482,10 +482,14 @@ changing anything else. Events are for a person watching: they never go into
 an agent's folder, and answer-key results never appear in them.
 
 **API** (all under `/api`, JSON, camelCase):
-- `GET /events?after=<id>&limit=<n>` -> `{ events: Event[], lastId: number }`.
+- `GET /events?after=<id>&limit=<n>` -> `{ run, events: Event[], lastId }`.
   Oldest first; `after` defaults to 0, `limit` to 500 (at most 2000).
+  `lastId` is the newest event id the engine has for the run (larger than the
+  last returned id when `limit` cut the batch short). `run` names the run, so a
+  client sees when `serve` was restarted on another run.
 - `GET /status` -> `{ run, active, prs, lastEventId }`:
   - `active`: `{ pr, stage, round, since }` while a stage runs, else `null`;
+    `since` is when this round of the stage started;
   - `prs`: `[{ pr, status, startedAt, finishedAt, wallSeconds, usd }]`, with
     `status` one of `running`, `admitted`, `failed`, `error`.
 - `GET /graph` as before.
@@ -495,8 +499,8 @@ only for events not about one PR. Kinds and their `data`:
 
 | kind | data |
 |---|---|
-| `run_started` | `{ variant, model }` |
-| `stage_started` | `{ stage, round }`; stage is `model`, `specs`, `proofs` or `admission` |
+| `run_started` | `{ variant, model }`; one PR's run (`run-pr`) starting |
+| `stage_started` | `{ stage, round }`; stage is `model`, `specs`, `proofs` or `admission`; sent again for each feedback round |
 | `agent_text` | `{ stage, round, text }`, the agent's words, at most 1000 characters |
 | `agent_tool` | `{ stage, round, tool, target }`, e.g. `Edit` and a file path, or `Bash` and the command |
 | `agent_tool_result` | `{ stage, round, tool, ok, preview }`, preview at most 600 characters |

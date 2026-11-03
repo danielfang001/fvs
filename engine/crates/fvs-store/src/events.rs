@@ -44,7 +44,8 @@ pub async fn after(pool: &Pool, run: &str, after: i64, limit: u32) -> Result<Vec
 #[serde(rename_all = "camelCase")]
 pub struct Active {
     pub pr: Option<u32>,
-    pub stage: String,
+    /// `None` after `run_started` and before the first stage.
+    pub stage: Option<String>,
     pub round: u32,
     pub since: String,
 }
@@ -70,25 +71,29 @@ pub struct Status {
     pub last_event_id: i64,
 }
 
-/// What the run is doing now. `active` is the stage most recently started, if no
-/// `stage_finished` or `run_finished` came after it.
 pub async fn last_id(pool: &Pool, run: &str) -> Result<i64> {
     Ok(sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM events WHERE run_id = ?").bind(run).fetch_one(pool).await?)
 }
 
 pub async fn status(pool: &Pool, run: &str) -> Result<Status> {
     let last_event_id = last_id(pool, run).await?;
-    let last = sqlx::query(
-        "SELECT pr, at, kind, data FROM events WHERE run_id = ? AND kind IN ('stage_started', 'stage_finished', 'run_finished')
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(run).fetch_optional(pool).await?;
-    let active = last.filter(|r| r.get::<String, _>("kind") == "stage_started").map(|r| {
+    // A PR is active from its `run_started` until its `run_finished`, including
+    // the moments between two stages, so the live view doesn't blink.
+    let last_run = sqlx::query("SELECT id, kind FROM events WHERE run_id = ? AND kind IN ('run_started', 'run_finished') ORDER BY id DESC LIMIT 1")
+        .bind(run).fetch_optional(pool).await?;
+    let open_from = last_run.filter(|r| r.get::<String, _>("kind") == "run_started").map(|r| r.get::<i64, _>("id"));
+    let last = match open_from {
+        None => None,
+        Some(from) => sqlx::query("SELECT pr, at, kind, data FROM events WHERE run_id = ? AND id >= ? AND kind IN ('run_started', 'stage_started') ORDER BY id DESC LIMIT 1")
+            .bind(run).bind(from).fetch_optional(pool).await?,
+    };
+    let active = last.map(|r| {
         let data: Value = serde_json::from_str(&r.get::<String, _>("data")).unwrap_or(Value::Null);
+        let started = r.get::<String, _>("kind") == "stage_started";
         Active {
             pr: r.get("pr"),
-            stage: data["stage"].as_str().unwrap_or_default().to_string(),
-            round: data["round"].as_u64().unwrap_or(0) as u32,
+            stage: if started { data["stage"].as_str().map(str::to_string) } else { None },
+            round: if started { data["round"].as_u64().unwrap_or(0) as u32 } else { 0 },
             since: r.get("at"),
         }
     });
@@ -135,7 +140,7 @@ mod tests {
         add(&pool, "r", Some(1), "agent_tool", json!({"stage": "specs", "round": 1, "tool": "Edit", "target": "Graph/Specs/PR01.lean"})).await.unwrap();
         let s = status(&pool, "r").await.unwrap();
         let a = s.active.unwrap();
-        assert_eq!((a.pr, a.stage.as_str(), a.round), (Some(1), "specs", 1));
+        assert_eq!((a.pr, a.stage.as_deref(), a.round), (Some(1), Some("specs"), 1));
         assert_eq!(s.last_event_id, 3);
 
         let evs = after(&pool, "r", 1, 500).await.unwrap();
@@ -143,7 +148,12 @@ mod tests {
         assert_eq!(evs[1].data["target"], "Graph/Specs/PR01.lean");
         assert_eq!(after(&pool, "r", 0, 1).await.unwrap().len(), 1);
 
+        // Between stages the PR is still active, on the stage it last started.
         add(&pool, "r", Some(1), "stage_finished", json!({"stage": "specs", "ok": true})).await.unwrap();
+        let a = status(&pool, "r").await.unwrap().active.unwrap();
+        assert_eq!((a.pr, a.stage.as_deref()), (Some(1), Some("specs")));
+
+        add(&pool, "r", Some(1), "run_finished", json!({"status": "admitted", "seconds": 1.0, "usd": 0.0})).await.unwrap();
         assert!(status(&pool, "r").await.unwrap().active.is_none());
     }
 }

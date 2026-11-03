@@ -499,7 +499,7 @@ an agent's folder, and answer-key results never appear in them.
   last returned id when `limit` cut the batch short). `run` names the run, so a
   client sees when `serve` was restarted on another run.
 - `GET /status` -> `{ run, active, prs, lastEventId }`:
-  - `active`: `{ pr, stage, round, since }` while a stage runs, else `null`;
+  - `active`: `{ pr, stage, round, since }` from a PR's `run_started` to its `run_finished`, else `null`. Between stages it keeps the stage last started; `stage` is `null` before the first one;
     `since` is when this round of the stage started;
   - `prs`: `[{ pr, status, startedAt, finishedAt, wallSeconds, usd }]`, with
     `status` one of `running`, `admitted`, `failed`, `error`.

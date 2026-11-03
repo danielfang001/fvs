@@ -36,6 +36,25 @@ structure Draft (E : Type) where
   /-- One plain-English sentence. -/
   doc : String
   spec : Spec E
+  /-- The locked spec from an earlier PR that this draft replaces, if any.
+  Replacing one is a declared change request: the gate classifies it as a
+  strengthening or a weakening, and a person signs off. -/
+  replaces : Option String := none
+
+/-- What kind of change a PR is, judged from its ticket and diff. A refactor
+or optimization must keep every caller-visible promise. -/
+inductive PrKind where
+  | refactor | optimization | feature
+
+def PrKind.name : PrKind → String
+  | .refactor => "refactor" | .optimization => "optimization" | .feature => "feature"
+
+/-- A declared request to remove a locked spec, with the ticket requirement
+that justifies it. -/
+structure Removal where
+  spec : String
+  requirement : String
+  reason : String
 
 /-- What an example runs: steps of the model, or a hand-written event list
 (with whether that run is complete). Bad examples are usually event lists,
@@ -92,6 +111,10 @@ def ModelMeta.json (m : ModelMeta) : String :=
 
 def Draft.json {E} (d : Draft E) : String :=
   "{\"name\": " ++ jsonStr d.name ++ ", \"level\": " ++ jsonStr (match d.level with | .external => "external" | .internal => "internal") ++
-  ", \"covers\": " ++ jsonList (d.covers.map jsonStr) ++ ", \"doc\": " ++ jsonStr d.doc ++ "}"
+  ", \"covers\": " ++ jsonList (d.covers.map jsonStr) ++ ", \"doc\": " ++ jsonStr d.doc ++
+  ", \"replaces\": " ++ (match d.replaces with | some n => jsonStr n | none => "null") ++ "}"
+
+def Removal.json (r : Removal) : String :=
+  "{\"spec\": " ++ jsonStr r.spec ++ ", \"requirement\": " ++ jsonStr r.requirement ++ ", \"reason\": " ++ jsonStr r.reason ++ "}"
 
 end Fvs

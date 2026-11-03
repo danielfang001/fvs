@@ -20,14 +20,42 @@ pub const BUDGET: u64 = 300_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Model,
+    /// Gate layer 1: re-prove every locked spec on this PR's model.
+    Reprove,
     Specs,
     Proofs,
+}
+
+/// A locked spec from an earlier PR: draft number `index` of `Graph.PR<pr>.drafts`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Locked {
+    pub name: String,
+    pub pr: u32,
+    pub index: usize,
+    pub level: String,
+}
+
+impl Locked {
+    pub fn term(&self) -> String {
+        draft_spec(&format!("PR{:02}", self.pr), self.index)
+    }
+}
+
+/// The locked specs a workspace's check tool uses, written by the engine into
+/// `ref/` (the engine's own checks use the database instead).
+pub fn read_locked(ws: &Path) -> Result<Vec<Locked>> {
+    let f = ws.join("ref/locked.json");
+    if !f.is_file() {
+        return Ok(vec![]);
+    }
+    Ok(serde_json::from_str(&std::fs::read_to_string(f)?)?)
 }
 
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Model => "model",
+            Kind::Reprove => "reprove",
             Kind::Specs => "specs",
             Kind::Proofs => "proofs",
         }
@@ -35,9 +63,10 @@ impl Kind {
     pub fn parse(s: &str) -> Result<Kind> {
         Ok(match s {
             "model" => Kind::Model,
+            "reprove" => Kind::Reprove,
             "specs" => Kind::Specs,
             "proofs" => Kind::Proofs,
-            _ => bail!("check kind must be model, specs or proofs"),
+            _ => bail!("check kind must be model, reprove, specs or proofs"),
         })
     }
 }
@@ -47,6 +76,8 @@ pub struct Pkg<'a> {
     pub paths: &'a Paths,
     pub dir: &'a Path,
     pub pr: u32,
+    /// Locked specs from earlier PRs; empty for PR 1.
+    pub locked: &'a [Locked],
 }
 
 impl Pkg<'_> {
@@ -143,6 +174,7 @@ pub fn run(pkg: &Pkg, kind: Kind) -> Result<Vec<String>> {
     }
     match kind {
         Kind::Model => check_model(pkg, &mut out)?,
+        Kind::Reprove => check_reprove(pkg, &mut out)?,
         Kind::Specs => check_specs(pkg, &mut out)?,
         Kind::Proofs => check_proofs(pkg, &mut out)?,
     }
@@ -228,11 +260,17 @@ fn check_specs(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
         }
     }
     let (v, k) = (pkg.v(), pkg.prk());
+    // From PR 2 on, the PR says what kind it is and which locked specs it removes.
+    let later = if pkg.pr > 1 {
+        format!("#eval IO.println (\"kind \" ++ Graph.{k}.kind.name)\n#eval IO.println (\"removals \" ++ jsonList (Graph.{k}.removals.map Removal.json))\n")
+    } else {
+        String::new()
+    };
     let src = format!(
         r#"import Graph.Examples.{k}
 open Fvs Toolq
 #eval IO.println ("drafts " ++ jsonList (Graph.{k}.drafts.map Draft.json))
-#eval do
+{later}#eval do
   for l in checkExamples Graph.{v}.model Graph.{k}.drafts Graph.{k}.examples do
     IO.println ("example " ++ l)
 #eval Graph.{k}.drafts.forM fun (d : Draft Toolq.Event) =>
@@ -249,11 +287,28 @@ open Fvs Toolq
     }
     for line in text.lines() {
         if let Some(d) = line.strip_prefix("drafts ") {
-            let n = serde_json::from_str::<Vec<serde_json::Value>>(d).map(|v| v.len()).unwrap_or(0);
-            if !(3..=5).contains(&n) {
-                out.push(format!("FAIL write 3 to 5 drafts, not {n}"));
+            let ds = serde_json::from_str::<Vec<serde_json::Value>>(d).unwrap_or_default();
+            // PR 1 starts the graph; a later PR may need no new spec at all (a refactor).
+            let range = if pkg.pr == 1 { 3..=5 } else { 0..=5 };
+            if !range.contains(&ds.len()) {
+                out.push(format!("FAIL write {} to 5 drafts, not {}", range.start(), ds.len()));
+            }
+            for r in ds.iter().filter_map(|x| x["replaces"].as_str()) {
+                if !pkg.locked.iter().any(|l| l.name == r) {
+                    out.push(format!("FAIL a draft replaces `{r}`, which is not a locked spec"));
+                }
             }
             out.push(format!("info drafts {d}"));
+        } else if let Some(x) = line.strip_prefix("kind ") {
+            out.push(format!("info kind {x}"));
+        } else if let Some(x) = line.strip_prefix("removals ") {
+            for r in serde_json::from_str::<Vec<serde_json::Value>>(x).unwrap_or_default() {
+                let name = r["spec"].as_str().unwrap_or("");
+                if !pkg.locked.iter().any(|l| l.name == name) {
+                    out.push(format!("FAIL a removal names `{name}`, which is not a locked spec"));
+                }
+            }
+            out.push(format!("info removals {x}"));
         } else if let Some(r) = line.strip_prefix("example ") {
             out.push(if r.starts_with("ok") { format!("ok example {}", &r[3..]) } else { r.to_string() });
         } else if let Some(r) = line.strip_prefix("bounded ") {
@@ -308,7 +363,81 @@ fn check_proofs(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
             }
         }
     }
-    check_statements(pkg, &names, out)
+    check_statements(pkg, &names, true, out)
+}
+
+/// Gate layer 1: every locked spec on this PR's model. Proofs go in the same
+/// file as this PR's other proofs (`Graph/Proofs/PR<k>.lean`); a spec with no
+/// proof still gets a bounded check. A run that breaks a locked spec is
+/// reported as `info`: it is the gate's finding, not something to fix here.
+fn check_reprove(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
+    if !need(&pkg.model_file(), out) {
+        return Ok(());
+    }
+    if pkg.locked.is_empty() {
+        out.push("info no locked specs to re-prove".into());
+        return Ok(());
+    }
+    let f = pkg.proofs_file();
+    let mut names = vec![];
+    if f.is_file() {
+        let errs = pkg.build(&Pkg::module(&f, pkg.dir))?;
+        if !errs.is_empty() {
+            out.extend(errs);
+            return Ok(());
+        }
+        names = theorem_names(&std::fs::read_to_string(&f)?);
+        let k = pkg.prk();
+        let mut src = format!("import Graph.Proofs.{k}\n");
+        for n in &names {
+            src.push_str(&format!("#print axioms Graph.Proofs.{n}\n"));
+        }
+        let (_, text) = pkg.eval("CheckReproofs", &src, Duration::from_secs(600))?;
+        for n in &names {
+            let full = format!("Graph.Proofs.{n}");
+            match text.lines().find(|l| l.contains(&format!("'{full}'"))) {
+                None => out.push(format!("FAIL {full}: no #print axioms output")),
+                Some(l) if hygiene::parse_axioms(l).iter().all(|a| hygiene::ALLOWED_AXIOMS.contains(&a.as_str())) => out.push(format!("ok {}", l.trim())),
+                Some(l) => out.push(format!("FAIL {full}: {}", l.trim())),
+            }
+        }
+        check_statements(pkg, &names, false, out)?;
+    }
+    // Bounded checks of every locked spec on this model.
+    let v = pkg.v();
+    let mut src = format!("import Graph.{v}\n");
+    for p in locked_prs(pkg.locked) {
+        src.push_str(&format!("import Graph.Specs.PR{p:02}\n"));
+    }
+    src.push_str("open Fvs Toolq\n");
+    for l in pkg.locked {
+        src.push_str(&format!(
+            "#eval Graph.{v}.configs.forM fun (c : Graph.{v}.Config) => do\n  let r := Graph.{v}.model.boundedWithin {term} c {DEPTH} {BUDGET}\n  let cex := r.counterexample.map fun (l : List Graph.{v}.Step) => l.map (@reprStr Graph.{v}.Step _)\n  IO.println s!\"bounded {name} | {{@reprStr Graph.{v}.Config _ c}} | cex {{cex}} | explored {{r.explored}} | complete {{r.complete}}\"\n",
+            term = l.term(),
+            name = l.name,
+        ));
+    }
+    let (ok, text) = pkg.eval("CheckLocked", &src, Duration::from_secs(1800))?;
+    if !ok {
+        out.push(format!("FAIL could not run the bounded checks of the locked specs:\n{}", tail(&text, 30)));
+        return Ok(());
+    }
+    for r in text.lines().filter_map(|l| l.strip_prefix("bounded ")) {
+        if r.contains("| cex none |") {
+            out.push(format!("ok locked spec holds on bounded runs: {r}"));
+        } else {
+            out.push(format!("info a bounded run breaks locked spec: {r}"));
+        }
+    }
+    Ok(())
+}
+
+/// PRs that locked specs come from, each once, in order.
+fn locked_prs(locked: &[Locked]) -> Vec<u32> {
+    let mut ps: Vec<u32> = locked.iter().map(|l| l.pr).collect();
+    ps.sort();
+    ps.dedup();
+    ps
 }
 
 /// The spec of the draft at `index` in `Graph.PR<k>.drafts`, as a Lean term.
@@ -318,41 +447,68 @@ pub fn draft_spec(k: &str, index: usize) -> String {
     format!("(Graph.{k}.drafts[{index}]'(by decide)).spec")
 }
 
-/// What a theorem named after a draft must state, given the draft's index in
-/// `Graph.PR<k>.drafts`: `<name>_V<k>` proves the draft's spec on the model,
-/// `<name>_V<k>_false` refutes it. Without this, a theorem with the right name
-/// and any statement (even `True`) would count.
-pub fn statement(v: &str, k: &str, index: usize, name: &str, refutes: bool) -> String {
-    let spec = draft_spec(k, index);
-    if refutes {
-        format!("example : ¬ Graph.{v}.model.Satisfies {spec} := Graph.Proofs.{name}_{v}_false")
-    } else {
-        format!("example : Graph.{v}.model.Satisfies {spec} := Graph.Proofs.{name}_{v}")
-    }
-}
-
-/// Check that each theorem named after a draft states exactly that draft's
-/// spec (or its negation). Reports `ok statement <thm>` or `ok refuted <draft>`.
-fn check_statements(pkg: &Pkg, names: &[String], out: &mut Vec<String>) -> Result<()> {
+/// Check that each theorem named after a spec states exactly that spec (or
+/// its negation): this PR's drafts (when `drafts` is set) and the locked specs.
+/// For a draft that replaces a locked spec, `<new>_strengthens` must state
+/// `Fvs.Implies Toolq.WF new old` and `<new>_weakens` its negation.
+/// Reports `ok statement <thm>`, `ok refuted <spec>`, `ok strengthens <new> <old>`
+/// or `ok weakens <new> <old>`.
+fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<String>) -> Result<()> {
     let (v, k) = (pkg.v(), pkg.prk());
-    let src = format!("import Graph.Specs.{k}\nopen Fvs\n#eval IO.println (\"drafts \" ++ jsonList (Graph.{k}.drafts.map fun d => jsonStr d.name))\n");
-    let (ok, text) = pkg.eval("CheckDraftNames", &src, Duration::from_secs(600))?;
-    let drafts: Option<Vec<String>> = text.lines().find_map(|l| l.strip_prefix("drafts ")).and_then(|j| serde_json::from_str(j).ok());
-    let Some(drafts) = drafts.filter(|_| ok) else {
-        out.push(format!("FAIL could not read the draft names from Graph.{k}.drafts:\n{}", tail(&text, 20)));
-        return Ok(());
-    };
-    out.push(format!("info draft names {}", serde_json::to_string(&drafts)?));
+    // (spec name, Lean term, the locked spec it replaces)
+    let mut targets: Vec<(String, String, Option<String>)> = vec![];
+    if drafts {
+        let src = format!(
+            "import Graph.Specs.{k}\nopen Fvs\n#eval IO.println (\"drafts \" ++ jsonList (Graph.{k}.drafts.map fun d => jsonStr d.name))\n\
+#eval IO.println (\"replaces \" ++ jsonList (Graph.{k}.drafts.map fun d => jsonStr (d.replaces.getD \"\")))\n"
+        );
+        let (ok, text) = pkg.eval("CheckDraftNames", &src, Duration::from_secs(600))?;
+        let read = |p: &str| -> Option<Vec<String>> { text.lines().find_map(|l| l.strip_prefix(p)).and_then(|j| serde_json::from_str(j).ok()) };
+        let (Some(ds), Some(rs)) = (read("drafts "), read("replaces ")) else {
+            out.push(format!("FAIL could not read the draft names from Graph.{k}.drafts:\n{}", tail(&text, 20)));
+            return Ok(());
+        };
+        if !ok {
+            out.push(format!("FAIL could not read the draft names from Graph.{k}.drafts:\n{}", tail(&text, 20)));
+            return Ok(());
+        }
+        out.push(format!("info draft names {}", serde_json::to_string(&ds)?));
+        for (i, (d, r)) in ds.iter().zip(rs).enumerate() {
+            targets.push((d.clone(), draft_spec(&k, i), Some(r).filter(|r| !r.is_empty())));
+        }
+    }
+    for l in pkg.locked {
+        targets.push((l.name.clone(), l.term(), None));
+    }
     // One `example` per line; Lean keeps going after an error, so the error's line says which one failed.
-    let mut src = format!("import Graph.Proofs.{k}\nimport Graph.Specs.{k}\nopen Fvs\n");
-    let mut checks: Vec<(usize, String, String)> = vec![]; // (line, theorem, draft)
-    for (i, d) in drafts.iter().enumerate() {
+    let mut src = format!("import Graph.Proofs.{k}\nimport Toolq.WF\n");
+    if drafts {
+        src.push_str(&format!("import Graph.Specs.{k}\n"));
+    }
+    for p in locked_prs(pkg.locked) {
+        src.push_str(&format!("import Graph.Specs.PR{p:02}\n"));
+    }
+    src.push_str("open Fvs\n");
+    let mut checks: Vec<(usize, String, String)> = vec![]; // (line, theorem, what it must state)
+    let mut add = |src: &mut String, thm: String, want: String, ex: String| {
+        checks.push((src.lines().count() + 1, thm, want));
+        src.push_str(&ex);
+        src.push('\n');
+    };
+    for (d, term, replaces) in &targets {
         for refutes in [false, true] {
             let thm = if refutes { format!("{d}_{v}_false") } else { format!("{d}_{v}") };
             if names.contains(&thm) {
-                checks.push((src.lines().count() + 1, thm, d.clone()));
-                src.push_str(&statement(&v, &k, i, d, refutes));
-                src.push('\n');
+                let (neg, verb) = if refutes { ("¬ ", "refuted") } else { ("", "statement") };
+                add(&mut src, thm.clone(), format!("{verb}|{d}"), format!("example : {neg}Graph.{v}.model.Satisfies {term} := Graph.Proofs.{thm}"));
+            }
+        }
+        let Some(old) = replaces else { continue };
+        let Some(old_term) = pkg.locked.iter().find(|l| &l.name == old).map(Locked::term) else { continue };
+        for (suffix, neg, verb) in [("strengthens", "", "strengthens"), ("weakens", "¬ ", "weakens")] {
+            let thm = format!("{d}_{suffix}");
+            if names.contains(&thm) {
+                add(&mut src, thm.clone(), format!("{verb}|{d}|{old}"), format!("example : {neg}Fvs.Implies Toolq.WF {term} {old_term} := Graph.Proofs.{thm}"));
             }
         }
     }
@@ -370,18 +526,25 @@ fn check_statements(pkg: &Pkg, names: &[String], out: &mut Vec<String>) -> Resul
     if unexplained {
         out.push(format!("FAIL could not check the theorem statements:\n{}", tail(&text, 20)));
     }
-    for (line, thm, d) in checks {
-        let refutes = thm.ends_with("_false");
+    for (line, thm, want) in checks {
         if unexplained {
             continue;
         }
+        let w: Vec<&str> = want.split('|').collect();
         if bad_lines.contains(&line) {
-            let want = if refutes { format!("¬ Graph.{v}.model.Satisfies <the spec of draft {d}>") } else { format!("Graph.{v}.model.Satisfies <the spec of draft {d}>") };
-            out.push(format!("FAIL Graph.Proofs.{thm} must state `{want}`, exactly as the draft's `spec` field"));
-        } else if refutes {
-            out.push(format!("ok refuted {d}: Graph.Proofs.{thm}"));
+            let must = match w[0] {
+                "statement" => format!("Graph.{v}.model.Satisfies <the spec of {}>", w[1]),
+                "refuted" => format!("¬ Graph.{v}.model.Satisfies <the spec of {}>", w[1]),
+                "strengthens" => format!("Fvs.Implies Toolq.WF <the spec of {}> <the spec of {}>", w[1], w[2]),
+                _ => format!("¬ Fvs.Implies Toolq.WF <the spec of {}> <the spec of {}>", w[1], w[2]),
+            };
+            out.push(format!("FAIL Graph.Proofs.{thm} must state `{must}`, using the exact term in the draft's `spec` field"));
         } else {
-            out.push(format!("ok statement Graph.Proofs.{thm}"));
+            match w[0] {
+                "statement" => out.push(format!("ok statement Graph.Proofs.{thm}")),
+                "refuted" => out.push(format!("ok refuted {}: Graph.Proofs.{thm}", w[1])),
+                v => out.push(format!("ok {v} {} {}: Graph.Proofs.{thm}", w[1], w[2])),
+            }
         }
     }
     Ok(())
@@ -390,6 +553,18 @@ fn check_statements(pkg: &Pkg, names: &[String], out: &mut Vec<String>) -> Resul
 /// Drafts the proofs report shows refuted by a checked `<name>_V<k>_false` theorem.
 pub fn refuted(report: &[String]) -> Vec<String> {
     report.iter().filter_map(|l| l.strip_prefix("ok refuted ")?.split(':').next().map(str::to_string)).collect()
+}
+
+/// (new, old) pairs the proofs report shows checked: `strengthens` for
+/// `Fvs.Implies WF new old`, `weakens` for its negation.
+pub fn implications(report: &[String], verb: &str) -> Vec<(String, String)> {
+    report
+        .iter()
+        .filter_map(|l| {
+            let mut w = l.strip_prefix(&format!("ok {verb} "))?.split(':').next()?.split_whitespace();
+            Some((w.next()?.to_string(), w.next()?.to_string()))
+        })
+        .collect()
 }
 
 /// Drafts the proofs report shows proved: the statement matches and the axioms are allowed.
@@ -405,10 +580,29 @@ pub fn proved(report: &[String], v: &str, drafts: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Names of `theorem` declarations in a file (column 0, or after `private`).
+/// Names of `theorem` declarations in a file (at column 0, or after
+/// `private`), relative to `Graph.Proofs`: a theorem inside `namespace
+/// Graph.Proofs.PR02` comes back as `PR02.<name>`.
 pub fn theorem_names(src: &str) -> Vec<String> {
-    let re = regex::Regex::new(r"(?m)^(?:private\s+)?theorem\s+([A-Za-z_][A-Za-z0-9_'.]*)").unwrap();
-    re.captures_iter(src).map(|c| c[1].to_string()).collect()
+    let re = regex::Regex::new(r"^(?:private\s+)?theorem\s+([A-Za-z_][A-Za-z0-9_'.]*)").unwrap();
+    let mut ns: Vec<String> = vec![];
+    let mut out = vec![];
+    for line in src.lines() {
+        if let Some(n) = line.strip_prefix("namespace ") {
+            ns.push(n.trim().to_string());
+        } else if line.starts_with("end ") || line.trim() == "end" {
+            // `end X` closes a namespace; `end` alone closes a section, which we don't track.
+            if line.trim() != "end" {
+                ns.pop();
+            }
+        } else if let Some(c) = re.captures(line) {
+            let full = ns.iter().map(String::as_str).chain(std::iter::once(&c[1])).collect::<Vec<_>>().join(".");
+            if let Some(rel) = full.strip_prefix("Graph.Proofs.") {
+                out.push(rel.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// `FAIL` lines of a report.
@@ -465,20 +659,21 @@ mod tests {
         let drafts = ["a", "b", "c"].map(String::from);
         assert_eq!(proved(&r, "V1", &drafts), vec!["a"]);
         assert_eq!(refuted(&r), vec!["c"]);
+        let r = vec!["ok strengthens n o: Graph.Proofs.n_strengthens".to_string()];
+        assert_eq!(implications(&r, "strengthens"), vec![("n".to_string(), "o".to_string())]);
+        assert!(implications(&r, "weakens").is_empty());
     }
 
     #[test]
-    fn statements_use_the_draft_spec() {
-        assert_eq!(
-            statement("V1", "PR01", 2, "x", false),
-            "example : Graph.V1.model.Satisfies (Graph.PR01.drafts[2]'(by decide)).spec := Graph.Proofs.x_V1"
-        );
-        assert!(statement("V1", "PR01", 0, "x", true).starts_with("example : ¬ Graph.V1.model.Satisfies"));
+    fn locked_specs_name_their_draft() {
+        let l = Locked { name: "x".into(), pr: 1, index: 2, level: "external".into() };
+        assert_eq!(l.term(), "(Graph.PR01.drafts[2]'(by decide)).spec");
     }
 
     #[test]
     fn finds_theorems() {
-        let src = "namespace Graph.Proofs\ntheorem a_V1 : True := trivial\n  theorem not_top : True := trivial\nprivate theorem b' : True := trivial\n";
-        assert_eq!(theorem_names(src), vec!["a_V1", "b'"]);
+        let src = "namespace Graph.Proofs\ntheorem a_V1 : True := trivial\n  theorem not_top : True := trivial\nprivate theorem b' : True := trivial\n\
+namespace PR02\ntheorem helper : True := trivial\nend PR02\ntheorem c_V2 : True := trivial\nend Graph.Proofs\ntheorem outside : True := trivial\n";
+        assert_eq!(theorem_names(src), vec!["a_V1", "b'", "PR02.helper", "c_V2"]);
     }
 }

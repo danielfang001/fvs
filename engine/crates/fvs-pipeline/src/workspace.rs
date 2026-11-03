@@ -5,7 +5,8 @@
 //! ws/diff.patch       changes since the previous PR's tag
 //! ws/code/            the repo at this PR's tag (no git history)
 //! ws/ref/             read-only copies to read: the Fvs library, the vocabulary,
-//!                     assumptions.yaml, CONVENTIONS.md, Mailbox.lean
+//!                     assumptions.yaml, CONVENTIONS.md, Mailbox.lean, and
+//!                     locked.json (the locked specs, for the check tool)
 //! ws/Graph/           the graph's Lean files so far; the agent adds this PR's
 //! ws/lakefile.lean    builds Graph/ against the library and the snapshot's
 //!                     vocabulary (outside the folder, so editing ref/ changes nothing)
@@ -23,6 +24,8 @@ use std::process::Command;
 pub struct Workspace {
     pub dir: PathBuf,
     pub pr: u32,
+    /// Locked specs from earlier PRs, also written to `ref/locked.json` for the check tool.
+    pub locked: Vec<crate::check::Locked>,
 }
 
 fn copy_dir(src: &Path, dst: &Path, filter: &dyn Fn(&Path) -> bool) -> Result<()> {
@@ -51,7 +54,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(o.stdout)?)
 }
 
-pub fn prepare(paths: &Paths, vis: &Visible, ws: &Path, pr: u32, tag: &str, base: Option<&str>) -> Result<Workspace> {
+pub fn prepare(paths: &Paths, vis: &Visible, ws: &Path, pr: u32, tag: &str, base: Option<&str>, locked: &[crate::check::Locked]) -> Result<Workspace> {
     if ws.exists() {
         std::fs::remove_dir_all(ws)?;
     }
@@ -83,11 +86,12 @@ pub fn prepare(paths: &Paths, vis: &Visible, ws: &Path, pr: u32, tag: &str, base
     copy_dir(&snap.join("interface"), &refd, &|_| true)?;
     std::fs::copy(paths.lean_lib().join("docs/CONVENTIONS.md"), refd.join("CONVENTIONS.md"))?;
     std::fs::copy(paths.lean_lib().join("docs/Mailbox.lean"), refd.join("Mailbox.lean"))?;
+    std::fs::write(refd.join("locked.json"), serde_json::to_string_pretty(locked)?)?;
 
     // The graph so far, and a package to build it
     copy_dir(vis.graph(), ws, &|p| p.extension().is_some_and(|x| x == "lean") && p.components().any(|c| c.as_os_str() == "Graph"))?;
     write_lakefile(ws, paths, &snap.join("interface"))?;
-    Ok(Workspace { dir: ws.to_path_buf(), pr })
+    Ok(Workspace { dir: ws.to_path_buf(), pr, locked: locked.to_vec() })
 }
 
 /// Copy the agent's Graph/ files into the run's graph repo (the only place

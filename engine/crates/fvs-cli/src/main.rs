@@ -79,6 +79,8 @@ enum Cmd {
         #[arg(long, default_value_t = 10.0)] max_usd: f64,
         #[arg(long, default_value_t = 2)] rounds: u32,
         #[arg(long, default_value_t = 0)] repeat: u32,
+        /// Gate layers to switch off (still computed and logged, never blocking), e.g. `--gate-off 1,2`.
+        #[arg(long, value_delimiter = ',')] gate_off: Vec<u32>,
     },
     /// Review new specs and observation functions waiting for a person.
     Review {
@@ -173,7 +175,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Check { kind, ws, pr } => {
             let report = fvs_pipeline::check::run(
-                &fvs_pipeline::check::Pkg { paths: &paths, dir: &ws, pr },
+                &fvs_pipeline::check::Pkg { paths: &paths, dir: &ws, pr, locked: &fvs_pipeline::check::read_locked(&ws)? },
                 fvs_pipeline::check::Kind::parse(&kind)?,
             )?;
             for l in &report {
@@ -182,7 +184,7 @@ async fn main() -> Result<()> {
             let n = fvs_pipeline::check::failures(&report).len();
             println!("{}", if n == 0 { "ALL OK".to_string() } else { format!("{n} FAIL") });
         }
-        Cmd::RunPr { eval, run, pr, variant, condition, model, max_usd, rounds, repeat } => {
+        Cmd::RunPr { eval, run, pr, variant, condition, model, max_usd, rounds, repeat, gate_off } => {
             let pool = fvs_store::open(&paths.db(&eval)).await?;
             let engine = fvs_pipeline::Engine {
                 paths: &paths,
@@ -192,11 +194,16 @@ async fn main() -> Result<()> {
                     eval, run, condition, model, repeat, rounds,
                     max_usd_per_call: max_usd,
                     call_timeout: Duration::from_secs(3600),
+                    gate_layers: [!gate_off.contains(&1), !gate_off.contains(&2)],
                 },
             };
             let s = engine.run_pr(&Bench::new(&paths.bench()), pr, &Variant::parse(&variant)).await?;
             println!("PR {pr}: drafts {:?}", s.drafts);
             println!("  proved {:?}\n  bounded only {:?}\n  counterexamples {:?}", s.proved, s.bounded, s.counterexamples);
+            if !s.reproved.is_empty() || !s.locked_broken.is_empty() {
+                println!("  locked specs re-proved {:?}, broken {:?}", s.reproved, s.locked_broken);
+            }
+            println!("  gate {}", if s.gate.is_empty() { "not reached" } else { &s.gate });
             println!("  {} model calls, ${:.2}", s.calls, s.usd);
             let other = (s.wall_seconds - s.agent_seconds - s.check_seconds).max(0.0);
             println!(
@@ -358,7 +365,9 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
     let pool = fvs_store::open(&paths.db(eval)).await?;
     let g = fvs_store::export::graph(&pool, run, None).await?.graph;
     let waiting: Vec<_> = g.nodes.iter().filter(|n| n.status == "pending_audit").collect();
-    if waiting.is_empty() {
+    let removals = fvs_store::graph::pending_removals(&pool, run).await?;
+    let changes = fvs_store::graph::declared_changes(&pool, run).await?;
+    if waiting.is_empty() && removals.is_empty() {
         println!("Nothing waits for review.");
         return Ok(());
     }
@@ -371,6 +380,13 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
         println!("{}\n", n.lean);
         for c in &n.checks {
             println!("  [{}] {}", c.kind, c.text);
+        }
+        // A declared replacement: show what it replaces, and what the gate found.
+        if let Some(c) = changes.iter().find(|c| c.new_key.as_deref() == Some(n.id.as_str()) && c.old_key.is_some()) {
+            println!("\n  DECLARED CHANGE: replaces locked spec {} ({}{}).", c.old_label.as_deref().unwrap_or("?"),
+                if c.change == "strengthen" { "a strengthening, proved in Lean" } else { "a WEAKENING: it promises less" },
+                c.requirement.as_deref().map(|r| format!(", justified by {r}")).unwrap_or_default());
+            println!("  Approving it retires the old spec. The old statement:\n\n{}\n", c.old_statement.as_deref().unwrap_or(""));
         }
         let t0 = std::time::Instant::now();
         print!("approve / reject / skip? [a/r/s] ");
@@ -397,6 +413,24 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
             }
             Err(e) => println!("  not recorded: {e}"),
         }
+    }
+    for (i, c) in removals.iter().enumerate() {
+        println!("\n[removal {}/{}] remove locked spec {}{}", i + 1, removals.len(), c.old_label.as_deref().unwrap_or("?"),
+            c.requirement.as_deref().map(|r| format!(", justified by {r}")).unwrap_or_default());
+        println!("{}\n", c.old_statement.as_deref().unwrap_or(""));
+        let t0 = std::time::Instant::now();
+        print!("approve (the spec is retired) / reject (it stays) / skip? [a/r/s] ");
+        std::io::stdout().flush()?;
+        let answer = lines.next().transpose()?.unwrap_or_default();
+        let decision = match answer.trim() {
+            "a" => "approve",
+            "r" => "reject",
+            _ => continue,
+        };
+        let r = fvs_store::graph::ReviewIn { decision: decision.into(), reviewer: reviewer.into(), minutes: Some(t0.elapsed().as_secs_f64() / 60.0), note: None };
+        fvs_store::graph::review_removal(&pool, c, &r).await?;
+        println!("  {}", if decision == "approve" { "removed" } else { "kept" });
+        let _ = fvs_store::events::add(&pool, run, None, "graph_changed", serde_json::json!({ "reason": "reviewed" })).await;
     }
     Ok(())
 }

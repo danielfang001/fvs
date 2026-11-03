@@ -16,6 +16,7 @@
 //!    and tag the graph repo.
 
 pub mod check;
+pub mod gate;
 pub mod live;
 pub mod prompts;
 pub mod workspace;
@@ -43,6 +44,9 @@ pub struct RunCfg {
     pub call_timeout: Duration,
     /// Feedback rounds after the first attempt of a stage.
     pub rounds: u32,
+    /// Gate layers 1 and 2 on or off (for the ablation). An off layer is still
+    /// computed and logged, but does not block.
+    pub gate_layers: [bool; 2],
 }
 
 /// What a stage ends with: the engine's own report, the agent session (to
@@ -60,6 +64,11 @@ pub struct PrSummary {
     pub proved: Vec<String>,
     pub bounded: Vec<String>,
     pub counterexamples: Vec<String>,
+    /// Locked specs re-proved on this PR's model, and those it breaks.
+    pub reproved: Vec<String>,
+    pub locked_broken: Vec<String>,
+    /// `passed`, or why the gate blocked the PR.
+    pub gate: String,
     pub usd: f64,
     pub calls: u32,
     pub notes: Vec<String>,
@@ -76,6 +85,24 @@ pub struct DraftInfo {
     pub level: String,
     pub covers: Vec<String>,
     pub doc: String,
+    /// The locked spec this draft replaces (a declared change).
+    #[serde(default)]
+    pub replaces: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct RemovalInfo {
+    spec: String,
+    requirement: String,
+}
+
+/// What the model agent did after a spec was proved false on its model.
+enum Recheck {
+    /// The model failed its check afterwards.
+    Failed(String),
+    /// The model is unchanged: the refutations stand.
+    Kept,
+    Changed,
 }
 
 #[derive(Deserialize, Debug)]
@@ -210,7 +237,7 @@ impl Engine<'_> {
         let mut prompt = match prompt {
             Some(p) => p,
             None => {
-                let pkg = Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr };
+                let pkg = Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked };
                 let report = self.check(&pkg, kind, pr_run_id, name, first_round, None, summary).await?;
                 if blocking_of(&report) == 0 {
                     return Ok(StageOut { report, session, next_round: first_round });
@@ -267,7 +294,7 @@ impl Engine<'_> {
                 summary.notes.push(format!("{name} round {round}: audit {:?}", out.audit));
             }
             let report_path = logs.join(format!("{name}-{round}.report.txt"));
-            let report = self.check(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr }, kind, pr_run_id, name, round, Some(&report_path), summary).await?;
+            let report = self.check(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked }, kind, pr_run_id, name, round, Some(&report_path), summary).await?;
             std::fs::write(&report_path, report.join("\n"))?;
             session = Some(out.session_id.clone());
             let blocking = blocking_of(&report);
@@ -378,66 +405,91 @@ impl Engine<'_> {
         }
         let assumptions: Vec<graph::Assumption> = serde_yaml::from_str(&vis.read_to_string(Path::new("interface/assumptions.yaml"))?)?;
         graph::seed_assumptions(self.pool, &self.cfg.run, &assumptions, pr).await?;
-        let locked = graph::locked_specs(self.pool, &self.cfg.run).await?;
+        let rows = graph::locked_spec_list(self.pool, &self.cfg.run).await?;
+        let locked: Vec<check::Locked> =
+            rows.iter().map(|l| check::Locked { name: l.name.clone(), pr: l.pr as u32, index: l.index as usize, level: l.level.clone() }).collect();
+        let locked_docs: Vec<(String, String)> = rows.iter().map(|l| (l.name.clone(), l.doc.clone())).collect();
 
         // 3. Agent stages.
         let work = self.paths.work_dir(&self.cfg.eval, &self.cfg.run)?.join(format!("pr{pr:02}"));
-        let ws = workspace::prepare(self.paths, &vis, &work, pr, &tag, base.as_deref())?;
+        let ws = workspace::prepare(self.paths, &vis, &work, pr, &tag, base.as_deref(), &locked)?;
+        let v = format!("V{pr}");
         // The prompts say `<script> model` etc.; the allowed command is built the same way in `stage`.
         let script = self.paths.root.join("engine/bin/fvs-check").display().to_string();
-        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked, check: &script };
+        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked_docs, check: &script };
         let model = self.stage(&ws, pr_run_id, Kind::Model, Some(prompts::model(&c)), None, 0, &mut summary).await?;
         if !failures(&model.report).is_empty() {
             return self.fail(pr_run_id, &format!("model stage failed: {:?}", failures(&model.report)), summary).await;
         }
-        let mut specs = self.stage(&ws, pr_run_id, Kind::Specs, Some(prompts::specs(&c)), None, 0, &mut summary).await?;
+        let mut model_at = (model.session.clone(), model.next_round);
+
+        // Gate layer 1 runs first: what the new model does to the locked specs
+        // tells the drafting agent whether anything has to change.
+        let mut layer1_text = None;
+        if !locked.is_empty() {
+            let mut r = self.stage(&ws, pr_run_id, Kind::Reprove, Some(prompts::reprove(&c)), None, 0, &mut summary).await?;
+            if !failures(&r.report).is_empty() {
+                return self.fail(pr_run_id, &format!("re-proving stage failed: {:?}", failures(&r.report)), summary).await;
+            }
+            let refuted = check::refuted(&r.report);
+            if !refuted.is_empty() {
+                match self.recheck_model(&ws, pr_run_id, &c, &refuted, &mut model_at, &mut summary).await? {
+                    Recheck::Failed(why) => return self.fail(pr_run_id, &why, summary).await,
+                    Recheck::Kept => {}
+                    Recheck::Changed => {
+                        r = self.stage(&ws, pr_run_id, Kind::Reprove, Some(prompts::reprove_model_changed(&c, &refuted)), r.session.clone(), r.next_round, &mut summary).await?;
+                    }
+                }
+            }
+            layer1_text = Some(layer1_summary(&r.report, &locked, &v));
+        }
+
+        let mut specs = self.stage(&ws, pr_run_id, Kind::Specs, Some(prompts::specs(&c, layer1_text.as_deref())), None, 0, &mut summary).await?;
         if failures(&specs.report).iter().any(|l| !l.contains("breaks this draft")) {
             return self.fail(pr_run_id, &format!("specs stage failed: {:?}", failures(&specs.report)), summary).await;
         }
-        summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
-        let proofs = self.stage(&ws, pr_run_id, Kind::Proofs, Some(prompts::proofs(&c, &summary.drafts)), None, 0, &mut summary).await?;
+        let ds = parse_drafts(&specs.report)?;
+        summary.drafts = ds.iter().map(|d| d.name.clone()).collect();
+        let replacing: Vec<(String, String)> = ds.iter().filter_map(|d| Some((d.name.clone(), d.replaces.clone()?))).collect();
+        // The locked specs were re-proved already; with no new draft there is nothing to prove.
+        if !summary.drafts.is_empty() {
+            let proofs = self.stage(&ws, pr_run_id, Kind::Proofs, Some(prompts::proofs(&c, &summary.drafts, &replacing)), None, 0, &mut summary).await?;
 
-        // A spec the proofs agent proved false. The bounded check passed on it, so
-        // either the run is longer than the bounded check goes, or the model allows
-        // something the code can't do. The model's author decides which, once.
-        let refuted = check::refuted(&proofs.report);
-        if !refuted.is_empty() {
-            let wpkg = Pkg { paths: self.paths, dir: &ws.dir, pr };
-            let before = std::fs::read_to_string(wpkg.model_file())?;
-            let src = std::fs::read_to_string(wpkg.proofs_file())?;
-            let v = wpkg.v();
-            let shown: Vec<String> = refuted.iter().filter_map(|d| extract_decl(&src, &format!("theorem {d}_{v}_false"))).collect();
-            self.event(pr, "model_refuted", serde_json::json!({ "drafts": refuted })).await;
-            let fixed = self.stage(&ws, pr_run_id, Kind::Model, Some(prompts::model_refuted(&c, &shown)), model.session.clone(), model.next_round, &mut summary).await?;
-            if !failures(&fixed.report).is_empty() {
-                return self.fail(pr_run_id, &format!("model stage failed after a refutation: {:?}", failures(&fixed.report)), summary).await;
-            }
-            if std::fs::read_to_string(wpkg.model_file())? == before {
-                summary.notes.push(format!("the model agent kept the model, so the refutations of {refuted:?} stand"));
-            } else {
-                summary.notes.push(format!("the model agent changed the model after the proofs agent refuted {refuted:?}"));
-                specs = self.stage(&ws, pr_run_id, Kind::Specs, None, specs.session.clone(), specs.next_round, &mut summary).await?;
-                if failures(&specs.report).iter().any(|l| !l.contains("breaks this draft")) {
-                    return self.fail(pr_run_id, &format!("specs stage failed after the model changed: {:?}", failures(&specs.report)), summary).await;
+            // A draft the proofs agent proved false. The bounded check passed on it, so
+            // either the run is longer than the bounded check goes, or the model allows
+            // something the code can't do. The model's author decides which, once.
+            let refuted: Vec<String> = check::refuted(&proofs.report).into_iter().filter(|d| summary.drafts.contains(d)).collect();
+            if !refuted.is_empty() {
+                match self.recheck_model(&ws, pr_run_id, &c, &refuted, &mut model_at, &mut summary).await? {
+                    Recheck::Failed(why) => return self.fail(pr_run_id, &why, summary).await,
+                    Recheck::Kept => {}
+                    Recheck::Changed => {
+                        specs = self.stage(&ws, pr_run_id, Kind::Specs, None, specs.session.clone(), specs.next_round, &mut summary).await?;
+                        if failures(&specs.report).iter().any(|l| !l.contains("breaks this draft")) {
+                            return self.fail(pr_run_id, &format!("specs stage failed after the model changed: {:?}", failures(&specs.report)), summary).await;
+                        }
+                        summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
+                        self.stage(&ws, pr_run_id, Kind::Proofs, Some(prompts::proofs_model_changed(&c, &summary.drafts, &refuted)), proofs.session.clone(), proofs.next_round, &mut summary).await?;
+                    }
                 }
-                summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
-                self.stage(&ws, pr_run_id, Kind::Proofs, Some(prompts::proofs_model_changed(&c, &summary.drafts, &refuted)), proofs.session.clone(), proofs.next_round, &mut summary).await?;
             }
         }
         let drafts = parse_drafts(&specs.report)?;
+        let pr_kind = if pr == 1 { "initial".to_string() } else { specs.report.iter().find_map(|l| l.strip_prefix("info kind ")).unwrap_or("feature").to_string() };
+        graph::set_pr_kind(self.pool, pr_run_id, &pr_kind).await?;
 
         // 4. Into the graph repo; the checks that count.
         self.event(pr, "stage_started", serde_json::json!({ "stage": "admission", "round": 0 })).await;
         workspace::collect(&ws, &vis)?;
-        let pkg = Pkg { paths: self.paths, dir: &gdir, pr };
+        let pkg = Pkg { paths: self.paths, dir: &gdir, pr, locked: &locked };
         let model_report = self.check(&pkg, Kind::Model, pr_run_id, "admission", 0, None, &mut summary).await?;
+        let reprove_report = if locked.is_empty() { vec![] } else { self.check(&pkg, Kind::Reprove, pr_run_id, "admission", 0, None, &mut summary).await? };
         let specs_report = self.check(&pkg, Kind::Specs, pr_run_id, "admission", 0, None, &mut summary).await?;
-        if !failures(&model_report).is_empty() || failures(&specs_report).iter().any(|l| !l.contains("breaks this draft")) {
+        if !failures(&model_report).is_empty() || !failures(&reprove_report).is_empty() || failures(&specs_report).iter().any(|l| !l.contains("breaks this draft")) {
             self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
             return self.fail(pr_run_id, "the graph repo copy fails its checks", summary).await;
         }
         let proofs_report = if pkg.proofs_file().is_file() { self.check(&pkg, Kind::Proofs, pr_run_id, "admission", 0, None, &mut summary).await? } else { vec![] };
-        let v = pkg.v();
         let names: Vec<String> = drafts.iter().map(|d| d.name.clone()).collect();
         let proved = check::proved(&proofs_report, &v, &names);
         let refuted = check::refuted(&proofs_report);
@@ -445,6 +497,7 @@ impl Engine<'_> {
         // 5. Bounded checks and kernel-replayed counterexamples for the rest.
         let mut cex_of: std::collections::HashMap<String, String> = Default::default();
         let mut bound_of: std::collections::HashMap<String, String> = Default::default();
+        let k = pkg.prk();
         for (i, d) in drafts.iter().enumerate().filter(|(_, d)| !proved.contains(&d.name)) {
             if refuted.contains(&d.name) {
                 cex_of.insert(d.name.clone(), format!("kernel-checked proof Graph.Proofs.{}_{v}_false", d.name));
@@ -452,11 +505,7 @@ impl Engine<'_> {
             }
             let lines: Vec<&String> = specs_report.iter().filter(|l| l.contains(&format!("bounded run: {} |", d.name)) || l.contains(&format!("bounded runs: {} |", d.name))).collect();
             if let Some(bad) = lines.iter().find(|l| l.starts_with("FAIL")) {
-                let (t0, started_at) = (std::time::Instant::now(), fvs_store::iso(std::time::SystemTime::now()));
-                let confirmed = self.replay(&pkg, &d.name, i, bad)?;
-                let secs = t0.elapsed().as_secs_f64();
-                summary.check_seconds += secs;
-                graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, "admission", "replay", secs, confirmed, None, Some(&started_at)).await?;
+                let confirmed = self.replay_timed(&pkg, pr_run_id, &d.name, &check::draft_spec(&k, i), bad, &mut summary).await?;
                 cex_of.insert(d.name.clone(), format!("{}{}", if confirmed { "kernel-checked " } else { "NOT kernel-confirmed " }, bad));
             } else {
                 bound_of.insert(d.name.clone(), lines.iter().map(|l| l.split("bounded runs: ").nth(1).unwrap_or("").to_string()).collect::<Vec<_>>().join("; "));
@@ -466,8 +515,68 @@ impl Engine<'_> {
         summary.bounded = bound_of.keys().cloned().collect();
         summary.counterexamples = cex_of.keys().cloned().collect();
 
+        // Gate layer 1: each locked spec on the new model.
+        let reproved = check::proved(&proofs_report, &v, &locked.iter().map(|l| l.name.clone()).collect::<Vec<_>>());
+        let mut reproofs = vec![];
+        let mut reproof_notes: std::collections::HashMap<String, String> = Default::default();
+        for l in &locked {
+            let result = if reproved.contains(&l.name) {
+                "proved"
+            } else if refuted.contains(&l.name) {
+                reproof_notes.insert(l.name.clone(), format!("kernel-checked proof Graph.Proofs.{}_{v}_false", l.name));
+                "counterexample"
+            } else if let Some(bad) = reprove_report.iter().find(|x| x.starts_with(&format!("info a bounded run breaks locked spec: {} |", l.name))) {
+                let confirmed = self.replay_timed(&pkg, pr_run_id, &l.name, &l.term(), bad, &mut summary).await?;
+                reproof_notes.insert(l.name.clone(), format!("{}{}", if confirmed { "kernel-checked " } else { "NOT kernel-confirmed " }, bad));
+                if confirmed { "counterexample" } else { "bounded_ok" }
+            } else {
+                let b: Vec<String> = reprove_report
+                    .iter()
+                    .filter_map(|x| x.strip_prefix(&format!("ok locked spec holds on bounded runs: {} | ", l.name)).map(str::to_string))
+                    .collect();
+                reproof_notes.insert(l.name.clone(), b.join("; "));
+                "bounded_ok"
+            };
+            reproofs.push(gate::Reproof { name: l.name.clone(), level: l.level.clone(), result: result.into() });
+        }
+        summary.reproved = reproofs.iter().filter(|r| r.result == "proved").map(|r| r.name.clone()).collect();
+        summary.locked_broken = reproofs.iter().filter(|r| r.result == "counterexample").map(|r| r.name.clone()).collect();
+
+        // Gate layer 2: what each spec change is.
+        let strengthens = check::implications(&proofs_report, "strengthens");
+        let mut changes = vec![];
+        for d in &drafts {
+            let requirement = d.covers.iter().find(|x| x.starts_with('R')).cloned();
+            let change = match &d.replaces {
+                None => "add",
+                Some(o) if strengthens.iter().any(|(n, old)| n == &d.name && old == o) => "strengthen",
+                Some(_) => "weaken",
+            };
+            changes.push(gate::Change { old: d.replaces.clone(), new: Some(d.name.clone()), change: change.into(), requirement });
+        }
+        let removals: Vec<RemovalInfo> = specs_report.iter().find_map(|l| l.strip_prefix("info removals ")).map(serde_json::from_str).transpose()?.unwrap_or_default();
+        for r in &removals {
+            changes.push(gate::Change { old: Some(r.spec.clone()), new: None, change: "remove".into(), requirement: Some(r.requirement.clone()).filter(|x| !x.is_empty()) });
+        }
+        let decision = gate::decide(&pr_kind, &reproofs, &changes, self.cfg.gate_layers);
+        summary.gate = decision.blocked.as_ref().map(|(l, why)| format!("blocked at layer {l}: {why}")).unwrap_or_else(|| "passed".into());
+        if let Some((layer, why)) = &decision.blocked {
+            graph::add_gate_log(self.pool, pr_run_id, None, 1, self.cfg.gate_layers[0], &decision.layer1.verdict, &serde_json::json!({ "reason": decision.layer1.reason, "reproofs": reproofs })).await?;
+            for l in locked.iter().filter(|l| summary.locked_broken.contains(&l.name)) {
+                let key = rows.iter().find(|r| r.name == l.name).map(|r| r.key.clone()).unwrap_or_default();
+                graph::add_finding(self.pool, &self.cfg.run, pr_run_id, &key, reproof_notes.get(&l.name).map(String::as_str).unwrap_or("")).await?;
+            }
+            graph::add_gate_attempt(self.pool, pr_run_id, 1, "blocked", Some((*layer, gate::LAYER_NAMES[*layer as usize - 1])), why).await?;
+            graph::set_pr_state(self.pool, pr_run_id, "closed").await?;
+            graph::set_pr_status(self.pool, pr_run_id, "failed", None).await?;
+            self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
+            summary.notes.push(format!("gate blocked the PR at layer {layer}: {why}"));
+            return Ok(summary);
+        }
+
         // 6. Admit.
         self.admit(&pkg, pr_run_id, &tag, &drafts, &proved, &bound_of, &cex_of, &proofs_report, &specs_report, &model_report).await?;
+        self.admit_gate(&pkg, pr_run_id, &rows, &reproofs, &reproof_notes, &changes, &decision).await?;
         git(&gdir, &["add", "-A"])?;
         git(&gdir, &["-c", "user.name=fvs", "-c", "user.email=fvs@localhost", "commit", "-q", "-m", &format!("PR {pr} ({})", variant.as_str())])?;
         git(&gdir, &["tag", "-f", &format!("pr-{pr:02}")])?;
@@ -476,6 +585,104 @@ impl Engine<'_> {
         self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": true })).await;
         self.event(pr, "graph_changed", serde_json::json!({ "reason": "admitted" })).await;
         Ok(summary)
+    }
+
+    /// Specs proved false on the model (`<name>_V<k>_false` in the proofs file):
+    /// the model agent gets the runs once, to say whether the model is wrong.
+    async fn recheck_model(
+        &self,
+        ws: &workspace::Workspace,
+        pr_run_id: i64,
+        c: &prompts::Ctx<'_>,
+        refuted: &[String],
+        model_at: &mut (Option<String>, u32),
+        summary: &mut PrSummary,
+    ) -> Result<Recheck> {
+        let wpkg = Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked };
+        let before = std::fs::read_to_string(wpkg.model_file())?;
+        let src = std::fs::read_to_string(wpkg.proofs_file())?;
+        let v = wpkg.v();
+        let shown: Vec<String> = refuted.iter().filter_map(|d| extract_decl(&src, &format!("theorem {d}_{v}_false"))).collect();
+        self.event(ws.pr, "model_refuted", serde_json::json!({ "drafts": refuted })).await;
+        let fixed = self.stage(ws, pr_run_id, Kind::Model, Some(prompts::model_refuted(c, &shown)), model_at.0.clone(), model_at.1, summary).await?;
+        *model_at = (fixed.session.clone(), fixed.next_round);
+        if !failures(&fixed.report).is_empty() {
+            return Ok(Recheck::Failed(format!("model stage failed after a refutation: {:?}", failures(&fixed.report))));
+        }
+        if std::fs::read_to_string(wpkg.model_file())? == before {
+            summary.notes.push(format!("the model agent kept the model, so the refutations of {refuted:?} stand"));
+            Ok(Recheck::Kept)
+        } else {
+            summary.notes.push(format!("the model agent changed the model after {refuted:?} were proved false"));
+            Ok(Recheck::Changed)
+        }
+    }
+
+    /// `replay`, timed and logged.
+    async fn replay_timed(&self, pkg: &Pkg<'_>, pr_run_id: i64, name: &str, term: &str, line: &str, summary: &mut PrSummary) -> Result<bool> {
+        let (t0, started_at) = (std::time::Instant::now(), fvs_store::iso(std::time::SystemTime::now()));
+        let confirmed = self.replay(pkg, name, term, line)?;
+        let secs = t0.elapsed().as_secs_f64();
+        summary.check_seconds += secs;
+        graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, "admission", "replay", secs, confirmed, None, Some(&started_at)).await?;
+        Ok(confirmed)
+    }
+
+    /// The gate's part of admission: each locked spec's result on the new
+    /// model, the spec changes, and every layer's verdict.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_gate(
+        &self,
+        pkg: &Pkg<'_>,
+        pr_run_id: i64,
+        rows: &[graph::LockedSpec],
+        reproofs: &[gate::Reproof],
+        notes: &std::collections::HashMap<String, String>,
+        changes: &[gate::Change],
+        d: &gate::Decision,
+    ) -> Result<()> {
+        let (run, pool) = (&self.cfg.run, self.pool);
+        let model_key = format!("Graph.{}.model", pkg.v());
+        let key_of = |name: &str| -> String {
+            rows.iter().find(|r| r.name == name).map(|r| r.key.clone()).unwrap_or_else(|| format!("Graph.Specs.{name}"))
+        };
+        for r in reproofs {
+            let key = key_of(&r.name);
+            let note = notes.get(&r.name).cloned();
+            graph::add_proof(pool, run, pr_run_id, &ProofRecord {
+                spec: key.clone(),
+                model: model_key.clone(),
+                result: r.result.clone(),
+                bound: (r.result == "bounded_ok").then(|| note.clone().filter(|b| !b.is_empty()).unwrap_or_else(|| "see checks".into())),
+                trace: (r.result == "counterexample").then(|| note.clone().unwrap_or_default()),
+                lean_seconds: None,
+            })
+            .await?;
+            // A re-proof is proof history, not an edge: an edge from this PR's model
+            // to an earlier spec would make the earlier node depend on a later one.
+            if r.result != "counterexample" {
+                graph::add_reuse(pool, run, pr_run_id, &key).await?;
+            }
+        }
+        let on = self.cfg.gate_layers;
+        graph::add_gate_log(pool, pr_run_id, None, 1, on[0], &d.layer1.verdict, &serde_json::json!({ "reason": d.layer1.reason, "reproofs": reproofs })).await?;
+        for (c, verdict) in changes.iter().zip(&d.layer2) {
+            let new = c.new.as_ref().map(|n| format!("Graph.Specs.{n}"));
+            let old = c.old.as_ref().map(|o| key_of(o));
+            let id = graph::add_spec_change(pool, run, pr_run_id, old.as_deref(), new.as_deref(), &c.change, c.old.is_some(), c.requirement.as_deref()).await?;
+            graph::add_gate_log(pool, pr_run_id, Some(id), 2, on[1], &verdict.verdict, &serde_json::json!({ "reason": verdict.reason })).await?;
+        }
+        let declared: Vec<&gate::Verdict> = d.layer2.iter().filter(|x| x.verdict == "flag").collect();
+        let reason = std::iter::once(format!("Layer 1: {}", d.layer1.reason))
+            .chain(d.layer2.iter().map(|x| format!("Layer 2: {}", x.reason)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        graph::add_gate_attempt(pool, pr_run_id, 1, "passed", None, &reason).await?;
+        if !declared.is_empty() {
+            let pr = graph::pr_review_summary(pool, pr_run_id).await?;
+            graph::set_pr_review(pool, pr_run_id, None, &format!("{pr} {} declared spec change{} need{} sign-off.", declared.len(), if declared.len() == 1 { "" } else { "s" }, if declared.len() == 1 { "s" } else { "" }), graph::pr_review_lines(pool, pr_run_id).await?).await?;
+        }
+        Ok(())
     }
 
     async fn fail(&self, pr_run_id: i64, why: &str, mut summary: PrSummary) -> Result<PrSummary> {
@@ -488,14 +695,14 @@ impl Engine<'_> {
     }
 
     /// Replay a bounded counterexample in the kernel (`Witness.refutes ... (by decide)`).
-    fn replay(&self, pkg: &Pkg, name: &str, index: usize, line: &str) -> Result<bool> {
+    fn replay(&self, pkg: &Pkg, name: &str, term: &str, line: &str) -> Result<bool> {
         let re = regex::Regex::new(r"\| (\{.*?\}) \| cex \(some (\[.*?\])\) \|").unwrap();
         let Some(c) = re.captures(line) else { return Ok(false) };
         let (v, k) = (pkg.v(), pkg.prk());
         let src = format!(
             "import Graph.Specs.{k}\nimport Graph.{v}\nset_option maxRecDepth 100000\nset_option maxHeartbeats 4000000\n\
 example : ¬ Graph.{v}.model.Satisfies {spec} :=\n  Fvs.Witness.refutes _ _ ({cfg} : Graph.{v}.Config) {steps} (by decide)\n",
-            spec = check::draft_spec(&k, index),
+            spec = term,
             cfg = &c[1],
             steps = &c[2],
         );
@@ -613,7 +820,6 @@ example : ¬ Graph.{v}.model.Satisfies {spec} :=\n  Fvs.Witness.refutes _ _ ({cf
                 graph::add_finding(pool, run, pr_run_id, &key, c).await?;
             }
         }
-        graph::add_gate_attempt(pool, pr_run_id, 1, "passed", None, "No gate yet (M2): the model, drafts, examples and proofs passed their checks.").await?;
         let waiting = drafts.iter().filter(|d| !cex_of.contains_key(&d.name)).count();
         graph::set_pr_review(pool, pr_run_id, None, &format!("{waiting} new specs and the observation function wait for review."), lines_shown as u32).await?;
         graph::set_pr_state(pool, pr_run_id, "merged").await?;
@@ -634,6 +840,27 @@ fn extract_doc(src: &str) -> Option<String> {
     let j = src[i..].find("-/")? + i;
     let para = src[i..j].split("\n\n").map(str::trim).find(|p| !p.is_empty() && !p.starts_with('#'))?;
     Some(one_line(para))
+}
+
+/// For the drafting agent: what re-proving the locked specs on the new model found.
+fn layer1_summary(report: &[String], locked: &[check::Locked], v: &str) -> String {
+    let proved = check::proved(report, v, &locked.iter().map(|l| l.name.clone()).collect::<Vec<_>>());
+    let refuted = check::refuted(report);
+    locked
+        .iter()
+        .map(|l| {
+            let what = if proved.contains(&l.name) {
+                format!("proved on {v}")
+            } else if refuted.contains(&l.name) {
+                format!("proved false on {v} (`Graph.Proofs.{}_{v}_false`)", l.name)
+            } else if let Some(b) = report.iter().find_map(|x| x.strip_prefix(&format!("info a bounded run breaks locked spec: {} | ", l.name))) {
+                format!("a bounded run of {v} breaks it: {b}")
+            } else {
+                format!("not proved on {v}; it holds on the bounded runs")
+            };
+            format!("- `{}` ({}): {what}\n", l.name, l.level)
+        })
+        .collect()
 }
 
 fn parse_drafts(report: &[String]) -> Result<Vec<DraftInfo>> {

@@ -63,7 +63,7 @@ pub fn draft_states(kind: crate::check::Kind, report: &[String], v: &str) -> Opt
                     .collect(),
             ))
         }
-        Kind::Model => None,
+        Kind::Model | Kind::Reprove => None,
     }
 }
 

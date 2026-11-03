@@ -153,6 +153,14 @@ pub async fn set_pr_review(pool: &Pool, pr_run_id: i64, reviewer: Option<&str>, 
     Ok(())
 }
 
+pub async fn pr_review_summary(pool: &Pool, pr_run_id: i64) -> Result<String> {
+    Ok(sqlx::query_scalar("SELECT review_summary FROM pr_runs WHERE id = ?").bind(pr_run_id).fetch_one(pool).await?)
+}
+
+pub async fn pr_review_lines(pool: &Pool, pr_run_id: i64) -> Result<u32> {
+    Ok(sqlx::query_scalar::<_, i64>("SELECT review_lines FROM pr_runs WHERE id = ?").bind(pr_run_id).fetch_one(pool).await? as u32)
+}
+
 pub async fn add_node(pool: &Pool, run_id: &str, n: &NewNode) -> Result<i64> {
     if (n.kind == Kind::Axiom) != n.introduced_pr.is_none() {
         bail!("{}: axioms (and only axioms) have no PR", n.key);
@@ -357,8 +365,72 @@ pub async fn review_node(pool: &Pool, run_id: &str, key: &str, r: &ReviewIn) -> 
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE nodes SET status = ?, blocked_reason = ? WHERE id = ?")
         .bind(status.as_str()).bind(&reason).bind(n.id).execute(&mut *tx).await?;
+    if status == Status::Locked {
+        // An approved replacement retires the locked spec it replaces.
+        sqlx::query(
+            "UPDATE nodes SET status = 'superseded', superseded_by = ?
+             WHERE id IN (SELECT old_spec FROM spec_changes WHERE new_spec = ? AND old_spec IS NOT NULL)",
+        )
+        .bind(n.id).bind(n.id).execute(&mut *tx).await?;
+    }
     sqlx::query("INSERT INTO reviews (pr_run_id, node_id, reviewer, decision, minutes, note) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(pr_run_id).bind(n.id).bind(&r.reviewer).bind(&r.decision).bind(r.minutes).bind(&r.note)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A declared change to a locked spec, for review.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct ChangeRow {
+    pub id: i64,
+    pub pr_run_id: i64,
+    pub change: String,
+    pub requirement: Option<String>,
+    pub old_key: Option<String>,
+    pub old_label: Option<String>,
+    pub old_statement: Option<String>,
+    pub new_key: Option<String>,
+}
+
+/// Declared changes of a run (replacements and removals), with what they change.
+pub async fn declared_changes(pool: &Pool, run_id: &str) -> Result<Vec<ChangeRow>> {
+    Ok(sqlx::query_as(
+        "SELECT c.id, c.pr_run_id, c.change, c.requirement, o.key AS old_key, o.label AS old_label, o.statement AS old_statement, n.key AS new_key
+         FROM spec_changes c JOIN pr_runs p ON p.id = c.pr_run_id
+         LEFT JOIN nodes o ON o.id = c.old_spec LEFT JOIN nodes n ON n.id = c.new_spec
+         WHERE p.run_id = ? AND c.declared = 1 ORDER BY c.id",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Removals not reviewed yet.
+pub async fn pending_removals(pool: &Pool, run_id: &str) -> Result<Vec<ChangeRow>> {
+    let all = declared_changes(pool, run_id).await?;
+    let mut out = vec![];
+    for c in all.into_iter().filter(|c| c.change == "remove") {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reviews WHERE spec_change_id = ?").bind(c.id).fetch_one(pool).await?;
+        if n == 0 {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// Review a declared removal. Approving it retires the locked spec (no successor).
+pub async fn review_removal(pool: &Pool, change: &ChangeRow, r: &ReviewIn) -> Result<()> {
+    if !matches!(r.decision.as_str(), "approve" | "reject") {
+        bail!("decision must be approve or reject, not {}", r.decision);
+    }
+    let mut tx = pool.begin().await?;
+    if r.decision == "approve" {
+        sqlx::query("UPDATE nodes SET status = 'superseded' WHERE id = (SELECT old_spec FROM spec_changes WHERE id = ?) AND status = 'locked'")
+            .bind(change.id).execute(&mut *tx).await?;
+    }
+    sqlx::query("INSERT INTO reviews (pr_run_id, spec_change_id, reviewer, decision, minutes, note) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(change.pr_run_id).bind(change.id).bind(&r.reviewer).bind(&r.decision).bind(r.minutes).bind(&r.note)
         .execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
@@ -367,6 +439,61 @@ pub async fn review_node(pool: &Pool, run_id: &str, key: &str, r: &ReviewIn) -> 
 pub async fn run_exists(pool: &Pool, id: &str) -> Result<bool> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE id = ?").bind(id).fetch_one(pool).await?;
     Ok(n > 0)
+}
+
+/// A locked spec, with where its Lean statement lives: draft number `index` of
+/// `Graph.PR<pr>.drafts` (a PR's spec nodes are added in draft order).
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct LockedSpec {
+    pub key: String,
+    pub name: String,
+    pub pr: i64,
+    pub index: i64,
+    pub level: String,
+    pub doc: String,
+}
+
+pub async fn locked_spec_list(pool: &Pool, run_id: &str) -> Result<Vec<LockedSpec>> {
+    Ok(sqlx::query_as(
+        "SELECT n.key, n.label AS name, n.introduced_pr AS pr, n.level, n.doc,
+           (SELECT COUNT(*) FROM nodes m WHERE m.run_id = n.run_id AND m.kind = 'spec' AND m.pr_run_id = n.pr_run_id AND m.id < n.id) AS \"index\"
+         FROM nodes n WHERE n.run_id = ? AND n.kind = 'spec' AND n.status = 'locked' ORDER BY n.id",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn set_pr_kind(pool: &Pool, pr_run_id: i64, kind: &str) -> Result<()> {
+    sqlx::query("UPDATE pr_runs SET pr_kind = ? WHERE id = ?").bind(kind).bind(pr_run_id).execute(pool).await?;
+    Ok(())
+}
+
+/// One spec change a PR makes (gate layer 2). `old` and `new` are node keys.
+pub async fn add_spec_change(
+    pool: &Pool,
+    run_id: &str,
+    pr_run_id: i64,
+    old: Option<&str>,
+    new: Option<&str>,
+    change: &str,
+    declared: bool,
+    requirement: Option<&str>,
+) -> Result<i64> {
+    let o = match old { Some(k) => Some(node_info(pool, run_id, k).await?.id), None => None };
+    let n = match new { Some(k) => Some(node_info(pool, run_id, k).await?.id), None => None };
+    let r = sqlx::query("INSERT INTO spec_changes (pr_run_id, old_spec, new_spec, change, declared, requirement) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(pr_run_id).bind(o).bind(n).bind(change).bind(declared).bind(requirement)
+        .execute(pool).await?;
+    Ok(r.last_insert_rowid())
+}
+
+/// One gate layer's verdict (`pass`, `flag`, `reject`), for the whole PR or one spec change.
+pub async fn add_gate_log(pool: &Pool, pr_run_id: i64, change: Option<i64>, layer: u32, enabled: bool, verdict: &str, details: &serde_json::Value) -> Result<()> {
+    sqlx::query("INSERT INTO gate_log (pr_run_id, spec_change_id, layer, enabled, verdict, details) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(pr_run_id).bind(change).bind(layer).bind(enabled).bind(verdict).bind(details.to_string())
+        .execute(pool).await?;
+    Ok(())
 }
 
 /// Locked specs of a run: (label, doc).
@@ -524,6 +651,27 @@ mod tests {
             add_node(&pool, "r", &n).await.unwrap();
         }
         (d, pool, p1, p2)
+    }
+
+    #[tokio::test]
+    async fn approving_a_replacement_or_removal_retires_the_old_spec() {
+        let (_d, pool, _, p2) = setup().await;
+        let mut s3 = NewNode::new("s3", Kind::Spec, "x");
+        (s3.introduced_pr, s3.pr_run_id, s3.status, s3.level) = (Some(1), Some(p2), Status::Locked, Some("external".into()));
+        add_node(&pool, "r", &s3).await.unwrap();
+        add_spec_change(&pool, "r", p2, Some("s1"), Some("s2"), "weaken", true, Some("R1")).await.unwrap();
+        add_spec_change(&pool, "r", p2, Some("s3"), None, "remove", true, Some("R2")).await.unwrap();
+        let r = ReviewIn { decision: "approve".into(), reviewer: "t".into(), minutes: None, note: None };
+        review_node(&pool, "r", "s2", &r).await.unwrap();
+        let st = |k: &'static str| { let pool = pool.clone(); async move { node_info(&pool, "r", k).await.unwrap().status } };
+        assert_eq!(st("s2").await, Status::Locked);
+        assert_eq!(st("s1").await, Status::Superseded);
+        let rm = pending_removals(&pool, "r").await.unwrap();
+        assert_eq!(rm.len(), 1);
+        review_removal(&pool, &rm[0], &r).await.unwrap();
+        assert_eq!(st("s3").await, Status::Superseded);
+        assert!(pending_removals(&pool, "r").await.unwrap().is_empty());
+        assert_eq!(locked_spec_list(&pool, "r").await.unwrap().iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["s2"]);
     }
 
     #[tokio::test]

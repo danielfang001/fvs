@@ -35,15 +35,59 @@ ref/CONVENTIONS.md (State, Step, `model`, `modelMeta`, `configs`, the observatio
 `-- @obs begin` and `-- @obs end`). Model the code as it is, including any bug. Every thread (each worker, \
 each caller) that can interleave must be part of the state, and code that another thread can interleave \
 with must be separate steps.\n\n\
-Run `{check} model` and fix everything it reports as FAIL. When it reports no FAIL, stop and reply with a \
+{later}Run `{check} model` and fix everything it reports as FAIL. When it reports no FAIL, stop and reply with a \
 short summary: what the steps are, which assumptions the model relies on, and anything in the code you \
 found suspicious.\n",
+        h = header(c),
+        check = c.check,
+        later = if c.pr > 1 {
+            format!(
+                "`Graph/V{p}.lean` is the model of the previous PR's code. Write `Graph/{v}.lean` as a new, complete \
+model of the code at this PR: start from the previous one, and change what the diff changes. Keep the step \
+names of code that didn't change, and don't import the previous model. Never edit earlier files under \
+`Graph/`.\n\n",
+                p = c.pr - 1
+            )
+        } else {
+            String::new()
+        },
+    )
+}
+
+/// Gate layer 1: re-prove the locked specs on the new model.
+pub fn reprove(c: &Ctx) -> String {
+    let (v, k) = (format!("V{}", c.pr), format!("PR{:02}", c.pr));
+    let list: String = c.locked.iter().map(|(n, _)| format!("- `{n}_{v}`\n")).collect();
+    format!(
+        "{h}\n## Your task: re-prove the locked specs on the new model\n\n\
+The model of this PR's code is `Graph/{v}.lean`; don't change it. Each locked spec was proved on an earlier \
+model; those proofs are in the earlier files under `Graph/Proofs/`. Write `Graph/Proofs/{k}.lean` (namespace \
+`Graph.Proofs`) with a theorem for each locked spec, stated with the exact term in that spec's draft `spec` \
+field (in the earlier `Graph/Specs/` file):\n{list}\n\
+Start from the earlier proofs and adapt them to the new model. Put your helper lemmas in namespace \
+`Graph.Proofs.{k}` so their names don't clash with earlier files. Never change a spec. If a locked spec is \
+false on the new model, prove that instead: `theorem <name>_{v}_false : ¬ Graph.{v}.model.Satisfies <its spec> \
+:= Fvs.Witness.refutes _ _ (<config>) [<steps>] (by decide)`. That is important news (a bug in the code, or a \
+change of promise the PR has to declare), so don't hide it. If you can neither prove nor refute one, leave it \
+out; the engine runs a bounded check. Run `{check} reprove` until it reports no FAIL. Reply with which you \
+proved, which you refuted and why, and which you left out.\n",
         h = header(c),
         check = c.check,
     )
 }
 
-pub fn specs(c: &Ctx) -> String {
+/// To the re-proving agent (resuming): the model changed after it refuted some locked specs.
+pub fn reprove_model_changed(c: &Ctx, refuted: &[String]) -> String {
+    format!(
+        "The model `Graph/V{p}.lean` was fixed after you refuted {refuted:?}. Those specs may hold now: try to prove \
+them, and remove a `_false` theorem that no longer goes through. Fix any proof the change broke. Run `{check} \
+reprove` until it reports no FAIL, and reply as before.\n",
+        p = c.pr,
+        check = c.check,
+    )
+}
+
+pub fn specs(c: &Ctx, layer1: Option<&str>) -> String {
     let (v, k) = (format!("V{}", c.pr), format!("PR{:02}", c.pr));
     format!(
         "{h}\n## Your task: specs and examples\n\n\
@@ -55,19 +99,55 @@ loss (something never done), deadlock, starvation, ordering. Specs must be about
 state, so they stay true on later versions of the code.\n\
 2. Write `Graph/Examples/{k}.lean` (`Graph.{k}.examples`): for each draft, at least one good example that \
 is a run of the model, and at least one bad example (a scenario the ticket rules out) the spec must reject.\n\n\
-Run `{check} specs` and fix everything it reports as FAIL, except one kind: if the model breaks a draft on a \
+{later}Run `{check} specs` and fix everything it reports as FAIL, except one kind: if the model breaks a draft on a \
 bounded run, decide whether the code has a bug (keep the spec and say so) or the spec is too strong (fix the \
 spec, never by weakening it below what the ticket asks). Then reply with each draft's name, what it promises, \
 and anything you think is a bug in the code.\n",
         h = header(c),
         kind = c.kind,
         check = c.check,
+        later = match layer1 {
+            None => String::new(),
+            Some(l1) => format!(
+                "**The locked specs on the new model.** The engine re-proved them first:\n{l1}\n\
+**Changing a locked spec.** You can't edit or redefine one. Every promise in it stays in force unless this PR \
+declares a change, and only the ticket can justify one:\n\
+- to replace it, add a draft with a new name and `replaces := some \"<locked name>\"`, covering the ticket \
+requirement that justifies the change;\n\
+- to drop it, list it in `def removals : List Fvs.Removal` (namespace `Graph.{k}`) with that requirement.\n\
+A locked spec the new model breaks, with no declared change, stops the PR: either the code has a bug, or the \
+PR changes a promise without saying so. Say which you think it is.\n\n\
+**What kind of PR this is.** In namespace `Graph.{k}`, set `def kind : Fvs.PrKind` to `.refactor` (same \
+behavior, new structure), `.optimization` (same behavior, faster) or `.feature` (new behavior), from the \
+ticket and the diff. A refactor or optimization must keep every caller-visible promise. Write new drafts \
+only for behavior this PR adds; a refactor may need none (`drafts := []`, `examples := []`). Always define \
+`removals` (`[]` if none).\n\n",
+                k = format!("PR{:02}", c.pr)
+            ),
+        },
     )
 }
 
-pub fn proofs(c: &Ctx, drafts: &[String]) -> String {
+pub fn proofs(c: &Ctx, drafts: &[String], replacing: &[(String, String)]) -> String {
     let (v, k) = (format!("V{}", c.pr), format!("PR{:02}", c.pr));
     let list: String = drafts.iter().map(|d| format!("- `{d}_{v}`\n")).collect();
+    let mut later = String::new();
+    if c.pr > 1 {
+        later.push_str(&format!(
+            "The file already has the re-proofs of the locked specs: keep them, and add to it. Put helper lemmas in \
+namespace `Graph.Proofs.{k}`.\n\n"
+        ));
+    }
+    if !replacing.is_empty() {
+        let pairs: String = replacing.iter().map(|(n, o)| format!("- `{n}` replaces `{o}`\n")).collect();
+        later.push_str(&format!(
+            "Some drafts replace a locked spec:\n{pairs}\nFor each, the gate needs to know whether the new spec is \
+stronger. If it implies the old one on every well-formed trace, prove `theorem <new>_strengthens : \
+Fvs.Implies Toolq.WF <new spec> <old spec>` (`import Toolq.WF`). If it doesn't, prove `theorem <new>_weakens : ¬ \
+Fvs.Implies Toolq.WF <new spec> <old spec> := Fvs.Implies.refutes _ _ _ <events> <complete> (by decide)`, \
+with a well-formed event list where the new spec holds and the old one doesn't.\n\n"
+        ));
+    }
     format!(
         "{h}\n## Your task: proofs\n\n\
 The model is `Graph/{v}.lean`, the drafts are in `Graph/Specs/{k}.lean`; don't change either. Write \
@@ -75,7 +155,7 @@ The model is `Graph/{v}.lean`, the drafts are in `Graph/Specs/{k}.lean`; don't c
 Graph.Specs.<name>` for as many of these as you can:\n{list}\n\
 State each theorem with the exact term in the draft's `spec` field (for example `Graph.Specs.<name>.ofExt` \
 if that is what the draft says); the check compares them. Use `Fvs.Model.satisfies_of_inv` as in \
-ref/Mailbox.lean. Never change or weaken a spec to make its proof go through.\n\n\
+ref/Mailbox.lean. Never change or weaken a spec to make its proof go through.\n\n{later}\
 If a spec is false on the model, prove that instead: add `theorem <name>_{v}_false : ¬ Graph.{v}.model.Satisfies \
 <the draft's spec> := Fvs.Witness.refutes _ _ (<config>) [<steps>] (by decide)` and keep it in the file. The \
 engine shows the run to whoever wrote the model, to check whether the model is wrong. If you can neither \
@@ -131,7 +211,12 @@ mod tests {
         let reqs = vec![("R1".to_string(), "x".to_string())];
         let c = Ctx { pr: 1, kind: "initial", requirements: &reqs, locked: &[], check: "/x/fvs-check" };
         assert!(model(&c).contains("`/x/fvs-check model`"));
-        assert!(specs(&c).contains("`/x/fvs-check specs`"));
-        assert!(proofs(&c, &["a".into()]).contains("`/x/fvs-check proofs`"));
+        assert!(specs(&c, None).contains("`/x/fvs-check specs`"));
+        assert!(proofs(&c, &["a".into()], &[]).contains("`/x/fvs-check proofs`"));
+        let locked = vec![("a".to_string(), "A.".to_string())];
+        let c2 = Ctx { pr: 2, kind: "feature", requirements: &reqs, locked: &locked, check: "/x/fvs-check" };
+        assert!(reprove(&c2).contains("`/x/fvs-check reprove`"));
+        assert!(reprove(&c2).contains("`a_V2`"));
+        assert!(specs(&c2, Some("- `a`: proved")).contains("def kind : Fvs.PrKind"));
     }
 }

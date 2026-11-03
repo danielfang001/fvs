@@ -135,3 +135,44 @@ code can't do (then the model is fixed and you try again), or it is a bug in
 the code or a spec that is too strong. If you can neither prove nor refute a
 spec, leave its theorem out and say so in your final message; the engine then
 runs a bounded check.
+
+## Later PRs (PR 2 on)
+
+**The model.** Write `Graph/V<k>.lean` as a new, complete model of the code at
+this PR: start from the previous one and change what the diff changes. Don't
+import the previous model, and never edit earlier files under `Graph/`.
+
+**Re-proving the locked specs** (`check reprove`). A locked spec is one a
+person approved in an earlier PR. Before anything else, prove each one on the
+new model in `Graph/Proofs/PR<k>.lean`:
+`theorem <name>_V<k> : Graph.V<k>.model.Satisfies <its draft's spec>`, or
+refute it with `<name>_V<k>_false`. `ref/locked.json` lists them, with the PR
+and draft number each comes from. Put helper lemmas in namespace
+`Graph.Proofs.PR<k>` so they don't clash with earlier proof files.
+
+**Changing a locked spec.** You can't edit or redefine one. Its promise stays
+in force unless the PR declares a change, justified by a ticket requirement:
+
+- replace it: a draft with a new name and `replaces := some "<locked name>"`,
+  whose `covers` names the requirement;
+- remove it: an entry in `def removals : List Fvs.Removal` (namespace
+  `Graph.PR<k>`), `{ spec := "<locked name>", requirement := "R2", reason := "..." }`.
+
+For each replacement, the proofs file says whether the new spec is stronger:
+`theorem <new>_strengthens : Fvs.Implies Toolq.WF <new spec> <old spec>` (it
+implies the old one on every well-formed trace), or else
+`theorem <new>_weakens : ¬ Fvs.Implies Toolq.WF <new spec> <old spec> :=
+Fvs.Implies.refutes _ _ _ <events> <complete> (by decide)`. A weakening or a
+removal goes to a person for sign-off.
+
+**The kind of PR.** In namespace `Graph.PR<k>`, `def kind : Fvs.PrKind` is
+`.refactor` (same behavior, new structure), `.optimization` (same behavior,
+faster) or `.feature` (new behavior). A refactor or optimization must keep
+every caller-visible promise. Write drafts only for behavior the PR adds; a
+refactor may have none (`drafts := []`, `examples := []`). Always define
+`removals` (`[]` if none).
+
+**What stops a PR** (the gate): a locked spec the new model breaks with no
+declared change (a bug in the code, or a change of promise the PR didn't
+declare); a refactor or optimization that changes a caller-visible spec that
+still holds; a weakening or removal that names no ticket requirement.

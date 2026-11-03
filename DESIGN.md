@@ -525,3 +525,56 @@ only for events not about one PR. Kinds and their `data`:
 
 A cached agent call has no `agent_*` step events, only `agent_call_finished`
 with `cacheHit: true`.
+
+## 11. M3: gate layers 1 and 2
+
+From PR 2 on, a PR builds on the locked specs of earlier PRs.
+
+**Stages.** model, then **reprove** (gate layer 1, only when there are locked
+specs), then specs, then proofs (only when there are new drafts), then
+admission. The re-proving agent writes `Graph/Proofs/PR<k>.lean` with
+`<name>_V<k>` (or `<name>_V<k>_false`) for every locked spec; the proofs agent
+later adds to the same file. A locked spec proved false goes back to the model
+agent once, like a draft proved false. The specs agent is told what re-proving
+found before it drafts anything.
+
+**Where a locked spec's statement lives.** A locked spec is draft `index` of
+`Graph.PR<pr>.drafts`; every check states it as
+`(Graph.PR<pr>.drafts[index]'(by decide)).spec`, so an agent can't restate it.
+The engine writes the list into the workspace as `ref/locked.json` for the
+check tool; its own checks read the database.
+
+**Declaring a change.** A locked spec can't be edited. A draft with
+`replaces := some "<name>"` replaces one; `Graph.PR<k>.removals` removes
+some; `Graph.PR<k>.kind` says refactor, optimization or feature. For a
+replacement the proofs file holds `<new>_strengthens : Fvs.Implies Toolq.WF new
+old`, or `<new>_weakens`, its negation, usually by `Fvs.Implies.refutes` with
+one well-formed trace.
+
+**The decision** (`fvs-pipeline/src/gate.rs`, pure and unit-tested):
+- Layer 1 rejects a locked spec the new model breaks (a proof of `_false`, or a
+  kernel-confirmed bounded counterexample) that no declared change covers,
+  and a refactor or optimization that changes an external locked spec while
+  every locked spec still holds. It flags locked specs only checked on small
+  runs.
+- Layer 2: add and strengthen pass; weaken (including "no strengthening proof
+  found") and remove are flagged for sign-off, and rejected if they name no
+  ticket requirement.
+- `--gate-off 1,2` switches layers off for the ablation: an off layer is still
+  computed and logged (`gate_log.enabled = 0`) but never blocks.
+
+**What is recorded.** Each locked spec's result on the new model goes in
+`proof_history`, not as an edge (an edge from a later model to an earlier spec
+would point backwards). Changes go in `spec_changes`, each layer's verdict in
+`gate_log`, and the summary in `gate_attempts`, which the explorer shows. A
+blocked PR is closed with findings for the broken specs and admits nothing.
+
+**Review.** `fvs review` shows a replacement next to the locked spec it
+replaces and whether it is a strengthening or a weakening. Approving it
+retires the old spec (`superseded`, with `superseded_by`); approving a removal
+retires the spec with no successor.
+
+**Not in M3:** the "new model behaves like the old one" lemma (planned for
+M4, where PR 3's one-worker case is the first that needs it), and proving the
+model satisfies `WF` (needed for a strengthening to count on this model; today
+`WF` is bounded-checked on every model).

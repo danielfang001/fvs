@@ -35,10 +35,14 @@ structure Model (X I : Type) where
   initObs : Config → List (Ev X I)
   /-- `none` means the step is not enabled in this state. -/
   step : Config → State → Step → Option State
-  /-- Every step that might be enabled. Only used to enumerate runs: a step
-  outside this list is never taken by the bounded checker, but a
-  counterexample is always real because `step` decides what is enabled. -/
+  /-- Every step that might be enabled. The bounded checker tries only these,
+  because `Step` usually has infinitely many values (`cancel 0`, `cancel 1`, ...). -/
   candidates : Config → State → List Step
+  /-- `candidates` misses no step that `step` accepts, in any state. Without
+  this, the bounded checker could pass while skipping runs a proof must cover:
+  a model whose `cancel 0` acts on task 1 passes every bounded check if
+  `candidates` only offers `cancel 1` and `cancel 2`. -/
+  complete : ∀ c s st s', step c s st = some s' → st ∈ candidates c s
   /-- Events emitted when `st` is taken in state `s`. -/
   obs : Config → State → Step → List (Ev X I)
 

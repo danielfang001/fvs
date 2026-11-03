@@ -73,10 +73,41 @@ pub fn proofs(c: &Ctx, drafts: &[String]) -> String {
 The model is `Graph/{v}.lean`, the drafts are in `Graph/Specs/{k}.lean`; don't change either. Write \
 `Graph/Proofs/{k}.lean` (namespace `Graph.Proofs`) with a theorem `<name>_{v} : Graph.{v}.model.Satisfies \
 Graph.Specs.<name>` for as many of these as you can:\n{list}\n\
-Use `Fvs.Model.satisfies_of_inv` as in ref/Mailbox.lean. Never change or weaken a spec to make its proof go \
-through. If you can't prove one, leave its theorem out. Run `{check} proofs` until it reports no FAIL for \
-the theorems you kept. Reply with which theorems you proved and, for each one you left out, why.\n",
+State each theorem with the exact term in the draft's `spec` field (for example `Graph.Specs.<name>.ofExt` \
+if that is what the draft says); the check compares them. Use `Fvs.Model.satisfies_of_inv` as in \
+ref/Mailbox.lean. Never change or weaken a spec to make its proof go through.\n\n\
+If a spec is false on the model, prove that instead: add `theorem <name>_{v}_false : ¬ Graph.{v}.model.Satisfies \
+<the draft's spec> := Fvs.Witness.refutes _ _ (<config>) [<steps>] (by decide)` and keep it in the file. The \
+engine shows the run to whoever wrote the model, to check whether the model is wrong. If you can neither \
+prove nor refute a spec, leave its theorem out. Run `{check} proofs` until it reports no FAIL. Reply with \
+which theorems you proved, which specs you refuted, and why you left out the rest.\n",
         h = header(c),
+        check = c.check,
+    )
+}
+
+/// To the model agent (resuming its session): the proofs agent proved these drafts false.
+pub fn model_refuted(c: &Ctx, theorems: &[String]) -> String {
+    format!(
+        "The proofs agent proved that your model breaks some specs. Each theorem below is a run (a config and a \
+list of steps) that the kernel checked with `Fvs.Witness.refutes`:\n\n```lean\n{}\n```\n\n\
+For each run, check every step against the code in `code/`. If the model allows something the code can't do \
+(for example a step that accepts an id no task has), that is a mistake in the model: fix it and run \
+`{check} model` until it reports no FAIL. If the code really can behave this way, leave the model as it is. \
+Reply with, for each run, which it is and why.\n",
+        theorems.join("\n\n"),
+        check = c.check,
+    )
+}
+
+/// To the proofs agent (resuming its session): the model changed after it refuted some drafts.
+pub fn proofs_model_changed(c: &Ctx, drafts: &[String], refuted: &[String]) -> String {
+    let v = format!("V{}", c.pr);
+    let list: String = drafts.iter().map(|d| format!("- `{d}_{v}`\n")).collect();
+    format!(
+        "The model `Graph/{v}.lean` was fixed after you refuted {refuted:?}. Those specs may hold now: try to prove \
+them, and remove a `_false` theorem that no longer goes through. Fix any proof the change broke. The theorems \
+to aim for are:\n{list}\nRun `{check} proofs` until it reports no FAIL, and reply as before.\n",
         check = c.check,
     )
 }

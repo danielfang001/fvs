@@ -4,7 +4,10 @@
 //! 2. Ingest the ticket; seed the assumptions this PR can see.
 //! 3. Agent stages, each in the PR's workspace with the check tool: model,
 //!    specs and examples, proofs. After each, the engine runs the check
-//!    itself and gives the agent the failures, up to `rounds` times.
+//!    itself and gives the agent the failures, up to `rounds` times. If the
+//!    proofs agent proves a draft false (`<name>_V<k>_false`), the model agent
+//!    gets the run once to decide whether the model is wrong; if it changes the
+//!    model, the specs are checked again and the proofs agent tries again.
 //! 4. Copy the files into the run's graph repo and run every check again
 //!    there. Those results are the ones that count.
 //! 5. Drafts without a proof get the bounded check; a counterexample is
@@ -40,6 +43,14 @@ pub struct RunCfg {
     pub call_timeout: Duration,
     /// Feedback rounds after the first attempt of a stage.
     pub rounds: u32,
+}
+
+/// What a stage ends with: the engine's own report, the agent session (to
+/// resume later), and the next round number.
+struct StageOut {
+    report: Vec<String>,
+    session: Option<String>,
+    next_round: u32,
 }
 
 #[derive(Debug, Default)]
@@ -174,13 +185,41 @@ impl Engine<'_> {
         let _ = fvs_store::events::add(self.pool, &self.cfg.run, Some(pr), kind, data).await;
     }
 
-    /// One agent stage with feedback rounds. Returns the engine's own final report.
-    async fn stage(&self, ws: &workspace::Workspace, pr_run_id: i64, name: &str, kind: Kind, prompt: String, summary: &mut PrSummary) -> Result<Vec<String>> {
+    /// One agent stage with feedback rounds, numbered from `first_round`.
+    /// `resume` continues an earlier session of the same stage. With no
+    /// `prompt`, the engine runs the check first and calls the agent only if
+    /// it fails.
+    async fn stage(
+        &self,
+        ws: &workspace::Workspace,
+        pr_run_id: i64,
+        kind: Kind,
+        prompt: Option<String>,
+        resume: Option<String>,
+        first_round: u32,
+        summary: &mut PrSummary,
+    ) -> Result<StageOut> {
+        let name = kind.name();
         let check_cmd = format!("{} {}", self.paths.root.join("engine/bin/fvs-check").display(), name);
         let logs = self.run_dir().join(format!("logs/pr{:02}", ws.pr));
-        let mut session: Option<String> = None;
-        let mut prompt = prompt;
-        for round in 0..=self.cfg.rounds {
+        let blocking_of = |report: &[String]| -> usize {
+            // In the specs stage, a draft the model breaks is a finding, not a failure to fix.
+            failures(report).iter().filter(|l| !(kind == Kind::Specs && l.contains("breaks this draft"))).count()
+        };
+        let mut session = resume;
+        let mut prompt = match prompt {
+            Some(p) => p,
+            None => {
+                let pkg = Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr };
+                let report = self.check(&pkg, kind, pr_run_id, name, first_round, None, summary).await?;
+                if blocking_of(&report) == 0 {
+                    return Ok(StageOut { report, session, next_round: first_round });
+                }
+                prompts::feedback(&report)
+            }
+        };
+        let last = first_round + self.cfg.rounds;
+        for round in first_round..=last {
             let log = logs.join(format!("{name}-{round}.jsonl"));
             let req = AgentReq {
                 workspace: ws.dir.clone(),
@@ -230,15 +269,13 @@ impl Engine<'_> {
             let report_path = logs.join(format!("{name}-{round}.report.txt"));
             let report = self.check(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr }, kind, pr_run_id, name, round, Some(&report_path), summary).await?;
             std::fs::write(&report_path, report.join("\n"))?;
-            let fails = failures(&report);
-            // In the specs stage, a draft the model breaks is a finding, not a failure to fix.
-            let blocking: Vec<&&String> = fails.iter().filter(|l| !(kind == Kind::Specs && l.contains("breaks this draft"))).collect();
-            if blocking.is_empty() || round == self.cfg.rounds {
-                self.event(ws.pr, "stage_finished", serde_json::json!({ "stage": name, "ok": blocking.is_empty() })).await;
-                summary.notes.push(format!("{name}: {} after {} round(s); agent said: {}", if blocking.is_empty() { "passed" } else { "still failing" }, round + 1, out.result_text.chars().take(600).collect::<String>()));
-                return Ok(report);
-            }
             session = Some(out.session_id.clone());
+            let blocking = blocking_of(&report);
+            if blocking == 0 || round == last {
+                self.event(ws.pr, "stage_finished", serde_json::json!({ "stage": name, "ok": blocking == 0 })).await;
+                summary.notes.push(format!("{name}: {} after round {round}; agent said: {}", if blocking == 0 { "passed" } else { "still failing" }, out.result_text.chars().take(600).collect::<String>()));
+                return Ok(StageOut { report, session, next_round: round + 1 });
+            }
             prompt = prompts::feedback(&report);
         }
         unreachable!()
@@ -255,8 +292,11 @@ impl Engine<'_> {
             "stage": stage, "round": round, "seconds": secs, "ok": fails.is_empty(), "failCount": fails.len(),
             "fails": fails.iter().take(20).map(|l| live::clip(l, 300)).collect::<Vec<_>>(),
         })).await;
+        if let Some(drafts) = live::draft_states(kind, &report, &pkg.v()) {
+            self.event(pkg.pr, "drafts_updated", serde_json::json!({ "stage": stage, "round": round, "check": kind.name(), "drafts": drafts })).await;
+        }
         let log = log.map(|p| p.display().to_string());
-        let kind = format!("check {}", format!("{kind:?}").to_lowercase());
+        let kind = format!("check {}", kind.name());
         graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, stage, &kind, secs, failures(&report).is_empty(), log.as_deref(), Some(&started_at)).await?;
         Ok(report)
     }
@@ -346,17 +386,45 @@ impl Engine<'_> {
         // The prompts say `<script> model` etc.; the allowed command is built the same way in `stage`.
         let script = self.paths.root.join("engine/bin/fvs-check").display().to_string();
         let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked, check: &script };
-        let r = self.stage(&ws, pr_run_id, "model", Kind::Model, prompts::model(&c), &mut summary).await?;
-        if !failures(&r).is_empty() {
-            return self.fail(pr_run_id, &format!("model stage failed: {:?}", failures(&r)), summary).await;
+        let model = self.stage(&ws, pr_run_id, Kind::Model, Some(prompts::model(&c)), None, 0, &mut summary).await?;
+        if !failures(&model.report).is_empty() {
+            return self.fail(pr_run_id, &format!("model stage failed: {:?}", failures(&model.report)), summary).await;
         }
-        let r = self.stage(&ws, pr_run_id, "specs", Kind::Specs, prompts::specs(&c), &mut summary).await?;
-        if failures(&r).iter().any(|l| !l.contains("breaks this draft")) {
-            return self.fail(pr_run_id, &format!("specs stage failed: {:?}", failures(&r)), summary).await;
+        let mut specs = self.stage(&ws, pr_run_id, Kind::Specs, Some(prompts::specs(&c)), None, 0, &mut summary).await?;
+        if failures(&specs.report).iter().any(|l| !l.contains("breaks this draft")) {
+            return self.fail(pr_run_id, &format!("specs stage failed: {:?}", failures(&specs.report)), summary).await;
         }
-        let drafts = parse_drafts(&r)?;
-        summary.drafts = drafts.iter().map(|d| d.name.clone()).collect();
-        self.stage(&ws, pr_run_id, "proofs", Kind::Proofs, prompts::proofs(&c, &summary.drafts), &mut summary).await?;
+        summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
+        let proofs = self.stage(&ws, pr_run_id, Kind::Proofs, Some(prompts::proofs(&c, &summary.drafts)), None, 0, &mut summary).await?;
+
+        // A spec the proofs agent proved false. The bounded check passed on it, so
+        // either the run is longer than the bounded check goes, or the model allows
+        // something the code can't do. The model's author decides which, once.
+        let refuted = check::refuted(&proofs.report);
+        if !refuted.is_empty() {
+            let wpkg = Pkg { paths: self.paths, dir: &ws.dir, pr };
+            let before = std::fs::read_to_string(wpkg.model_file())?;
+            let src = std::fs::read_to_string(wpkg.proofs_file())?;
+            let v = wpkg.v();
+            let shown: Vec<String> = refuted.iter().filter_map(|d| extract_decl(&src, &format!("theorem {d}_{v}_false"))).collect();
+            self.event(pr, "model_refuted", serde_json::json!({ "drafts": refuted })).await;
+            let fixed = self.stage(&ws, pr_run_id, Kind::Model, Some(prompts::model_refuted(&c, &shown)), model.session.clone(), model.next_round, &mut summary).await?;
+            if !failures(&fixed.report).is_empty() {
+                return self.fail(pr_run_id, &format!("model stage failed after a refutation: {:?}", failures(&fixed.report)), summary).await;
+            }
+            if std::fs::read_to_string(wpkg.model_file())? == before {
+                summary.notes.push(format!("the model agent kept the model, so the refutations of {refuted:?} stand"));
+            } else {
+                summary.notes.push(format!("the model agent changed the model after the proofs agent refuted {refuted:?}"));
+                specs = self.stage(&ws, pr_run_id, Kind::Specs, None, specs.session.clone(), specs.next_round, &mut summary).await?;
+                if failures(&specs.report).iter().any(|l| !l.contains("breaks this draft")) {
+                    return self.fail(pr_run_id, &format!("specs stage failed after the model changed: {:?}", failures(&specs.report)), summary).await;
+                }
+                summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
+                self.stage(&ws, pr_run_id, Kind::Proofs, Some(prompts::proofs_model_changed(&c, &summary.drafts, &refuted)), proofs.session.clone(), proofs.next_round, &mut summary).await?;
+            }
+        }
+        let drafts = parse_drafts(&specs.report)?;
 
         // 4. Into the graph repo; the checks that count.
         self.event(pr, "stage_started", serde_json::json!({ "stage": "admission", "round": 0 })).await;
@@ -370,20 +438,22 @@ impl Engine<'_> {
         }
         let proofs_report = if pkg.proofs_file().is_file() { self.check(&pkg, Kind::Proofs, pr_run_id, "admission", 0, None, &mut summary).await? } else { vec![] };
         let v = pkg.v();
-        let proved: Vec<String> = drafts
-            .iter()
-            .filter(|d| proofs_report.iter().any(|l| l.starts_with("ok") && l.contains(&format!("'Graph.Proofs.{}_{v}'", d.name))))
-            .map(|d| d.name.clone())
-            .collect();
+        let names: Vec<String> = drafts.iter().map(|d| d.name.clone()).collect();
+        let proved = check::proved(&proofs_report, &v, &names);
+        let refuted = check::refuted(&proofs_report);
 
         // 5. Bounded checks and kernel-replayed counterexamples for the rest.
         let mut cex_of: std::collections::HashMap<String, String> = Default::default();
         let mut bound_of: std::collections::HashMap<String, String> = Default::default();
-        for d in drafts.iter().filter(|d| !proved.contains(&d.name)) {
+        for (i, d) in drafts.iter().enumerate().filter(|(_, d)| !proved.contains(&d.name)) {
+            if refuted.contains(&d.name) {
+                cex_of.insert(d.name.clone(), format!("kernel-checked proof Graph.Proofs.{}_{v}_false", d.name));
+                continue;
+            }
             let lines: Vec<&String> = specs_report.iter().filter(|l| l.contains(&format!("bounded run: {} |", d.name)) || l.contains(&format!("bounded runs: {} |", d.name))).collect();
             if let Some(bad) = lines.iter().find(|l| l.starts_with("FAIL")) {
                 let (t0, started_at) = (std::time::Instant::now(), fvs_store::iso(std::time::SystemTime::now()));
-                let confirmed = self.replay(&pkg, &d.name, bad)?;
+                let confirmed = self.replay(&pkg, &d.name, i, bad)?;
                 let secs = t0.elapsed().as_secs_f64();
                 summary.check_seconds += secs;
                 graph::add_lean_call(self.pool, &self.cfg.run, pr_run_id, "admission", "replay", secs, confirmed, None, Some(&started_at)).await?;
@@ -418,13 +488,14 @@ impl Engine<'_> {
     }
 
     /// Replay a bounded counterexample in the kernel (`Witness.refutes ... (by decide)`).
-    fn replay(&self, pkg: &Pkg, name: &str, line: &str) -> Result<bool> {
+    fn replay(&self, pkg: &Pkg, name: &str, index: usize, line: &str) -> Result<bool> {
         let re = regex::Regex::new(r"\| (\{.*?\}) \| cex \(some (\[.*?\])\) \|").unwrap();
         let Some(c) = re.captures(line) else { return Ok(false) };
         let (v, k) = (pkg.v(), pkg.prk());
         let src = format!(
             "import Graph.Specs.{k}\nimport Graph.{v}\nset_option maxRecDepth 100000\nset_option maxHeartbeats 4000000\n\
-example : ¬ Graph.{v}.model.Satisfies Graph.Specs.{name} :=\n  Fvs.Witness.refutes _ _ ({cfg} : Graph.{v}.Config) {steps} (by decide)\n",
+example : ¬ Graph.{v}.model.Satisfies {spec} :=\n  Fvs.Witness.refutes _ _ ({cfg} : Graph.{v}.Config) {steps} (by decide)\n",
+            spec = check::draft_spec(&k, index),
             cfg = &c[1],
             steps = &c[2],
         );

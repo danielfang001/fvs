@@ -18,6 +18,55 @@ pub fn clip(s: &str, n: usize) -> String {
     s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
 }
 
+/// Where each draft stands after a check, for the live view's pending nodes,
+/// or `None` if the check says nothing about drafts.
+/// A specs check gives `bounded`: `ok` (held on every bounded run), `cex` (a
+/// bounded run breaks it) or `unchecked`. A proofs check gives `proof`:
+/// `proved`, `refuted` or `none`.
+pub fn draft_states(kind: crate::check::Kind, report: &[String], v: &str) -> Option<Value> {
+    use crate::check::{self, Kind};
+    match kind {
+        Kind::Specs => {
+            let drafts: Vec<Value> = serde_json::from_str(report.iter().find_map(|l| l.strip_prefix("info drafts "))?).ok()?;
+            Some(Value::Array(
+                drafts
+                    .into_iter()
+                    .map(|mut d| {
+                        let name = d["name"].as_str().unwrap_or("").to_string();
+                        let lines: Vec<&String> = report
+                            .iter()
+                            .filter(|l| l.contains(&format!("bounded run: {name} |")) || l.contains(&format!("bounded runs: {name} |")))
+                            .collect();
+                        let bounded = if lines.iter().any(|l| l.starts_with("FAIL")) {
+                            "cex"
+                        } else if lines.is_empty() {
+                            "unchecked"
+                        } else {
+                            "ok"
+                        };
+                        d["bounded"] = json!(bounded);
+                        d
+                    })
+                    .collect(),
+            ))
+        }
+        Kind::Proofs => {
+            let names: Vec<String> = serde_json::from_str(report.iter().find_map(|l| l.strip_prefix("info draft names "))?).ok()?;
+            let (proved, refuted) = (check::proved(report, v, &names), check::refuted(report));
+            Some(Value::Array(
+                names
+                    .iter()
+                    .map(|n| {
+                        let proof = if proved.contains(n) { "proved" } else if refuted.contains(n) { "refuted" } else { "none" };
+                        json!({ "name": n, "proof": proof })
+                    })
+                    .collect(),
+            ))
+        }
+        Kind::Model => None,
+    }
+}
+
 /// The step events in one line of `claude -p` stream output (kind, data).
 /// `names` maps tool-use ids to tool names, so a result can name its tool.
 pub fn steps(line: &Value, stage: &str, round: u32, names: &mut HashMap<String, String>) -> Vec<(&'static str, Value)> {
@@ -115,6 +164,33 @@ impl Follower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_states_from_reports() {
+        use crate::check::Kind;
+        let specs: Vec<String> = [
+            r#"info drafts [{"name": "a", "level": "external", "covers": ["R1"], "doc": "A."}, {"name": "b", "level": "external", "covers": [], "doc": "B."}]"#,
+            "ok holds on bounded runs: a | { n := 1 } | cex none | explored 5 | complete true",
+            "FAIL the model breaks this draft on a bounded run: b | { n := 1 } | cex (some [x]) | explored 5 | complete false. Either ...",
+        ]
+        .map(String::from)
+        .to_vec();
+        let d = draft_states(Kind::Specs, &specs, "V1").unwrap();
+        assert_eq!(d[0]["bounded"], "ok");
+        assert_eq!(d[1]["bounded"], "cex");
+        assert_eq!(d[0]["doc"], "A.");
+        let proofs: Vec<String> = [
+            r#"info draft names ["a","b","c"]"#,
+            "ok 'Graph.Proofs.a_V1' depends on axioms: [propext]",
+            "ok statement Graph.Proofs.a_V1",
+            "ok refuted b: Graph.Proofs.b_V1_false",
+        ]
+        .map(String::from)
+        .to_vec();
+        let d = draft_states(Kind::Proofs, &proofs, "V1").unwrap();
+        assert_eq!(d, json!([{"name": "a", "proof": "proved"}, {"name": "b", "proof": "refuted"}, {"name": "c", "proof": "none"}]));
+        assert!(draft_states(Kind::Model, &[], "V1").is_none());
+    }
 
     #[test]
     fn turns_stream_lines_into_steps() {

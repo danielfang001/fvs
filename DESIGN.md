@@ -73,8 +73,16 @@ every model that relies on it and every spec proved on those models.
 
 A model (`Fvs.Model X I`) is a closed system, so the callers are part of it.
 It has a config, a state, labeled steps, `step` (returns `none` when the step
-is not enabled), `candidates` (steps to try when enumerating), and `obs` (the
-events a step emits).
+is not enabled), `candidates` (steps to try when enumerating), `complete` (a
+proof that `candidates` lists every step `step` accepts, in every state), and
+`obs` (the events a step emits).
+
+`complete` exists because the bounded checker only tries `candidates` while a
+proof must cover every step. In run `full-3` the model's `cancel 0` acted on
+task 1 (`0 - 1 = 0` in Lean), `candidates` only offered `cancel 1` and
+`cancel 2`, and every bounded check passed on two specs that were false. Steps
+that take an id must refuse every id that names nothing, which also makes
+`complete` easy to prove.
 
 **How Python maps to steps:**
 - One step for each region that holds a lock.
@@ -509,6 +517,8 @@ only for events not about one PR. Kinds and their `data`:
 | `agent_tool_result` | `{ stage, round, tool, ok, preview }`, preview at most 600 characters |
 | `agent_call_finished` | `{ stage, round, seconds, usd, cacheHit }` |
 | `check_finished` | `{ stage, round, seconds, ok, failCount, fails }`, fails = the first 20 FAIL lines |
+| `drafts_updated` | `{ stage, round, check, drafts }` after a specs or proofs check. A specs check gives each draft `{ name, level, covers, doc, bounded }`, bounded `ok`, `cex` or `unchecked`; a proofs check gives `{ name, proof }`, proof `proved`, `refuted` or `none`. The browser merges them by name: these are the PR's drafts before it is admitted |
+| `model_refuted` | `{ drafts }`: the proofs agent proved these drafts false, so the model agent gets the runs to check the model against the code |
 | `stage_finished` | `{ stage, ok }` |
 | `graph_changed` | `{ reason }`, `admitted` or `reviewed` |
 | `run_finished` | `{ status, seconds, usd, error? }`, status `admitted`, `failed` or `error` |

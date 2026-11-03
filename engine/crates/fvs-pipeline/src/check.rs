@@ -25,6 +25,13 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Model => "model",
+            Kind::Specs => "specs",
+            Kind::Proofs => "proofs",
+        }
+    }
     pub fn parse(s: &str) -> Result<Kind> {
         Ok(match s {
             "model" => Kind::Model,
@@ -301,7 +308,101 @@ fn check_proofs(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
             }
         }
     }
+    check_statements(pkg, &names, out)
+}
+
+/// The spec of the draft at `index` in `Graph.PR<k>.drafts`, as a Lean term.
+/// Specs may be written over caller-visible events and lifted with `.ofExt`;
+/// the draft's `spec` field is always the one the model is checked against.
+pub fn draft_spec(k: &str, index: usize) -> String {
+    format!("(Graph.{k}.drafts[{index}]'(by decide)).spec")
+}
+
+/// What a theorem named after a draft must state, given the draft's index in
+/// `Graph.PR<k>.drafts`: `<name>_V<k>` proves the draft's spec on the model,
+/// `<name>_V<k>_false` refutes it. Without this, a theorem with the right name
+/// and any statement (even `True`) would count.
+pub fn statement(v: &str, k: &str, index: usize, name: &str, refutes: bool) -> String {
+    let spec = draft_spec(k, index);
+    if refutes {
+        format!("example : ¬ Graph.{v}.model.Satisfies {spec} := Graph.Proofs.{name}_{v}_false")
+    } else {
+        format!("example : Graph.{v}.model.Satisfies {spec} := Graph.Proofs.{name}_{v}")
+    }
+}
+
+/// Check that each theorem named after a draft states exactly that draft's
+/// spec (or its negation). Reports `ok statement <thm>` or `ok refuted <draft>`.
+fn check_statements(pkg: &Pkg, names: &[String], out: &mut Vec<String>) -> Result<()> {
+    let (v, k) = (pkg.v(), pkg.prk());
+    let src = format!("import Graph.Specs.{k}\nopen Fvs\n#eval IO.println (\"drafts \" ++ jsonList (Graph.{k}.drafts.map fun d => jsonStr d.name))\n");
+    let (ok, text) = pkg.eval("CheckDraftNames", &src, Duration::from_secs(600))?;
+    let drafts: Option<Vec<String>> = text.lines().find_map(|l| l.strip_prefix("drafts ")).and_then(|j| serde_json::from_str(j).ok());
+    let Some(drafts) = drafts.filter(|_| ok) else {
+        out.push(format!("FAIL could not read the draft names from Graph.{k}.drafts:\n{}", tail(&text, 20)));
+        return Ok(());
+    };
+    out.push(format!("info draft names {}", serde_json::to_string(&drafts)?));
+    // One `example` per line; Lean keeps going after an error, so the error's line says which one failed.
+    let mut src = format!("import Graph.Proofs.{k}\nimport Graph.Specs.{k}\nopen Fvs\n");
+    let mut checks: Vec<(usize, String, String)> = vec![]; // (line, theorem, draft)
+    for (i, d) in drafts.iter().enumerate() {
+        for refutes in [false, true] {
+            let thm = if refutes { format!("{d}_{v}_false") } else { format!("{d}_{v}") };
+            if names.contains(&thm) {
+                checks.push((src.lines().count() + 1, thm, d.clone()));
+                src.push_str(&statement(&v, &k, i, d, refutes));
+                src.push('\n');
+            }
+        }
+    }
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let (ok, text) = pkg.eval("CheckStatements", &src, Duration::from_secs(600))?;
+    let errors: Vec<&str> = text.lines().filter(|l| l.contains("error")).collect();
+    let bad_lines: Vec<usize> = errors
+        .iter()
+        .filter_map(|l| l.split("CheckStatements.lean:").nth(1)?.split(':').next()?.parse().ok())
+        .collect();
+    // An error we can't pin on one check (an import failing, a timeout) fails them all.
+    let unexplained = (!ok && errors.is_empty()) || errors.len() != bad_lines.len() || bad_lines.iter().any(|b| !checks.iter().any(|c| c.0 == *b));
+    if unexplained {
+        out.push(format!("FAIL could not check the theorem statements:\n{}", tail(&text, 20)));
+    }
+    for (line, thm, d) in checks {
+        let refutes = thm.ends_with("_false");
+        if unexplained {
+            continue;
+        }
+        if bad_lines.contains(&line) {
+            let want = if refutes { format!("¬ Graph.{v}.model.Satisfies <the spec of draft {d}>") } else { format!("Graph.{v}.model.Satisfies <the spec of draft {d}>") };
+            out.push(format!("FAIL Graph.Proofs.{thm} must state `{want}`, exactly as the draft's `spec` field"));
+        } else if refutes {
+            out.push(format!("ok refuted {d}: Graph.Proofs.{thm}"));
+        } else {
+            out.push(format!("ok statement Graph.Proofs.{thm}"));
+        }
+    }
     Ok(())
+}
+
+/// Drafts the proofs report shows refuted by a checked `<name>_V<k>_false` theorem.
+pub fn refuted(report: &[String]) -> Vec<String> {
+    report.iter().filter_map(|l| l.strip_prefix("ok refuted ")?.split(':').next().map(str::to_string)).collect()
+}
+
+/// Drafts the proofs report shows proved: the statement matches and the axioms are allowed.
+pub fn proved(report: &[String], v: &str, drafts: &[String]) -> Vec<String> {
+    drafts
+        .iter()
+        .filter(|d| {
+            let thm = format!("Graph.Proofs.{d}_{v}");
+            report.iter().any(|l| l == &format!("ok statement {thm}"))
+                && report.iter().any(|l| l.starts_with("ok") && l.contains(&format!("'{thm}'")))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Names of `theorem` declarations in a file (column 0, or after `private`).
@@ -347,6 +448,33 @@ lean_lib Graph where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proved_needs_the_statement_and_the_axioms() {
+        let r: Vec<String> = [
+            "ok 'Graph.Proofs.a_V1' depends on axioms: [propext]",
+            "ok statement Graph.Proofs.a_V1",
+            // Right axioms, wrong statement.
+            "ok 'Graph.Proofs.b_V1' does not depend on any axioms",
+            "FAIL Graph.Proofs.b_V1 must state `...`",
+            "ok 'Graph.Proofs.c_V1_false' depends on axioms: [propext]",
+            "ok refuted c: Graph.Proofs.c_V1_false",
+        ]
+        .map(String::from)
+        .to_vec();
+        let drafts = ["a", "b", "c"].map(String::from);
+        assert_eq!(proved(&r, "V1", &drafts), vec!["a"]);
+        assert_eq!(refuted(&r), vec!["c"]);
+    }
+
+    #[test]
+    fn statements_use_the_draft_spec() {
+        assert_eq!(
+            statement("V1", "PR01", 2, "x", false),
+            "example : Graph.V1.model.Satisfies (Graph.PR01.drafts[2]'(by decide)).spec := Graph.Proofs.x_V1"
+        );
+        assert!(statement("V1", "PR01", 0, "x", true).starts_with("example : ¬ Graph.V1.model.Satisfies"));
+    }
 
     #[test]
     fn finds_theorems() {

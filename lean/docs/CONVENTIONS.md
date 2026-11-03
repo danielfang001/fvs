@@ -33,14 +33,30 @@ callers) are parts of the state; every action is a labeled step.
 - `structure State`, `inductive Step` (deriving `DecidableEq, Repr`).
 - `def model : Fvs.Model Toolq.Ext Toolq.Impl`, with `step` returning `none`
   when a step is not enabled, `candidates` listing every step that might be
-  enabled, `initObs` emitting `created` with every setting the version has
-  and its effective value, and `obs` emitting events.
+  enabled, `complete` proving that list misses nothing (below), `initObs`
+  emitting `created` with every setting the version has and its effective
+  value, and `obs` emitting events.
 - `def modelMeta : Fvs.ModelMeta`: the files and tag it describes; for each
   step constructor, the line ranges it covers; the assumption ids it relies on.
 - `def configs : List Config`: two or three small configs for bounded checks.
   For example, 2 workers and 3 tasks.
 - Put `-- @obs begin` before `obs` (and `initObs` if it is separate) and
   `-- @obs end` after. A person audits that part.
+
+**Ids in steps.** A step that names a task, caller, worker or shutdown call
+by number must refuse every number that doesn't name one: for task ids
+(which start at 1), `step` returns `none` unless `1 ≤ t` and `t` is below the
+next id. Never look an id up as `xs.getD (t - 1)` without that guard: `0 - 1`
+is `0` in Lean, so `cancel 0` would act on task 1.
+
+**`complete`: `candidates` misses no step.** The field is
+`∀ c s st s', step c s st = some s' → st ∈ candidates c s`, for every state,
+not only states a run can reach. The bounded checker only tries
+`candidates`, but a proof must cover every step `step` accepts, so without
+this a model can pass every bounded check and still make a true-looking spec
+unprovable. With the id rule above the proof is usually short: split on the
+step, and for a step with an id, use its guard to show the id is in the
+list. `ref/Mailbox.lean` has one.
 
 **Which code is one step** (from `assumptions.yaml`): one step per stretch
 of code that holds a lock (from acquiring it, or returning from `wait`, to
@@ -105,7 +121,17 @@ each spec, usually with `Fvs.Model.satisfies_of_inv`: give a predicate on
 (state, events so far) that holds at the start, is kept by every step, and
 implies the spec. `ref/Mailbox.lean` has a complete one.
 
-**Never weaken a spec to make a proof go through.** If you can't prove a
-spec, leave its theorem out and say so in your final message; the engine
-then runs a bounded check, and a counterexample means either a bug in the
-code or a spec that is too strong. Either is useful to report.
+State each theorem with the exact term in the draft's `spec` field (for
+example `Graph.Specs.<name>.ofExt` when the spec is over caller-visible
+events). The check compares the statement with the draft and fails a theorem
+whose name matches a draft but whose statement doesn't.
+
+**Never weaken a spec to make a proof go through.** If a spec is false on the
+model, prove that instead, and keep it in the file:
+`theorem <name>_V<k>_false : ¬ Graph.V<k>.model.Satisfies <the draft's spec> :=
+Fvs.Witness.refutes _ _ (<config>) [<steps>] (by decide)`. The engine shows
+the run to whoever wrote the model: either the model allows something the
+code can't do (then the model is fixed and you try again), or it is a bug in
+the code or a spec that is too strong. If you can neither prove nor refute a
+spec, leave its theorem out and say so in your final message; the engine then
+runs a bounded check.

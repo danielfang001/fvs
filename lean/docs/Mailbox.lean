@@ -71,6 +71,7 @@ def model : Model Ext Impl where
   initObs _ := []
   step := step
   candidates _ _ := [.put, .take]
+  complete _ _ st _ _ := by cases st <;> simp
   obs := obs
 
 def modelMeta : ModelMeta where

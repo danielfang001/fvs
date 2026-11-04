@@ -148,6 +148,49 @@ impl Pkg<'_> {
     }
 }
 
+/// The checks that search many runs. They run as compiled programs, one
+/// `lean_exe` each (see `write_lakefile`): about 10 times faster than `#eval`
+/// in the interpreter, and `parMap` gets real threads.
+pub const NATIVE: [&str; 5] = ["CheckModel", "CheckSpecs", "CheckMutants", "CheckMutantRuns", "CheckLocked"];
+
+impl Pkg<'_> {
+    /// Like `eval`, but compile the file into a program and run that.
+    pub fn native(&self, name: &str, src: &str, timeout: Duration) -> Result<(bool, String)> {
+        debug_assert!(NATIVE.contains(&name));
+        let dir = self.dir.join(".fvs");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(format!("{name}.lean")), to_main(src))?;
+        let (ok, text) = self.lean(&format!("lake build fvs{name}"), timeout)?;
+        if !ok {
+            return Ok((false, text));
+        }
+        self.lean(&format!("'.lake/build/bin/fvs{name}'"), timeout)
+    }
+}
+
+/// Turn a check script's `#eval` commands into one `main`, in order.
+fn to_main(src: &str) -> String {
+    let mut out = String::new();
+    let mut n = 0;
+    for line in src.lines() {
+        match line.strip_prefix("#eval ") {
+            Some(rest) => {
+                out.push_str(&format!("def fvsStep{n} : IO Unit := {rest}\n"));
+                n += 1;
+            }
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str("def main : IO Unit := do\n  pure ()\n");
+    for i in 0..n {
+        out.push_str(&format!("  fvsStep{i}\n"));
+    }
+    out
+}
+
 fn tail(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
@@ -226,13 +269,12 @@ open Fvs Toolq
 def wfSpec : Spec Event := {{ holds := fun evs _ => WF evs, dec := fun _ _ => inferInstance }}
 #eval IO.println ("meta " ++ Graph.{v}.modelMeta.json)
 #eval do
-  for c in Graph.{v}.configs do
-    let r := Graph.{v}.model.boundedWithin wfSpec c {DEPTH} {BUDGET}
+  for (c, r) in parMap Graph.{v}.configs (fun (c : Graph.{v}.Config) => (c, Graph.{v}.model.boundedWithin wfSpec c {DEPTH} {BUDGET})) do
     let cex := r.counterexample.map fun (l : List Graph.{v}.Step) => l.map (@reprStr Graph.{v}.Step _)
     IO.println s!"wf {{@reprStr Graph.{v}.Config _ c}} | cex {{cex}} | explored {{r.explored}} | complete {{r.complete}}"
 "#
     );
-    let (ok, text) = pkg.eval("CheckModel", &src, Duration::from_secs(900))?;
+    let (ok, text) = pkg.native("CheckModel", &src, Duration::from_secs(900))?;
     if !ok {
         out.push(format!("FAIL could not evaluate the model (does it define `modelMeta`, `configs`, and `Step`/`Config` deriving Repr?):\n{}", tail(&text, 30)));
         return Ok(());
@@ -291,14 +333,17 @@ open Fvs Toolq
     | .model c steps => ((Graph.{v}.model.outcome c steps).map fun (p : List Toolq.Event × Bool) => decide (WF p.1)).getD false
     | .trace evs _ => decide (WF evs)
   IO.println s!"wfbad {{d.name}} {{wf.length}} of {{bad.length}}"
-#eval Graph.{k}.drafts.forM fun (d : Draft Toolq.Event) =>
-  Graph.{v}.configs.forM fun (c : Graph.{v}.Config) => do
-    let r := Graph.{v}.model.boundedWithin d.spec c {DEPTH} {BUDGET}
+#eval do
+  let specs := (Graph.{k}.drafts.map fun (d : Draft Toolq.Event) => d.spec).toArray
+  let res := parMap Graph.{v}.configs fun (c : Graph.{v}.Config) => (c, Graph.{v}.model.boundedManyWithin specs c {DEPTH} {BUDGET})
+  for (d, i) in Graph.{k}.drafts.zipIdx do
+   for (c, rs) in res do
+    let r := rs[i]!
     let cex := r.counterexample.map fun (l : List Graph.{v}.Step) => l.map (@reprStr Graph.{v}.Step _)
     IO.println s!"bounded {{d.name}} | {{@reprStr Graph.{v}.Config _ c}} | cex {{cex}} | explored {{r.explored}} | complete {{r.complete}}"
 "#
     );
-    let (ok, text) = pkg.eval("CheckSpecs", &src, Duration::from_secs(1800))?;
+    let (ok, text) = pkg.native("CheckSpecs", &src, Duration::from_secs(1800))?;
     if !ok {
         out.push(format!("FAIL could not evaluate drafts and examples (Graph.{k}.drafts, Graph.{k}.examples):\n{}", tail(&text, 30)));
         return Ok(());
@@ -385,13 +430,15 @@ fn check_mutants(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
 import Toolq.WF
 open Fvs Toolq
 #eval IO.println ("mutants " ++ jsonList (Graph.{k}.mutants.map Mutant.json))
-#eval Graph.{k}.mutants.forM fun (m : Mutant Graph.{v}.model) =>
-  Graph.{v}.configs.forM fun (c : Graph.{v}.Config) => do
-    let r := m.model.boundedWithin (Spec.ofPred WF) c {DEPTH} {MUTANT_BUDGET}
-    IO.println s!"wf {{m.name}} | {{@reprStr Graph.{v}.Config _ c}} | broken {{r.counterexample.isSome}}"
+#eval do
+  let pairs := Graph.{k}.mutants.flatMap fun (m : Mutant Graph.{v}.model) => Graph.{v}.configs.map fun (c : Graph.{v}.Config) => (m, c)
+  let res := parMap pairs fun (p : Mutant Graph.{v}.model × Graph.{v}.Config) =>
+    (p.1.name, @reprStr Graph.{v}.Config _ p.2, (p.1.model.boundedWithin (Spec.ofPred WF) p.2 {DEPTH} {MUTANT_BUDGET}).counterexample.isSome)
+  for (name, c, broken) in res do
+    IO.println s!"wf {{name}} | {{c}} | broken {{broken}}"
 "#
     );
-    let (ok, text) = pkg.eval("CheckMutants", &src, Duration::from_secs(1800))?;
+    let (ok, text) = pkg.native("CheckMutants", &src, Duration::from_secs(1800))?;
     if !ok {
         out.push(format!("FAIL could not evaluate Graph.{k}.mutants:\n{}", tail(&text, 30)));
         return Ok(());
@@ -440,17 +487,22 @@ fn mutant_runs(pkg: &Pkg, skip: &[String], out: &mut Vec<String>) -> Result<()> 
     src.push_str(&format!(
         r#"open Fvs Toolq
 def specsToTry : List (String × Spec Toolq.Event) := {list}
-#eval Graph.{k}.mutants.forM fun (m : Mutant Graph.{v}.model) => do
-  let hit := specsToTry.findSome? fun (p : String × Spec Toolq.Event) =>
-    Graph.{v}.configs.findSome? fun (c : Graph.{v}.Config) =>
-      ((m.model.boundedWithin p.2 c {DEPTH} {MUTANT_BUDGET}).counterexample.map fun _ => (p.1, @reprStr Graph.{v}.Config _ c))
-  match hit with
-  | some (name, c) => IO.println s!"mutant {{m.name}} | rejected by {{name}} | {{c}}"
-  | none => IO.println s!"mutant {{m.name}} | survives | {{m.note}}"
+#eval do
+  let specs := (specsToTry.map fun (p : String × Spec Toolq.Event) => p.2).toArray
+  let pairs := Graph.{k}.mutants.flatMap fun (m : Mutant Graph.{v}.model) => Graph.{v}.configs.map fun (c : Graph.{v}.Config) => (m, c)
+  let res := parMap pairs fun (p : Mutant Graph.{v}.model × Graph.{v}.Config) =>
+    (p.1.name, @reprStr Graph.{v}.Config _ p.2, (p.1.model.boundedManyWithin specs p.2 {DEPTH} {MUTANT_BUDGET}).map fun r => r.counterexample.isSome)
+  for m in Graph.{k}.mutants do
+   let mine := res.filter fun (r : String × String × Array Bool) => r.1 == m.name
+   let hit := specsToTry.zipIdx.findSome? fun (q : (String × Spec Toolq.Event) × Nat) =>
+     mine.findSome? fun (r : String × String × Array Bool) => if r.2.2[q.2]! then some (q.1.1, r.2.1) else none
+   match hit with
+   | some (name, c) => IO.println s!"mutant {{m.name}} | rejected by {{name}} | {{c}}"
+   | none => IO.println s!"mutant {{m.name}} | survives | {{m.note}}"
 "#,
         list = specs.join(" ++ "),
     ));
-    let (ok, text) = pkg.eval("CheckMutantRuns", &src, Duration::from_secs(2400))?;
+    let (ok, text) = pkg.native("CheckMutantRuns", &src, Duration::from_secs(2400))?;
     if !ok {
         out.push(format!("FAIL could not run the mutants against the specs:\n{}", tail(&text, 30)));
         return Ok(());
@@ -553,14 +605,21 @@ fn check_reprove(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
         src.push_str(&format!("import Graph.Specs.PR{p:02}\n"));
     }
     src.push_str("open Fvs Toolq\n");
-    for l in pkg.locked {
-        src.push_str(&format!(
-            "#eval Graph.{v}.configs.forM fun (c : Graph.{v}.Config) => do\n  let r := Graph.{v}.model.boundedWithin {term} c {DEPTH} {BUDGET}\n  let cex := r.counterexample.map fun (l : List Graph.{v}.Step) => l.map (@reprStr Graph.{v}.Step _)\n  IO.println s!\"bounded {name} | {{@reprStr Graph.{v}.Config _ c}} | cex {{cex}} | explored {{r.explored}} | complete {{r.complete}}\"\n",
-            term = l.term(),
-            name = l.name,
-        ));
-    }
-    let (ok, text) = pkg.eval("CheckLocked", &src, Duration::from_secs(1800))?;
+    let list: Vec<String> = pkg.locked.iter().map(|l| format!("(({:?} : String), ({} : Spec Toolq.Event))", l.name, l.term())).collect();
+    src.push_str(&format!(
+        r#"def lockedSpecs : List (String × Spec Toolq.Event) := [{list}]
+#eval do
+  let specs := (lockedSpecs.map fun (p : String × Spec Toolq.Event) => p.2).toArray
+  let res := parMap Graph.{v}.configs fun (c : Graph.{v}.Config) => (c, Graph.{v}.model.boundedManyWithin specs c {DEPTH} {BUDGET})
+  for (p, i) in lockedSpecs.zipIdx do
+   for (c, rs) in res do
+    let r := rs[i]!
+    let cex := r.counterexample.map fun (l : List Graph.{v}.Step) => l.map (@reprStr Graph.{v}.Step _)
+    IO.println s!"bounded {{p.1}} | {{@reprStr Graph.{v}.Config _ c}} | cex {{cex}} | explored {{r.explored}} | complete {{r.complete}}"
+"#,
+        list = list.join(", "),
+    ));
+    let (ok, text) = pkg.native("CheckLocked", &src, Duration::from_secs(1800))?;
     if !ok {
         out.push(format!("FAIL could not run the bounded checks of the locked specs:\n{}", tail(&text, 30)));
         return Ok(());
@@ -804,9 +863,10 @@ lean_lib Toolq where
 @[default_target]
 lean_lib Graph where
   globs := #[.andSubmodules `Graph]
-"#,
+{exes}"#,
         fvs = paths.lean_lib().display(),
         interface = interface.canonicalize().with_context(|| format!("{}", interface.display()))?.display(),
+        exes = NATIVE.iter().map(|n| format!("\nlean_exe fvs{n} where\n  srcDir := \".fvs\"\n  root := `{n}\n")).collect::<String>(),
     );
     std::fs::write(dir.join("lakefile.lean"), lake)?;
     std::fs::copy(paths.lean_lib().join("lean-toolchain"), dir.join("lean-toolchain"))?;
@@ -818,6 +878,13 @@ lean_lib Graph where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_main_keeps_eval_order() {
+        let m = to_main("import A\n#eval IO.println \"a\"\n#eval do\n  IO.println \"b\"\ndef x := 1\n");
+        assert!(m.contains("def fvsStep0 : IO Unit := IO.println \"a\"\ndef fvsStep1 : IO Unit := do\n  IO.println \"b\"\ndef x := 1\n"), "{m}");
+        assert!(m.ends_with("def main : IO Unit := do\n  pure ()\n  fvsStep0\n  fvsStep1\n") && !m.contains("#eval"), "{m}");
+    }
 
     #[test]
     fn proved_needs_the_statement_and_the_axioms() {

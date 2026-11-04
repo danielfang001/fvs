@@ -684,3 +684,16 @@ test the old setting.
 - Mutants differ from the benchmark's code mutants (M5). These are bugs in
   the Lean model, used to check that the spec set has teeth before
   admission.
+
+**Check speed.** The PR 4 run with the bug spent 19.5 of its 21 minutes in
+Lean checks. Each bounded run was a separate search, one spec at a time, in
+the `#eval` interpreter, on one core. Now:
+- `boundedManyWithin` checks every spec in one search. It visits runs in the
+  same order, so each spec gets the same counterexample as its own search.
+- `parMap` runs configs (and mutant/config pairs) on separate threads.
+- The five searching checks (`check::NATIVE`) are compiled: the engine turns
+  each script's `#eval` lines into a `main`, and the lakefile has a
+  `lean_exe` for each.
+
+On PR 4's workspace, with identical reports: specs check 335 s to 13 s,
+mutants 152 s to 7 s, re-prove 109 s to 14 s, model 30 s to 11 s.

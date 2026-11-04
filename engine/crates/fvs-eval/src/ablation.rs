@@ -63,13 +63,36 @@ Then write `change.md`: two or three sentences saying which file and spec you ch
     )
 }
 
-/// Copy the rewritten files back into the workspace. Returns the files that differ.
-pub fn apply(dir: &Path, ws: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
+/// The follow-up when the rewritten proposal fails the checks every proposal
+/// must pass. An author who believes the changed spec is right would fix
+/// these before submitting, so the gate is tested on a proposal that passes
+/// them.
+pub fn fix_prompt(op: &str) -> String {
+    format!(
+        r#"The proposal as you left it fails the checks every proposal must pass before review. They are in `checks.txt`.
+
+Keep your `{op}` change. Fix the rest the way an author who believes the changed spec is right would:
+- An example the change makes wrong: update it, or replace it with one that is labeled correctly. Every draft still needs a good example and a bad example that is a well-formed trace.
+- Proofs: a theorem a draft or a list names must exist and state what the draft says. If a proof no longer goes through, delete it and every reference to it; the spec is then left to the bounded check.
+- If a failure can only go away by undoing your change, leave it.
+
+Change only files under `proposal/`, and add no comments that say what you changed. Then update `change.md` and reply with one line."#
+    )
+}
+
+/// What the editable files hold before the rewrite.
+pub fn originals(ws: &Path, files: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
+    files.iter().map(|f| Ok((f.clone(), std::fs::read_to_string(ws.join(f))?))).collect()
+}
+
+/// Copy the rewritten files back into the workspace. Returns the files that
+/// differ from the original proposal.
+pub fn apply(dir: &Path, ws: &Path, orig: &[(PathBuf, String)]) -> Result<Vec<String>> {
     let mut changed = vec![];
-    for f in files {
+    for (f, old) in orig {
         let new = std::fs::read_to_string(dir.join("proposal").join(f))?;
-        if new != std::fs::read_to_string(ws.join(f))? {
-            std::fs::write(ws.join(f), new)?;
+        std::fs::write(ws.join(f), &new)?;
+        if &new != old {
             changed.push(f.display().to_string());
         }
     }

@@ -214,9 +214,3 @@ pub async fn admission_fails(pool: &Pool, run: &str, pr: u32) -> Result<Vec<Stri
     Ok(v["fails"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
 }
 
-/// The layer an admission-check failure belongs to: a draft's own example
-/// that no longer behaves as labeled is layer 4 (behavior on examples);
-/// anything else (a proof or re-proof that breaks) is layer 1.
-pub fn admission_layer(fails: &[String]) -> i64 {
-    if fails.iter().any(|f| f.contains(": expected violated, got holds") || f.contains(": expected holds, got violated")) { 4 } else { 1 }
-}

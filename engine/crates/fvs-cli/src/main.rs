@@ -548,22 +548,40 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
     let _ = std::fs::remove_dir_all(paths.eval_dir(&to));
     let _ = std::fs::remove_dir_all(paths.work_dir(&to, run)?);
     fork(paths, eval, run, pr - 1, &to).await?;
-    let dir = paths.work_root()?.join("eval-side").join(&to).join("rewrite");
-    let log = paths.run_dir(&to, run).join(format!("logs/pr{pr:02}/rewrite-0.jsonl"));
+    // One rewrite per PR and operator: every layer-off run judges the same
+    // change (the agent cache replays it into the same folder).
+    let dir = paths.work_root()?.join("eval-side").join(format!("{eval}-forks/{run}/pr{pr:02}-ablate-{op}")).join("rewrite");
+    let logs = paths.run_dir(&to, run).join(format!("logs/pr{pr:02}"));
     let rewrite_usd = std::sync::Mutex::new(0.0f64);
     let changed = std::sync::Mutex::new(Vec::<String>::new());
+    let own_fails = std::sync::Mutex::new(Vec::<String>::new());
     let rewrite = |ws: &std::path::Path| -> Result<()> {
         let files = ablation::prepare(&bench, ws, &dir, pr)?;
-        let req = fvs_llm::AgentReq {
+        let orig = ablation::originals(ws, &files)?;
+        let runner = fvs_llm::Runner::new(paths.llm_cache());
+        let mut req = fvs_llm::AgentReq {
             workspace: dir.clone(), prompt: ablation::prompt(pr, op), model: model.into(), resume: None, add_dirs: vec![],
-            allowed_commands: vec![], env: vec![], max_usd: 3.0, timeout: Duration::from_secs(1800), repeat: 0, log_path: log.clone(), key_alias: None,
+            allowed_commands: vec![], env: vec![], max_usd: 3.0, timeout: Duration::from_secs(1800), repeat: 0,
+            log_path: logs.join("rewrite-0.jsonl"), key_alias: None,
         };
-        let out = fvs_llm::Runner::new(paths.llm_cache()).run(&req)?;
-        anyhow::ensure!(out.ok, "the rewriter failed: {}", out.result_text);
-        if !out.cache_hit {
-            *rewrite_usd.lock().unwrap() += out.cost.usd;
+        // Up to 2 rounds fixing what the proposal's own checks reject.
+        for round in 0..=2 {
+            let out = runner.run(&req)?;
+            anyhow::ensure!(out.ok, "the rewriter failed: {}", out.result_text);
+            if !out.cache_hit {
+                *rewrite_usd.lock().unwrap() += out.cost.usd;
+            }
+            *changed.lock().unwrap() = ablation::apply(&dir, ws, &orig)?;
+            let fails = own_checks(paths, ws, pr)?;
+            *own_fails.lock().unwrap() = fails.clone();
+            if fails.is_empty() || round == 2 {
+                break;
+            }
+            std::fs::write(dir.join("checks.txt"), fails.join("\n") + "\n")?;
+            req.resume = Some(out.session_id);
+            req.prompt = ablation::fix_prompt(op);
+            req.log_path = logs.join(format!("rewrite-{}.jsonl", round + 1));
         }
-        *changed.lock().unwrap() = ablation::apply(&dir, ws, &files)?;
         Ok(())
     };
     let cond = fvs_store::eval::run_condition(&main, run).await?;
@@ -598,10 +616,13 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
         (Ok(_), _) if admitted => ("admitted", None),
         (Ok(_), _) => ("engine_failed", None),
     };
-    // Blocked because the graph repo copy failed its checks: say which.
+    // Blocked because the proposal fails the checks every proposal must pass
+    // (no gate layer decided it): recorded as layer 0.
     let fails = fvs_store::eval::admission_fails(&fork_db, run, pr).await?;
-    let layer = if outcome == "blocked" && !fails.is_empty() { Some(fvs_store::eval::admission_layer(&fails)) } else { layer };
+    let layer = if outcome == "blocked" && !fails.is_empty() { Some(0) } else { layer };
     details["admission_fails"] = fails.into();
+    details["own_checks_after_rewrite"] = own_fails.lock().unwrap().clone().into();
+    details["protocol"] = 2.into();
     if let Ok(s) = &summary {
         details["gate"] = s.gate.clone().into();
         details["notes"] = s.notes.clone().into();
@@ -626,6 +647,20 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
         println!("  rewrite: {}", c.trim());
     }
     Ok(())
+}
+
+/// The checks admission runs on every proposal (re-proving locked specs and
+/// the specs check), run on a workspace: what they reject.
+fn own_checks(paths: &Paths, ws: &std::path::Path, pr: u32) -> Result<Vec<String>> {
+    use fvs_pipeline::check::{self, Kind, Pkg};
+    let locked = check::read_locked(ws)?;
+    let pkg = Pkg { paths, dir: ws, pr, locked: &locked };
+    let mut fails: Vec<String> = vec![];
+    if !locked.is_empty() {
+        fails.extend(check::failures(&check::run(&pkg, Kind::Reprove)?).into_iter().cloned());
+    }
+    fails.extend(fvs_pipeline::blocking(&check::run(&pkg, Kind::Specs)?).into_iter().cloned());
+    Ok(fails)
 }
 
 /// Run the property-test baseline's suite after PR `pr` on every variant.
@@ -725,9 +760,10 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
         (Ok(_), _) if admitted => ("admitted", None),
         (Ok(_), _) => ("engine_failed", None),
     };
-    // Blocked because the graph repo copy failed its checks: say which.
+    // Blocked because the proposal fails the checks every proposal must pass
+    // (no gate layer decided it): recorded as layer 0.
     let fails = fvs_store::eval::admission_fails(&fork_db, run, pr).await?;
-    let layer = if outcome == "blocked" && !fails.is_empty() { Some(fvs_store::eval::admission_layer(&fails)) } else { layer };
+    let layer = if outcome == "blocked" && !fails.is_empty() { Some(0) } else { layer };
     details["admission_fails"] = fails.into();
     if let Ok(s) = &summary {
         details["gate"] = s.gate.clone().into();

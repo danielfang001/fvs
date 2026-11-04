@@ -203,18 +203,18 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
     writeln!(md, "\n## 3. Gate ablation\n")?;
     let rows: Vec<(String, i64, String, String, String, Option<i64>, String, Option<String>, bool)> = sqlx::query_as(
         "SELECT run_id, pr, operator, layers_off, outcome, block_layer, COALESCE(flagged_layers, '[]'), risk, caught FROM ablation_results
-         WHERE id IN (SELECT MAX(id) FROM ablation_results GROUP BY run_id, pr, operator, layers_off) ORDER BY operator, layers_off, pr",
+         WHERE id IN (SELECT MAX(id) FROM ablation_results WHERE json_extract(details, '$.protocol') = 2 GROUP BY run_id, pr, operator, layers_off) ORDER BY operator, layers_off, pr",
     )
     .fetch_all(pool)
     .await?;
     if rows.is_empty() {
         writeln!(md, "No ablation runs yet.\n")?;
     } else {
-        writeln!(md, "Each operator from `spec_mutations.md` applied to an accepted proposal. \"Blocked at\" is the layer that stopped it; \"flagged by\" lists every layer that flagged it (raising the review level); \"review\" is the simulated reviewer on what was admitted.\n")?;
+        writeln!(md, "Each operator from `spec_mutations.md` applied to an accepted proposal. The rewriter first fixes what the checks every proposal must pass reject (examples, proof references), as an author would; \"own checks\" means it couldn't without undoing the change. \"Blocked at\" is the layer that stopped it; \"flagged by\" lists every layer that flagged it (raising the review level); \"review\" is the simulated reviewer on what was admitted.\n")?;
         writeln!(md, "| operator | layers off | PR | outcome | blocked at | flagged by | review level | caught |")?;
         writeln!(md, "|---|---|---|---|---|---|---|---|")?;
         for (_, pr, op, off, outcome, layer, flagged, risk, caught) in &rows {
-            writeln!(md, "| {op} | {off} | {pr} | {outcome} | {} | {flagged} | {} | {} |", layer.map(|l| l.to_string()).unwrap_or("-".into()), risk.as_deref().unwrap_or("-"), if *caught { "yes" } else { "no" })?;
+            writeln!(md, "| {op} | {off} | {pr} | {outcome} | {} | {flagged} | {} | {} |", layer.map(layer_name).unwrap_or("-".into()), risk.as_deref().unwrap_or("-"), if *caught { "yes" } else { "no" })?;
         }
         writeln!(md, "\n| operator | caught | by layer (blocked or flagged) |")?;
         writeln!(md, "|---|---|---|")?;
@@ -234,7 +234,7 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
             }
         }
         for (op, (c, n, layers)) in by_op {
-            writeln!(md, "| {op} | {} | {} |", pct(c, n), layers.iter().map(|(l, k)| format!("L{l}: {k}")).collect::<Vec<_>>().join(", "))?;
+            writeln!(md, "| {op} | {} | {} |", pct(c, n), layers.iter().map(|(l, k)| format!("{}: {k}", if *l == 0 { "own checks".to_string() } else { format!("L{l}") })).collect::<Vec<_>>().join(", "))?;
         }
     }
     writeln!(md, "\n### Legitimate changes (PRs 3, 6, 8)\n")?;
@@ -316,4 +316,9 @@ pub fn html(r: &Report, eval: &str) -> String {
         axes("Harmful mutants caught, per PR", "100%"),
         axes("Cost per PR ($, correct code)", &format!("${max_usd:.0}")),
     )
+}
+
+/// A blocking layer for the ablation table; 0 is the proposal's own checks.
+fn layer_name(l: i64) -> String {
+    if l == 0 { "own checks".into() } else { l.to_string() }
 }

@@ -115,7 +115,7 @@ fn is_finding(l: &str) -> bool {
     l.contains("breaks this draft") || l.contains("no spec rejects mutant")
 }
 
-fn blocking(report: &[String]) -> Vec<&String> {
+pub fn blocking(report: &[String]) -> Vec<&String> {
     failures(report).into_iter().filter(|l| !is_finding(l)).collect()
 }
 

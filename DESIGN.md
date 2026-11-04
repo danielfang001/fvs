@@ -769,3 +769,37 @@ condition is then about 8 PRs plus 31 variants: roughly $130 + $400. Three
 conditions with Lean and three repeats each come to several thousand
 dollars; the property-test baseline is a few dollars. An ablation replays
 from the cache and costs the rewrite and layer 3 (about $1).
+
+**M4 run results** (run `full-4`, PRs 4 to 8, reviewed as `claude-for-danielfang`):
+
+| PR | outcome | review level | notes |
+|---|---|---|---|
+| 4, buggy first commit | bug found, layer 4 | - | kernel-checked run of the race; the bounded search stopped at 300,000 states first |
+| 4 | admitted | sign-off | replaced two locked specs that were stronger than G1 and G3 |
+| 5 | admitted | standard | layer 3: specs assume batch size 1 by default (ticket: 4) |
+| 6 | admitted | sign-off | G2 to G2', 3 declared weakenings; `startsByPriorityOneWorker` checks only a task's first start |
+| 7 | admitted | sign-off | 5 declared weakenings the ticket doesn't ask for; all 3 G6 mutants survived; the simulated reviewer rejected `attemptsAndGroupResults` (drops G4) |
+| 8 | blocked, layer 1 | - | see below |
+
+PR 8 is a false block. In PR 8's code, `submit_group([])` after shutdown
+raises, but the empty group's future was already set. The locked
+`submitAndGroupAnswered` says a raise means a rejection, so the model breaks
+it. The ticket says submits may now fail, but the specs agent declared no
+change to that spec, and nothing feeds the block back to it. Fix: give the
+specs agent one round with the broken locked spec and its run, so it can
+declare a change (which then goes to sign-off).
+
+**First ablation batch: what it shows.** Every block came from the proposal
+failing its own checks, never from a gate layer: after a weakening the
+spec's own bad examples hold, after `scope_creep` the model breaks the
+stronger draft, and after `drop` the draft still names the deleted proof.
+These can't be switched off, so the runs with one layer off say nothing. Also,
+each fork made its own rewrite, so the runs aren't the same change. To fix:
+- one rewrite per PR and operator, reused for every layer switched off;
+- the rewriter keeps the proposal passing its own checks (updates or
+  deletes examples and proof references), as an author would;
+- report "failed its own checks" as its own row, not as layer 1 or 4.
+
+The two `drop` runs that removed a re-proof cleanly were admitted (PR 4 at
+sign-off, PR 5 at standard) and approved: a locked spec that loses its proof
+should need sign-off and show in review.

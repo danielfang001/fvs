@@ -528,6 +528,8 @@ impl Engine<'_> {
             specs.report = self.check(&wpkg, Kind::Specs, pr_run_id, "specs", specs.next_round, None, &mut summary).await?;
             summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
         }
+        // Gate layer 1: the files of earlier PRs are locked.
+        let edited = workspace::edited_earlier(&ws.dir, &gdir, pr)?;
         let drafts = parse_drafts(&specs.report)?;
         let pr_kind = if pr == 1 { "initial".to_string() } else { specs.report.iter().find_map(|l| l.strip_prefix("info kind ")).unwrap_or("feature").to_string() };
         graph::set_pr_kind(self.pool, pr_run_id, &pr_kind).await?;
@@ -591,7 +593,9 @@ impl Engine<'_> {
                 reproof_notes.insert(l.name.clone(), b.join("; "));
                 "bounded_ok"
             };
-            reproofs.push(gate::Reproof { name: l.name.clone(), level: l.level.clone(), result: result.into() });
+            let key = rows.iter().find(|r| r.name == l.name).map(|r| r.key.clone()).unwrap_or_else(|| format!("Graph.Specs.{}", l.name));
+            let was_proved = graph::was_proved(self.pool, &self.cfg.run, &key, pr).await?;
+            reproofs.push(gate::Reproof { name: l.name.clone(), level: l.level.clone(), result: result.into(), was_proved });
         }
         summary.reproved = reproofs.iter().filter(|r| r.result == "proved").map(|r| r.name.clone()).collect();
         summary.locked_broken = reproofs.iter().filter(|r| r.result == "counterexample").map(|r| r.name.clone()).collect();
@@ -615,7 +619,7 @@ impl Engine<'_> {
         let model_facts: Vec<&String> = reprove_report.iter().chain(&proofs_report).collect();
         summary.wf_proved = model_facts.iter().any(|l| l.starts_with("ok wf "));
         summary.preserves = model_facts.iter().find_map(|l| l.strip_prefix("ok preserves ")).map(|x| x.to_string());
-        let decision = gate::decide(&pr_kind, &reproofs, &changes, summary.wf_proved, self.cfg.gate_layers);
+        let decision = gate::decide(&pr_kind, &reproofs, &changes, &edited, summary.wf_proved, self.cfg.gate_layers);
 
         // Layers 3 to 5.
         let mut later = gate::Later::default();
@@ -680,6 +684,7 @@ impl Engine<'_> {
         self.admit(&pkg, pr_run_id, &tag, &drafts, &proved, &bound_of, &cex_of, &proofs_report, &specs_report, &model_report).await?;
         self.admit_gate(&pkg, pr_run_id, &rows, &reproofs, &reproof_notes, &changes, &decision, &routing).await?;
         self.admit_model_facts(&pkg, pr_run_id, &summary).await?;
+        self.ask_sign_off(pr, pr_run_id, &locked, &decision, &later, &reproof_notes, &summary).await?;
         for d in &drafts {
             let mut extra = vec![];
             if let Some(t) = aligned.translations.get(&d.name) {
@@ -698,6 +703,45 @@ impl Engine<'_> {
         self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": true })).await;
         self.event(pr, "graph_changed", serde_json::json!({ "reason": "admitted" })).await;
         Ok(summary)
+    }
+
+    /// The sign-off questions about the PR as a whole: each locked spec that lost
+    /// its proof, and the mutants no spec rejects (when their layer is on).
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_sign_off(
+        &self,
+        pr: u32,
+        pr_run_id: i64,
+        locked: &[check::Locked],
+        decision: &gate::Decision,
+        later: &gate::Later,
+        notes: &std::collections::HashMap<String, String>,
+        summary: &PrSummary,
+    ) -> Result<()> {
+        let said = summary.notes.iter().find_map(|n| n.strip_prefix("reprove: ")).unwrap_or("(no reply recorded)");
+        if self.cfg.gate_layers[0] {
+            for name in &decision.lost_proofs {
+                let from = locked.iter().find(|l| &l.name == name).map(|l| l.pr).unwrap_or(0);
+                let bounds = notes.get(name).cloned().unwrap_or_default();
+                let q = format!(
+                    "{name} (locked, PR {from}) was proved on V{}. On V{pr} it has no proof, only small-run checks. Approve keeping it unproved?",
+                    pr - 1
+                );
+                let details = format!("Small-run checks on V{pr}: {bounds}\n\nWhat the agent that re-proves locked specs said: {said}");
+                graph::add_gate_question(self.pool, pr_run_id, "lost_proof", name, &q, &details).await?;
+            }
+        }
+        if self.cfg.gate_layers[3] && !later.survivors.is_empty() {
+            let names: Vec<&str> = later.survivors.iter().map(|(n, _)| n.as_str()).collect();
+            let q = format!(
+                "{} of the {} mutants of V{pr} pass every spec, so the specs would not catch these bugs. Approve the specs as they are?",
+                later.survivors.len(),
+                later.mutants
+            );
+            let details: String = later.survivors.iter().map(|(n, note)| format!("- {n}: {note}\n")).collect();
+            graph::add_gate_question(self.pool, pr_run_id, "surviving_mutants", &names.join(", "), &q, &details).await?;
+        }
+        Ok(())
     }
 
     /// One agent call with no check tool and no feedback rounds, in its own

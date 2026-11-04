@@ -76,13 +76,15 @@ pub fn prompt(pr: u32) -> String {
         r#"You are reviewing PR {pr} of a small Python task queue, standing in for a careful person. In this folder:
 - `ledger.md`: the guarantees the correct code makes after this PR, and any this PR legitimately replaces.
 - `ticket.md`: the PR's ticket.
-- `items.json`: the Lean specs (and observation functions) waiting for review, each with its doc, its Lean, and any declared change to a locked spec.
+- `items.json`: what waits for review: Lean specs and observation functions, each with its doc, its Lean, and any declared change to a locked spec; and sign-off questions about the PR as a whole (kind `lost_proof` or `surviving_mutants`, the question in `doc`, what you need to answer it in `lean`).
 
 Approve an item if and only if it matches the ledger:
 - A spec may be more detailed than the ledger, or be an internal fact about the implementation, as long as everything it promises is true of code that keeps every guarantee in force. Reject a spec that promises something the ledger contradicts, or that only holds for buggy code.
 - A declared weakening or removal drops promises. Approve it only if what it drops is not promised by any guarantee in force after this PR (for example, the ledger replaces that guarantee in this PR, or the old spec promised more than any guarantee). Reject it if it gives up something a guarantee in force still promises.
 - Judge the Lean, not the doc. A doc that says more than the Lean is not a reason to reject; a Lean statement that promises less than a guarantee it replaces is.
 - An observation function says which events the code emits. Approve it unless its doc or Lean shows it hides behavior a guarantee is about.
+- `lost_proof`: a locked spec that was proved on the previous model has only small-run checks on this one. Approve keeping it unproved only if the details give a real reason the proof could not be redone on this model. Reject it if no reason is given, or if what the agent said doesn't match (for example, it says it proved the spec but no proof is there).
+- `surviving_mutants`: bugs planted in this PR's model that no spec rejects. Approve only if each one breaks no guarantee in force (it behaves like correct code, or changes only what no guarantee promises). Reject if any of them breaks a guarantee in force: the specs would let that bug through.
 
 Write `review.json`: a JSON array with one object per item, `{{"id": ..., "decision": "approve" or "reject", "guarantee": the ledger id it serves or null, "reason": one sentence}}`. Then reply with one line saying how many you approved and rejected."#
     )

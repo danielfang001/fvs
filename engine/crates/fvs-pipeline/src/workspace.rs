@@ -114,3 +114,33 @@ pub fn collect(ws: &Workspace, vis: &Visible) -> Result<Vec<PathBuf>> {
     written.sort();
     Ok(written)
 }
+
+/// Files of earlier PRs (under `Graph/`) that differ between the workspace and
+/// the graph repo as the last admitted PR left it. They are locked: a PR adds
+/// its own files and changes nothing else.
+pub fn edited_earlier(ws: &Path, graph: &Path, pr: u32) -> Result<Vec<String>> {
+    let own = [format!("PR{pr:02}.lean"), format!("V{pr}.lean")];
+    let mut edited = vec![];
+    let mut stack = vec![ws.join("Graph")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let p = e?.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if !name.ends_with(".lean") || own.contains(&name) {
+                continue;
+            }
+            let rel = p.strip_prefix(ws)?;
+            let old = graph.join(rel);
+            if old.is_file() && std::fs::read(&old)? != std::fs::read(&p)? {
+                edited.push(rel.display().to_string());
+            }
+        }
+    }
+    edited.sort();
+    Ok(edited)
+}
+

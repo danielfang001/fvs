@@ -229,7 +229,8 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
                 e.0 += 1;
             }
             let fl: Vec<i64> = serde_json::from_str(flagged).unwrap_or_default();
-            for l in layer.iter().copied().chain(fl) {
+            let ls: std::collections::BTreeSet<i64> = layer.iter().copied().chain(fl).collect();
+            for l in ls {
                 *e.2.entry(l).or_default() += 1;
             }
         }

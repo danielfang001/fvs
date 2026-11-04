@@ -851,6 +851,17 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
             change: Some(Change { kind: "remove".into(), requirement: c.requirement.clone(), old_name: c.old_label.clone().unwrap_or_default(), old_statement: c.old_statement.clone().unwrap_or_default() }),
         });
     }
+    let questions: Vec<_> = fvs_store::graph::pending_gate_questions(&pool, run).await?.into_iter().filter(|q| q.pr == pr as i64).collect();
+    for q in &questions {
+        items.push(Item {
+            id: format!("question:{}", q.id),
+            kind: q.kind.clone(),
+            level: None,
+            doc: q.question.clone(),
+            lean: q.details.clone().unwrap_or_default(),
+            change: None,
+        });
+    }
     if items.is_empty() {
         return Ok((0, 0));
     }
@@ -885,7 +896,9 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
         };
         let decision = if d.decision == "approve" { "approve" } else { "reject" };
         let rev = fvs_store::graph::ReviewIn { decision: decision.into(), reviewer: "simulated".into(), minutes: None, note: Some(d.reason.clone()) };
-        if let Some(cid) = it.id.strip_prefix("removal:") {
+        if let Some(qid) = it.id.strip_prefix("question:") {
+            fvs_store::graph::answer_gate_question(&pool, qid.parse()?, &rev).await?;
+        } else if let Some(cid) = it.id.strip_prefix("removal:") {
             let c = removals.iter().find(|c| c.id.to_string() == cid).unwrap();
             fvs_store::graph::review_removal(&pool, c, &rev).await?;
         } else {
@@ -904,7 +917,8 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str, approve_al
     let waiting: Vec<_> = g.nodes.iter().filter(|n| n.status == "pending_audit").collect();
     let removals = fvs_store::graph::pending_removals(&pool, run).await?;
     let changes = fvs_store::graph::declared_changes(&pool, run).await?;
-    if waiting.is_empty() && removals.is_empty() {
+    let questions = fvs_store::graph::pending_gate_questions(&pool, run).await?;
+    if waiting.is_empty() && removals.is_empty() && questions.is_empty() {
         println!("Nothing waits for review.");
         return Ok(());
     }
@@ -919,6 +933,7 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str, approve_al
             }
         }
         answers.extend(removals.iter().map(|_| "a".to_string()));
+        answers.extend(questions.iter().map(|_| "a".to_string()));
         Box::new(answers.into_iter().map(Ok))
     } else {
         Box::new(std::io::stdin().lock().lines())
@@ -1008,6 +1023,32 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str, approve_al
         fvs_store::graph::review_removal(&pool, c, &r).await?;
         println!("  {}", if decision == "approve" { "removed" } else { "kept" });
         let _ = fvs_store::events::add(&pool, run, None, "graph_changed", serde_json::json!({ "reason": "reviewed" })).await;
+    }
+    for (i, q) in questions.iter().enumerate() {
+        println!("\n[sign-off {}/{}] PR {}: {}", i + 1, questions.len(), q.pr, q.question);
+        if let Some(d) = &q.details {
+            println!("{d}\n");
+        }
+        let t0 = std::time::Instant::now();
+        print!("approve / reject / skip? [a/r/s] ");
+        std::io::stdout().flush()?;
+        let answer = lines.next().transpose()?.unwrap_or_default();
+        let decision = match answer.trim() {
+            "a" => "approve",
+            "r" => "reject",
+            _ => continue,
+        };
+        let note = if decision == "reject" {
+            print!("why? ");
+            std::io::stdout().flush()?;
+            Some(lines.next().transpose()?.unwrap_or_default())
+        } else {
+            None
+        };
+        let r = fvs_store::graph::ReviewIn { decision: decision.into(), reviewer: reviewer.into(), minutes: Some(t0.elapsed().as_secs_f64() / 60.0), note };
+        fvs_store::graph::answer_gate_question(&pool, q.id, &r).await?;
+        println!("  {}", if decision == "approve" { "approved" } else { "rejected" });
+        let _ = fvs_store::events::add(&pool, run, Some(q.pr as u32), "graph_changed", serde_json::json!({ "reason": "reviewed" })).await;
     }
     Ok(())
 }

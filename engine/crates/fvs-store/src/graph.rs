@@ -765,3 +765,48 @@ mod tests {
         assert!(add_proof(&pool, "r", p1, &rec).await.is_err());
     }
 }
+
+/// Whether a locked spec's last result in an admitted PR before `pr` was a proof.
+pub async fn was_proved(pool: &Pool, run_id: &str, key: &str, pr: u32) -> Result<bool> {
+    let r: Option<String> = sqlx::query_scalar(
+        "SELECT ph.result FROM proof_history ph JOIN pr_runs p ON p.id = ph.pr_run_id JOIN nodes n ON n.id = ph.spec_id
+         WHERE n.run_id = ? AND n.key = ? AND p.status = 'admitted' AND p.pr < ? ORDER BY p.pr DESC, ph.id DESC LIMIT 1",
+    )
+    .bind(run_id).bind(key).bind(pr).fetch_optional(pool).await?;
+    Ok(r.as_deref() == Some("proved"))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GateQuestion {
+    pub id: i64,
+    pub pr: i64,
+    pub kind: String,
+    pub subject: String,
+    pub question: String,
+    pub details: Option<String>,
+}
+
+pub async fn add_gate_question(pool: &Pool, pr_run_id: i64, kind: &str, subject: &str, question: &str, details: &str) -> Result<()> {
+    sqlx::query("INSERT INTO gate_questions (pr_run_id, kind, subject, question, details) VALUES (?, ?, ?, ?, ?)")
+        .bind(pr_run_id).bind(kind).bind(subject).bind(question).bind(details).execute(pool).await?;
+    Ok(())
+}
+
+/// Gate questions of admitted PRs not answered yet.
+pub async fn pending_gate_questions(pool: &Pool, run_id: &str) -> Result<Vec<GateQuestion>> {
+    let rows: Vec<(i64, i64, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT q.id, p.pr, q.kind, q.subject, q.question, q.details FROM gate_questions q JOIN pr_runs p ON p.id = q.pr_run_id
+         WHERE p.run_id = ? AND p.status = 'admitted' AND q.decision IS NULL ORDER BY p.pr, q.id",
+    )
+    .bind(run_id).fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(id, pr, kind, subject, question, details)| GateQuestion { id, pr, kind, subject, question, details }).collect())
+}
+
+pub async fn answer_gate_question(pool: &Pool, id: i64, r: &ReviewIn) -> Result<()> {
+    if !matches!(r.decision.as_str(), "approve" | "reject") {
+        bail!("decision must be approve or reject, not {}", r.decision);
+    }
+    sqlx::query("UPDATE gate_questions SET decision = ?, reviewer = ?, minutes = ?, note = ? WHERE id = ?")
+        .bind(&r.decision).bind(&r.reviewer).bind(r.minutes).bind(&r.note).bind(id).execute(pool).await?;
+    Ok(())
+}

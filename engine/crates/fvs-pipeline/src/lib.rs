@@ -270,6 +270,8 @@ impl Engine<'_> {
             let follower = if self.runner.is_cached(&req)? {
                 None
             } else {
+                // A log left by an earlier attempt at this PR would be replayed as if it were this session.
+                let _ = std::fs::remove_file(&log);
                 Some(live::Follower::start(self.pool.clone(), self.cfg.run.clone(), ws.pr, name.to_string(), round, log.clone()))
             };
             let started_at = fvs_store::iso(std::time::SystemTime::now());
@@ -385,7 +387,7 @@ impl Engine<'_> {
 
         // 2. Ingest.
         let ticket = parse_ticket(&vis.read_to_string(Path::new(&format!("tickets/pr{pr:02}.md")))?);
-        let kind = if base.is_none() { "initial" } else { "feature" }; // M3 classifies refactor / optimization / feature
+        let kind = if base.is_none() { "initial" } else { "feature" }; // replaced by the specs agent's `kind` at admission
         let pr_run_id = graph::add_pr(self.pool, &self.cfg.run, &NewPr {
             pr,
             tag: tag.clone(),
@@ -571,6 +573,7 @@ impl Engine<'_> {
             graph::set_pr_status(self.pool, pr_run_id, "failed", None).await?;
             self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
             summary.notes.push(format!("gate blocked the PR at layer {layer}: {why}"));
+            self.discard_graph_changes()?;
             return Ok(summary);
         }
 
@@ -691,7 +694,21 @@ impl Engine<'_> {
         graph::set_pr_state(self.pool, pr_run_id, "closed").await?;
         graph::set_pr_status(self.pool, pr_run_id, "failed", None).await?;
         summary.notes.push(why.to_string());
+        self.discard_graph_changes()?;
         Ok(summary)
+    }
+
+    /// A PR that isn't admitted leaves nothing in the graph repo, so a re-run starts from the last admitted PR.
+    /// Its files stay in the workspace for inspection.
+    fn discard_graph_changes(&self) -> Result<()> {
+        let gdir = self.run_dir().join("graph");
+        if gdir.join(".git").is_dir() {
+            if git(&gdir, &["rev-parse", "-q", "--verify", "HEAD"]).is_ok() {
+                git(&gdir, &["checkout", "-q", "--", "."])?;
+            }
+            git(&gdir, &["clean", "-fdq"])?;
+        }
+        Ok(())
     }
 
     /// Replay a bounded counterexample in the kernel (`Witness.refutes ... (by decide)`).

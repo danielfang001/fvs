@@ -91,8 +91,8 @@ pub fn specs(c: &Ctx, layer1: Option<&str>) -> String {
     let (v, k) = (format!("V{}", c.pr), format!("PR{:02}", c.pr));
     format!(
         "{h}\n## Your task: specs and examples\n\n\
-The model is in `Graph/{v}.lean` (don't change it). This PR is a {kind}.\n\n\
-1. Write `Graph/Specs/{k}.lean`: 3 to 5 candidate specs (namespace `Graph.Specs`), and `Graph.{k}.drafts` \
+The model is in `Graph/{v}.lean` (don't change it). {intro}\n\n\
+1. Write `Graph/Specs/{k}.lean`: {count} candidate specs (namespace `Graph.Specs`), and `Graph.{k}.drafts` \
 tagging each with the requirement or hazard it covers. Cover every ticket requirement that describes \
 behavior. Then check the new steps and states only for these hazards: duplication (something done twice), \
 loss (something never done), deadlock, starvation, ordering. Specs must be about events, never the model's \
@@ -104,7 +104,8 @@ bounded run, decide whether the code has a bug (keep the spec and say so) or the
 spec, never by weakening it below what the ticket asks). Then reply with each draft's name, what it promises, \
 and anything you think is a bug in the code.\n",
         h = header(c),
-        kind = c.kind,
+        intro = if c.pr == 1 { "This is the first PR." } else { "You decide what kind of PR this is (below)." },
+        count = if c.pr == 1 { "3 to 5" } else { "up to 5" },
         check = c.check,
         later = match layer1 {
             None => String::new(),

@@ -554,9 +554,9 @@ one well-formed trace.
 **The decision** (`fvs-pipeline/src/gate.rs`, pure and unit-tested):
 - Layer 1 rejects a locked spec the new model breaks (a proof of `_false`, or a
   kernel-confirmed bounded counterexample) that no declared change covers,
-  and a refactor or optimization that changes an external locked spec while
-  every locked spec still holds. It flags locked specs only checked on small
-  runs.
+  and a refactor or optimization that changes an external locked spec (even
+  one the new model breaks: a refactor can't declare a promise away). It
+  flags locked specs only checked on small runs.
 - Layer 2: add and strengthen pass; weaken (including "no strengthening proof
   found") and remove are flagged for sign-off, and rejected if they name no
   ticket requirement.
@@ -567,12 +567,29 @@ one well-formed trace.
 `proof_history`, not as an edge (an edge from a later model to an earlier spec
 would point backwards). Changes go in `spec_changes`, each layer's verdict in
 `gate_log`, and the summary in `gate_attempts`, which the explorer shows. A
-blocked PR is closed with findings for the broken specs and admits nothing.
+blocked PR is closed with findings for the broken specs and admits nothing;
+the graph repo is reset to the last admitted PR, and the PR's files stay in
+its workspace.
 
 **Review.** `fvs review` shows a replacement next to the locked spec it
 replaces and whether it is a strengthening or a weakening. Approving it
 retires the old spec (`superseded`, with `superseded_by`); approving a removal
 retires the spec with no successor.
+
+**Runs (`full-4`, PR 2 and 3).**
+- PR 2 (split into modules): all 5 locked specs re-proved, kind refactor, no
+  new specs, gate passed. $0.87, 8 minutes. Answer key clean.
+- PR 3 (worker pool), first try: `startsInOrder` is false with 2 workers, the
+  PR declared no change, and the gate blocked it. The answer key was clean, so
+  this was a false alarm. The cause was the benchmark's tickets: the ledger's
+  G2 says "with one worker", but no ticket said so, and PR 3's R2 said every
+  earlier promise still holds. I read `ground_truth/` to find this (the
+  engine never does); the benchmark's author fixed `tickets/pr03.md` (new R3)
+  and `tickets/pr06.md` (same gap), and PR 3 was re-run from scratch.
+- PR 3, second try: `startsInOrderOneWorker` replaces `startsInOrder` as a
+  weakening justified by R3, flagged and approved at review; 3 new specs
+  (`callsWithinPool`, `takenInOrder`, `takenOnce`), all proved. $11.52,
+  55 minutes. Answer key clean.
 
 **Not in M3:** the "new model behaves like the old one" lemma (planned for
 M4, where PR 3's one-worker case is the first that needs it), and proving the

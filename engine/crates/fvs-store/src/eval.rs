@@ -194,3 +194,11 @@ pub async fn flagged_layers(pool: &Pool, pr_run_id: i64) -> Result<Vec<i64>> {
 pub async fn pr_risk(pool: &Pool, pr_run_id: i64) -> Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT risk FROM pr_runs WHERE id = ?").bind(pr_run_id).fetch_one(pool).await?)
 }
+
+/// Gate layers that rejected on a PR run, switched on or not: what a
+/// condition without the gate would still have seen (a locked spec that fails
+/// to re-prove, a counterexample).
+pub async fn rejecting_layers(pool: &Pool, pr_run_id: i64) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar("SELECT DISTINCT layer FROM gate_log WHERE pr_run_id = ? AND verdict = 'reject' ORDER BY layer")
+        .bind(pr_run_id).fetch_all(pool).await?)
+}

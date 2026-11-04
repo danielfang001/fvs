@@ -7,6 +7,7 @@ pub mod example;
 pub mod export;
 pub mod fork;
 pub mod graph;
+pub mod report;
 
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};

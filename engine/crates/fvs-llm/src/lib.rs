@@ -52,6 +52,10 @@ pub struct AgentReq {
     pub repeat: u32,
     /// Where the full event stream is saved.
     pub log_path: PathBuf,
+    /// For a fork of a run: (the fork's run folder, the original's). Files are
+    /// hashed for the cache key as if the fork's path were the original's, so
+    /// a fork replays the original run's calls (the lakefile names the run folder).
+    pub key_alias: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -90,12 +94,12 @@ impl Runner {
 
     /// Whether `run` would answer `req` from the cache (so no session runs).
     pub fn is_cached(&self, req: &AgentReq) -> Result<bool> {
-        let key = cache_key(req, &hash_tree(&req.workspace)?);
+        let key = cache_key(req, &hash_tree(&req.workspace, req.key_alias.as_ref())?);
         Ok(self.cache_dir.join(&key).join("entry.json").is_file())
     }
 
     pub fn run(&self, req: &AgentReq) -> Result<AgentOut> {
-        let before = hash_tree(&req.workspace)?;
+        let before = hash_tree(&req.workspace, req.key_alias.as_ref())?;
         let key = cache_key(req, &before);
         let entry_dir = self.cache_dir.join(&key);
         if entry_dir.join("entry.json").is_file() {
@@ -104,7 +108,7 @@ impl Runner {
         let mut out = self.call(req)?;
         out.cache_key = key;
         if out.ok {
-            let after = hash_tree(&req.workspace)?;
+            let after = hash_tree(&req.workspace, req.key_alias.as_ref())?;
             save(&entry_dir, req, &before, &after, &out)?;
         }
         Ok(out)
@@ -222,8 +226,8 @@ fn parse_result(events: &[Value]) -> AgentOut {
 }
 
 /// sha256 of every file under `dir`, by relative path.
-fn hash_tree(dir: &Path) -> Result<BTreeMap<String, String>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
+fn hash_tree(dir: &Path, alias: Option<&(String, String)>) -> Result<BTreeMap<String, String>> {
+    fn walk(root: &Path, dir: &Path, alias: Option<&(String, String)>, out: &mut BTreeMap<String, String>) -> Result<()> {
         for e in std::fs::read_dir(dir)? {
             let p = e?.path();
             let name = p.file_name().unwrap().to_string_lossy();
@@ -231,16 +235,24 @@ fn hash_tree(dir: &Path) -> Result<BTreeMap<String, String>> {
                 continue;
             }
             if p.is_dir() {
-                walk(root, &p, out)?;
+                walk(root, &p, alias, out)?;
             } else {
                 let rel = p.strip_prefix(root)?.to_string_lossy().into_owned();
-                out.insert(rel, hex::encode(Sha256::digest(std::fs::read(&p)?)));
+                let mut bytes = std::fs::read(&p)?;
+                if let Some((from, to)) = alias {
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        if text.contains(from.as_str()) {
+                            bytes = text.replace(from.as_str(), to).into_bytes();
+                        }
+                    }
+                }
+                out.insert(rel, hex::encode(Sha256::digest(&bytes)));
             }
         }
         Ok(())
     }
     let mut out = BTreeMap::new();
-    walk(dir, dir, &mut out)?;
+    walk(dir, dir, alias, &mut out)?;
     Ok(out)
 }
 
@@ -369,6 +381,7 @@ echo '{"type":"result","is_error":false,"result":"done","num_turns":2,"total_cos
             timeout: Duration::from_secs(30),
             repeat,
             log_path: logs.join(format!("call{repeat}.jsonl")),
+            key_alias: None,
         }
     }
 

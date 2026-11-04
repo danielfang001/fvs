@@ -49,6 +49,8 @@ pub struct RunCfg {
     /// Gate layers 1 to 6 on or off (for the ablation). An off layer is still
     /// computed and logged, but does not block or raise the review level.
     pub gate_layers: [bool; 6],
+    /// Set for a fork: see `AgentReq::key_alias`.
+    pub key_alias: Option<(String, String)>,
 }
 
 /// What a stage ends with: the engine's own report, the agent session (to
@@ -296,6 +298,7 @@ impl Engine<'_> {
                 timeout: self.cfg.call_timeout,
                 repeat: self.cfg.repeat,
                 log_path: log.clone(),
+                key_alias: self.cfg.key_alias.clone(),
             };
             self.event(ws.pr, "stage_started", serde_json::json!({ "stage": name, "round": round })).await;
             // Follow the session's log while it runs, unless the answer comes from the cache.
@@ -713,6 +716,7 @@ impl Engine<'_> {
             timeout: self.cfg.call_timeout,
             repeat: self.cfg.repeat,
             log_path: log.clone(),
+            key_alias: self.cfg.key_alias.clone(),
         };
         self.event(pr, "stage_started", serde_json::json!({ "stage": name, "round": 0 })).await;
         let follower = if self.runner.is_cached(&req)? {

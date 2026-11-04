@@ -107,6 +107,7 @@ impl Engine<'_> {
             timeout: self.cfg.call_timeout,
             repeat: self.cfg.repeat,
             log_path: log.clone(),
+            key_alias: None,
         };
         let started_at = fvs_store::iso(std::time::SystemTime::now());
         let (runner, call) = (self.runner.clone(), req.clone());

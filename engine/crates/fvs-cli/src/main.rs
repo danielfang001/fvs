@@ -134,6 +134,10 @@ enum Cmd {
         #[arg(long)] pr: u32,
         #[arg(long)] variant: String,
         #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+        /// The condition, when `run` is not in the eval yet (baselines):
+        /// `specs_from_scratch` starts every PR from an empty graph, and it and
+        /// `graph_no_gate` run with every gate layer off.
+        #[arg(long)] condition: Option<String>,
     },
     /// The property-test baseline on PR `pr`: an agent writes Hypothesis
     /// tests from the ticket and the code, adding to the suite of PR `pr - 1`.
@@ -164,6 +168,13 @@ enum Cmd {
         /// Gate layers to switch off, e.g. `--gate-off 3`.
         #[arg(long, value_delimiter = ',')] gate_off: Vec<u32>,
         #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+    },
+    /// Write the eval report: one table per metric across the eval's runs,
+    /// to `runs/<eval>/report.md` and `report.html` (with the per-PR chart).
+    Report {
+        #[arg(long)] eval: String,
+        /// Only these runs (comma-separated); all by default.
+        #[arg(long, value_delimiter = ',')] runs: Vec<String>,
     },
     /// One agent call in a workspace folder (through the cache).
     Agent {
@@ -225,6 +236,7 @@ async fn main() -> Result<()> {
             let runner = fvs_llm::Runner::new(paths.llm_cache());
             let req = fvs_llm::AgentReq {
                 log_path: paths.runs().join("agent-logs").join(format!("{}.jsonl", std::process::id())),
+                key_alias: None,
                 workspace: workspace.canonicalize()?,
                 prompt,
                 model,
@@ -256,6 +268,7 @@ async fn main() -> Result<()> {
                 max_usd_per_call: max_usd,
                 call_timeout: Duration::from_secs(3600),
                 gate_layers: std::array::from_fn(|i| !gate_off.contains(&(i as u32 + 1))),
+                key_alias: None,
             };
             let s = run_pr(&paths, cfg, pr, &variant).await?;
             println!("PR {pr}: drafts {:?}", s.drafts);
@@ -371,7 +384,7 @@ async fn main() -> Result<()> {
             let pool = fvs_store::open(&paths.db(&eval)).await?;
             let cfg = fvs_pipeline::RunCfg {
                 eval, run, condition: "property_tests".into(), model, repeat, rounds: 0,
-                max_usd_per_call: max_usd, call_timeout: Duration::from_secs(3600), gate_layers: [false; 6],
+                max_usd_per_call: max_usd, call_timeout: Duration::from_secs(3600), gate_layers: [false; 6], key_alias: None,
             };
             let engine = fvs_pipeline::Engine { paths: &paths, pool: &pool, runner: fvs_llm::Runner::new(paths.llm_cache()), cfg, inject: None };
             let s = engine.run_tests_baseline(&Bench::new(&paths.bench()), pr).await?;
@@ -379,6 +392,14 @@ async fn main() -> Result<()> {
             for n in &s.notes {
                 println!("  {n}");
             }
+        }
+        Cmd::Report { eval, runs } => {
+            let pool = fvs_store::open(&paths.db(&eval)).await?;
+            let r = fvs_store::report::build(&pool, &eval, &runs).await?;
+            let dir = paths.eval_dir(&eval);
+            std::fs::write(dir.join("report.md"), &r.markdown)?;
+            std::fs::write(dir.join("report.html"), fvs_store::report::html(&r, &eval))?;
+            println!("{}\n{}", dir.join("report.md").display(), dir.join("report.html").display());
         }
         Cmd::EvalTests { eval, run, pr, times } => eval_tests(&paths, &eval, &run, pr, times).await?,
         Cmd::Ablate { eval, run, pr, operator, gate_off, model } => ablate(&paths, &eval, &run, pr, &operator, &gate_off, &model).await?,
@@ -393,7 +414,7 @@ async fn main() -> Result<()> {
             fork(&paths, &eval, &run, after, &to).await?;
             println!("{}", paths.eval_dir(&to).display());
         }
-        Cmd::EvalMutant { eval, run, pr, variant, model } => eval_mutant(&paths, &eval, &run, pr, &variant, &model).await?,
+        Cmd::EvalMutant { eval, run, pr, variant, model, condition } => eval_mutant(&paths, &eval, &run, pr, &variant, &model, condition).await?,
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");
             let missing = fvs_eval::reference::missing(&pool(&paths, pkg, "import Reference".into()))?;
@@ -477,6 +498,12 @@ async fn run_pr_with(
     engine.run_pr(&Bench::new(&paths.bench()), pr, &Variant::parse(variant)).await
 }
 
+/// A fork's run folder stands for the original's in cache keys, so the fork
+/// replays the original's agent calls where its inputs are the same.
+fn fork_alias(paths: &Paths, eval: &str, fork: &str, run: &str) -> (String, String) {
+    (paths.run_dir(fork, run).display().to_string(), paths.run_dir(eval, run).display().to_string())
+}
+
 /// Copy `run` as it stood after PR `after` (its checkpoint) into eval `to`.
 /// With `after` = 0 the fork starts empty.
 async fn fork(paths: &Paths, eval: &str, run: &str, after: u32, to: &str) -> Result<()> {
@@ -529,7 +556,7 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
         let files = ablation::prepare(&bench, ws, &dir, pr)?;
         let req = fvs_llm::AgentReq {
             workspace: dir.clone(), prompt: ablation::prompt(pr, op), model: model.into(), resume: None, add_dirs: vec![],
-            allowed_commands: vec![], env: vec![], max_usd: 3.0, timeout: Duration::from_secs(1800), repeat: 0, log_path: log.clone(),
+            allowed_commands: vec![], env: vec![], max_usd: 3.0, timeout: Duration::from_secs(1800), repeat: 0, log_path: log.clone(), key_alias: None,
         };
         let out = fvs_llm::Runner::new(paths.llm_cache()).run(&req)?;
         anyhow::ensure!(out.ok, "the rewriter failed: {}", out.result_text);
@@ -544,6 +571,7 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
         eval: to.clone(), run: run.into(), condition: cond, model: model.into(), repeat: 0, rounds: 2,
         max_usd_per_call: 10.0, call_timeout: Duration::from_secs(3600),
         gate_layers: std::array::from_fn(|i| !gate_off.contains(&(i as u32 + 1))),
+        key_alias: Some(fork_alias(paths, eval, &to, run)),
     };
     let summary = run_pr_with(paths, cfg, pr, "correct", Some(&rewrite)).await;
     let fork_db = fvs_store::open(&paths.db(&to)).await?;
@@ -649,11 +677,16 @@ async fn eval_tests(paths: &Paths, eval: &str, run: &str, pr: u32, times: u32) -
     Ok(())
 }
 
-async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, model: &str) -> Result<()> {
+async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, model: &str, condition: Option<String>) -> Result<()> {
     use fvs_eval::answer_key::{self, Verdict};
     let bench = Bench::new(&paths.bench());
     let main = fvs_store::open(&paths.db(eval)).await?;
-    anyhow::ensure!(fvs_store::graph::run_exists(&main, run).await?, "eval '{eval}' has no run '{run}'");
+    if !fvs_store::graph::run_exists(&main, run).await? {
+        let Some(c) = &condition else { bail!("eval '{eval}' has no run '{run}'; pass --condition to start one") };
+        fvs_store::graph::add_run(&main, run, c, 0, "", &serde_json::json!({ "model": model }).to_string()).await?;
+    }
+    let cond = fvs_store::eval::run_condition(&main, run).await?;
+    let (scratch, gate_on) = (cond == "specs_from_scratch", cond == "full");
     let label = match Variant::parse(variant) {
         Variant::Correct => None,
         Variant::BugFirstCommit => bench.truth(pr)?.bug_pair.map(|b| b.guarantee),
@@ -664,11 +697,11 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
     let to = format!("{eval}-forks/{run}/pr{pr:02}-{variant}");
     let _ = std::fs::remove_dir_all(paths.eval_dir(&to));
     let _ = std::fs::remove_dir_all(paths.work_dir(&to, run)?);
-    fork(paths, eval, run, pr - 1, &to).await?;
-    let cond = fvs_store::eval::run_condition(&main, run).await?;
+    fork(paths, eval, run, if scratch { 0 } else { pr - 1 }, &to).await?;
     let cfg = fvs_pipeline::RunCfg {
-        eval: to.clone(), run: run.into(), condition: cond, model: model.into(), repeat: 0, rounds: 2,
-        max_usd_per_call: 10.0, call_timeout: Duration::from_secs(3600), gate_layers: [true; 6],
+        eval: to.clone(), run: run.into(), condition: cond.clone(), model: model.into(), repeat: 0, rounds: 2,
+        max_usd_per_call: 10.0, call_timeout: Duration::from_secs(3600), gate_layers: [gate_on; 6],
+        key_alias: Some(fork_alias(paths, eval, &to, run)),
     };
     let t0 = std::time::Instant::now();
     let summary = run_pr(paths, cfg, pr, variant).await;
@@ -693,14 +726,19 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
         details["risk"] = s.risk.clone().into();
         details["notes"] = s.notes.clone().into();
     }
-    if outcome == "admitted" {
+    // Without the gate nothing blocks and nothing is routed to review; the
+    // brief still counts what the checks found (a locked spec that fails to
+    // re-prove, a counterexample), which the gate log keeps.
+    let rejecting = match &pr_run { Some((id, _)) => fvs_store::eval::rejecting_layers(&fork_db, *id).await?, None => vec![] };
+    details["rejecting_layers"] = rejecting.clone().into();
+    if outcome == "admitted" && gate_on {
         let (a, r) = sim_review(paths, &to, run, pr, model).await?;
         details["review"] = serde_json::json!({ "approved": a, "rejected": r });
         if r > 0 {
             outcome = "review_rejected";
         }
     }
-    let caught = matches!(outcome, "blocked" | "bug_found" | "review_rejected");
+    let caught = if gate_on { matches!(outcome, "blocked" | "bug_found" | "review_rejected") } else { !rejecting.is_empty() };
     // Did the engine's model of this code keep the bug? Check the guarantee's
     // reference spec on it (from the graph if admitted, else the workspace).
     let model_dir = if admitted { paths.run_dir(&to, run).join("graph") } else { paths.work_dir(&to, run)?.join(format!("pr{pr:02}")) };
@@ -790,6 +828,7 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
         timeout: Duration::from_secs(1800),
         repeat: 0,
         log_path: paths.run_dir(eval, run).join(format!("logs/pr{pr:02}/simreview-0.jsonl")),
+        key_alias: None,
     };
     let out = tokio::task::spawn_blocking(move || runner.run(&req)).await??;
     anyhow::ensure!(out.ok, "the simulated reviewer failed: {}", out.result_text);

@@ -246,6 +246,13 @@ impl Engine<'_> {
         let _ = fvs_store::events::add(self.pool, &self.cfg.run, Some(pr), kind, data).await;
     }
 
+    /// The six `gate_layer` events of an admission (see `live::gate_layers`).
+    async fn gate_events(&self, pr: u32, decision: Option<&gate::Decision>, routing: Option<&gate::Routing>, changes: &[gate::Change], later: &gate::Later) {
+        for e in live::gate_layers(decision, routing, changes, later, self.cfg.gate_layers) {
+            self.event(pr, "gate_layer", e).await;
+        }
+    }
+
     /// One agent stage with feedback rounds, numbered from `first_round`.
     /// `resume` continues an earlier session of the same stage. With no
     /// `prompt`, the engine runs the check first and calls the agent only if
@@ -353,7 +360,7 @@ impl Engine<'_> {
         summary.check_seconds += secs;
         let fails = failures(&report);
         self.event(pkg.pr, "check_finished", serde_json::json!({
-            "stage": stage, "round": round, "seconds": secs, "ok": fails.is_empty(), "failCount": fails.len(),
+            "stage": stage, "round": round, "check": kind.name(), "seconds": secs, "ok": fails.is_empty(), "failCount": fails.len(),
             "fails": fails.iter().take(20).map(|l| live::clip(l, 300)).collect::<Vec<_>>(),
         })).await;
         if let Some(drafts) = live::draft_states(kind, &report, &pkg.v()) {
@@ -542,6 +549,7 @@ impl Engine<'_> {
         let reprove_report = if locked.is_empty() { vec![] } else { self.check(&pkg, Kind::Reprove, pr_run_id, "admission", 0, None, &mut summary).await? };
         let specs_report = self.check(&pkg, Kind::Specs, pr_run_id, "admission", 0, None, &mut summary).await?;
         if !failures(&model_report).is_empty() || !failures(&reprove_report).is_empty() || !blocking(&specs_report).is_empty() {
+            self.gate_events(pr, None, None, &[], &gate::Later::default()).await;
             self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
             return self.fail(pr_run_id, "the graph repo copy fails its checks", summary).await;
         }
@@ -658,6 +666,7 @@ impl Engine<'_> {
                 graph::add_gate_attempt(self.pool, pr_run_id, 1, "bug_found", Some((4, gate::LAYER_NAMES[3])), why).await?;
                 graph::set_pr_state(self.pool, pr_run_id, "closed").await?;
                 graph::set_pr_status(self.pool, pr_run_id, "failed", None).await?;
+                self.gate_events(pr, Some(&decision), Some(&routing), &changes, &later).await;
                 self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
                 summary.notes.push(format!("gate found a bug in the code at layer 4: {why}"));
                 self.discard_graph_changes()?;
@@ -674,6 +683,7 @@ impl Engine<'_> {
             graph::add_gate_attempt(self.pool, pr_run_id, 1, "blocked", Some((*layer, gate::LAYER_NAMES[*layer as usize - 1])), why).await?;
             graph::set_pr_state(self.pool, pr_run_id, "closed").await?;
             graph::set_pr_status(self.pool, pr_run_id, "failed", None).await?;
+            self.gate_events(pr, Some(&decision), None, &changes, &later).await;
             self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
             summary.notes.push(format!("gate blocked the PR at layer {layer}: {why}"));
             self.discard_graph_changes()?;
@@ -700,6 +710,7 @@ impl Engine<'_> {
         git(&gdir, &["tag", "-f", &format!("pr-{pr:02}")])?;
         let head = git(&gdir, &["rev-parse", "--short", "HEAD"])?;
         graph::set_pr_status(self.pool, pr_run_id, "admitted", Some(head.trim())).await?;
+        self.gate_events(pr, Some(&decision), Some(&routing), &changes, &later).await;
         self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": true })).await;
         self.event(pr, "graph_changed", serde_json::json!({ "reason": "admitted" })).await;
         Ok(summary)

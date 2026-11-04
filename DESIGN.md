@@ -516,9 +516,10 @@ only for events not about one PR. Kinds and their `data`:
 | `agent_tool` | `{ stage, round, tool, target }`, e.g. `Edit` and a file path, or `Bash` and the command |
 | `agent_tool_result` | `{ stage, round, tool, ok, preview }`, preview at most 600 characters |
 | `agent_call_finished` | `{ stage, round, seconds, usd, cacheHit }` |
-| `check_finished` | `{ stage, round, seconds, ok, failCount, fails }`, fails = the first 20 FAIL lines |
+| `check_finished` | `{ stage, round, check, seconds, ok, failCount, fails }`, check = `model`, `reprove`, `specs` or `proofs` (admission runs several), fails = the first 20 FAIL lines |
 | `drafts_updated` | `{ stage, round, check, drafts }` after a specs or proofs check. A specs check gives each draft `{ name, level, covers, doc, bounded }`, bounded `ok`, `cex` or `unchecked`; a proofs check gives `{ name, proof }`, proof `proved`, `refuted` or `none`. The browser merges them by name: these are the PR's drafts before it is admitted |
 | `model_refuted` | `{ drafts }`: the proofs agent proved these drafts false, so the model agent gets the runs to check the model against the code |
+| `gate_layer` | `{ stage, layer, name, on, verdict, reason }`, six per admission, layers 1 to 6 in order, just before admission's `stage_finished`. `on` is false for a layer turned off (its verdict is still recorded). verdict `pass`, `flag` or `reject`; layer 6's is the review level `light`, `standard` or `sign-off`. Layer 2 adds `changes: [{ old, new, change, verdict, reason }]`, one per spec change, and its own verdict is the worst of them, with no reason. Layer 6 adds `questions: [{ kind, subject }]`, the sign-off questions (kind `lost_proof` or `surviving_mutants`). verdict `skipped` when the layer did not run: all six when the proposal failed its own checks (with a reason), layers 3 to 6 when layer 1 or 2 blocked the PR (no reason) |
 | `stage_finished` | `{ stage, ok }` |
 | `graph_changed` | `{ reason }`, `admitted` or `reviewed` |
 | `run_finished` | `{ status, seconds, usd, error? }`, status `admitted`, `failed` or `error` |

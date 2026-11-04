@@ -67,6 +67,72 @@ pub fn draft_states(kind: crate::check::Kind, report: &[String], v: &str) -> Opt
     }
 }
 
+/// Why every layer is skipped when the gate never ran.
+pub const GATE_NOT_RUN: &str = "The proposal failed its own checks, so the gate did not run.";
+
+/// The six `gate_layer` events of an admission, layers 1 to 6 in order.
+/// `decision` is `None` when the proposal failed its own checks (all six
+/// skipped); `routing` is `None` when layer 1 or 2 blocked the PR (layers 3 to
+/// 6 skipped). Layer 2 gives one verdict per change, plus the worst of them.
+/// Layer 6 lists the sign-off questions the PR raises, as `ask_sign_off`
+/// stores them; none when layer 4 found a bug, since the PR is not admitted.
+pub fn gate_layers(
+    decision: Option<&crate::gate::Decision>,
+    routing: Option<&crate::gate::Routing>,
+    changes: &[crate::gate::Change],
+    later: &crate::gate::Later,
+    on: [bool; 6],
+) -> Vec<Value> {
+    use crate::gate::{Verdict, LAYER_NAMES};
+    let base = |i: usize| json!({ "stage": "admission", "layer": i + 1, "name": LAYER_NAMES[i], "on": on[i] });
+    let with = |i: usize, x: &Verdict| {
+        let mut e = base(i);
+        e["verdict"] = json!(x.verdict);
+        e["reason"] = json!(x.reason);
+        e
+    };
+    let skipped = |i: usize, reason: Option<&str>| {
+        let mut e = base(i);
+        e["verdict"] = json!("skipped");
+        if let Some(r) = reason {
+            e["reason"] = json!(r);
+        }
+        e
+    };
+    let Some(d) = decision else {
+        return (0..6).map(|i| skipped(i, Some(GATE_NOT_RUN))).collect();
+    };
+    let mut out = vec![with(0, &d.layer1)];
+    let mut layer2 = base(1);
+    let worst = ["reject", "flag"].into_iter().find(|w| d.layer2.iter().any(|x| x.verdict == *w)).unwrap_or("pass");
+    layer2["verdict"] = json!(worst);
+    layer2["changes"] = changes
+        .iter()
+        .zip(&d.layer2)
+        .map(|(c, x)| json!({ "old": c.old, "new": c.new, "change": c.change, "verdict": x.verdict, "reason": x.reason }))
+        .collect();
+    out.push(layer2);
+    let Some(r) = routing else {
+        out.extend((2..6).map(|i| skipped(i, None)));
+        return out;
+    };
+    out.extend([with(2, &r.layer3), with(3, &r.layer4), with(4, &r.layer5)]);
+    let mut questions = vec![];
+    if r.bug.is_none() {
+        if on[0] {
+            questions.extend(d.lost_proofs.iter().map(|n| json!({ "kind": "lost_proof", "subject": n })));
+        }
+        if on[3] && !later.survivors.is_empty() {
+            let names: Vec<&str> = later.survivors.iter().map(|(n, _)| n.as_str()).collect();
+            questions.push(json!({ "kind": "surviving_mutants", "subject": names.join(", ") }));
+        }
+    }
+    let mut layer6 = with(5, &r.layer6);
+    layer6["questions"] = Value::Array(questions);
+    out.push(layer6);
+    out
+}
+
 /// The step events in one line of `claude -p` stream output (kind, data).
 /// `names` maps tool-use ids to tool names, so a result can name its tool.
 pub fn steps(line: &Value, stage: &str, round: u32, names: &mut HashMap<String, String>) -> Vec<(&'static str, Value)> {
@@ -232,6 +298,71 @@ mod tests {
         let evs = events::after(&pool, "r", 0, 10).await.unwrap();
         assert_eq!(evs.iter().map(|e| e.data["text"].as_str().unwrap()).collect::<Vec<_>>(), vec!["first", "second"]);
         assert!(evs.iter().all(|e| e.pr == Some(1) && e.kind == "agent_text"));
+    }
+
+    fn reproof(name: &str, result: &str, was_proved: bool) -> crate::gate::Reproof {
+        crate::gate::Reproof { name: name.into(), level: "external".into(), result: result.into(), was_proved }
+    }
+
+    #[test]
+    fn an_admission_sends_six_gate_layers_in_order() {
+        use crate::gate::{self, Change, Later};
+        let changes = vec![
+            Change { old: None, new: Some("n".into()), change: "add".into(), requirement: Some("R1".into()) },
+            Change { old: Some("o".into()), new: Some("o2".into()), change: "weaken".into(), requirement: Some("R2".into()) },
+        ];
+        let reproofs = [reproof("a", "bounded_ok", true), reproof("o", "counterexample", false)];
+        let on = [true, true, true, false, true, true];
+        let d = gate::decide("feature", &reproofs, &changes, &[], true, on);
+        let later = Later { intent: Some(vec![]), mutants: 2, survivors: vec![("m1".into(), "x".into())], ..Default::default() };
+        let r = gate::route(&d, &later, on);
+        let evs = gate_layers(Some(&d), Some(&r), &changes, &later, on);
+        assert_eq!(evs.iter().map(|e| e["layer"].as_u64().unwrap()).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
+        assert!(evs.iter().all(|e| e["stage"] == "admission"));
+        assert_eq!(evs[0]["name"], "forced to change");
+        assert_eq!((&evs[0]["verdict"], &evs[0]["reason"]), (&json!(d.layer1.verdict), &json!(d.layer1.reason)));
+        assert_eq!(evs[1]["verdict"], "flag");
+        assert_eq!(evs[1]["changes"][0], json!({ "old": null, "new": "n", "change": "add", "verdict": "pass", "reason": d.layer2[0].reason }));
+        assert_eq!(evs[1]["changes"][1]["verdict"], "flag");
+        assert_eq!((&evs[3]["on"], &evs[3]["verdict"]), (&json!(false), &json!("flag")));
+        assert_eq!(evs[5]["verdict"], "sign-off");
+        // Layer 4 is off, so the surviving mutant raises no question.
+        assert_eq!(evs[5]["questions"], json!([{ "kind": "lost_proof", "subject": "a" }]));
+    }
+
+    #[test]
+    fn a_pr_blocked_at_layer_1_skips_layers_3_to_6() {
+        use crate::gate::{self, Later};
+        let on = [true; 6];
+        let d = gate::decide("feature", &[reproof("order", "counterexample", true)], &[], &[], true, on);
+        assert_eq!(d.blocked.as_ref().unwrap().0, 1);
+        let evs = gate_layers(Some(&d), None, &[], &Later::default(), on);
+        assert_eq!(evs.len(), 6);
+        assert_eq!(evs[0]["verdict"], "reject");
+        assert_eq!((&evs[1]["verdict"], &evs[1]["changes"]), (&json!("pass"), &json!([])));
+        for e in &evs[2..] {
+            assert_eq!(e["verdict"], "skipped");
+            assert!(e.get("reason").is_none());
+        }
+        // The proposal failed its own checks: all six skipped, with a reason.
+        let evs = gate_layers(None, None, &[], &Later::default(), on);
+        assert_eq!(evs.len(), 6);
+        assert!(evs.iter().all(|e| e["verdict"] == "skipped" && e["reason"] == GATE_NOT_RUN));
+    }
+
+    #[test]
+    fn a_bug_at_layer_4_sends_every_layer_but_asks_nothing() {
+        use crate::gate::{self, Change, Later};
+        let on = [true; 6];
+        let changes = vec![Change { old: None, new: Some("n".into()), change: "add".into(), requirement: Some("R1".into()) }];
+        let d = gate::decide("feature", &[reproof("a", "bounded_ok", true)], &changes, &[], true, on);
+        let later = Later { bugs: vec!["n".into()], ..Default::default() };
+        let r = gate::route(&d, &later, on);
+        assert!(r.bug.is_some());
+        let evs = gate_layers(Some(&d), Some(&r), &changes, &later, on);
+        assert!(evs.iter().all(|e| e["verdict"] != "skipped"));
+        assert_eq!(evs[3]["verdict"], "reject");
+        assert_eq!(evs[5]["questions"], json!([]));
     }
 
     #[test]

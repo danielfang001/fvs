@@ -77,13 +77,21 @@ def wide {{α}} [Repr α] (x : α) : String := (repr x).pretty 1000000
 def keySpecs : List (String × Option (Spec Event)) :=
   [{list}]
 
-#eval {v}.configs.forM fun (c : {v}.Config) =>
-  keySpecs.forM fun ((g, s) : String × Option (Spec Event)) => do
-    let cs := @wide {v}.Config _ c
+def written : Array (Spec Event) := (keySpecs.filterMap (·.2)).toArray
+
+-- One search per config checks every written spec (same results as one search
+-- per spec); configs run on separate threads.
+#eval show IO Unit from do
+  let res := parMap {v}.configs fun (c : {v}.Config) => (c, {v}.model.boundedManyWithin written c {DEPTH} {BUDGET})
+  for (c, rs) in res do
+   let cs := @wide {v}.Config _ c
+   let mut i := 0
+   for (g, s) in keySpecs do
     match s with
     | none => IO.println s!"KEY {{g}} missing | {{cs}}"
-    | some S =>
-      let r := {v}.model.boundedWithin S c {DEPTH} {BUDGET}
+    | some _ =>
+      let r := rs[i]!
+      i := i + 1
       match r.counterexample with
       | none => IO.println s!"KEY {{g}} holds complete={{r.complete}} | {{cs}}"
       | some steps =>
@@ -167,6 +175,6 @@ mod tests {
         let pr8 = in_force(&b, 8).unwrap();
         assert!(pr8.contains(&"G1'".into()) && !pr8.contains(&"G1".into()));
         let src = source(1, &pr1);
-        assert!(src.contains("(\"G2-int\", Reference.G2_int)") && src.contains("Graph.V1.model.boundedWithin S c 14 300000"));
+        assert!(src.contains("(\"G2-int\", Reference.G2_int)") && src.contains("Graph.V1.model.boundedManyWithin written c 14 300000"));
     }
 }

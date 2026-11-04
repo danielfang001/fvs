@@ -87,6 +87,9 @@ enum Cmd {
         #[arg(long)] eval: String,
         #[arg(long)] run: String,
         #[arg(long)] reviewer: String,
+        /// Approve everything waiting, signing off each weakening with the
+        /// requirement the PR declared (for a person who said "approve all").
+        #[arg(long)] approve_all: bool,
     },
     /// Serve one run's graph in the Spec Graph Explorer. Prints the URL to open.
     Serve {
@@ -98,6 +101,69 @@ enum Cmd {
         #[arg(long)] ui: Option<PathBuf>,
         /// Serve only the API, under /api.
         #[arg(long)] api_only: bool,
+    },
+    /// Save a run's database as it stands after its latest admitted PR (taken
+    /// after review, before the next PR starts): `runs/<eval>/checkpoints/<run>/after-prNN.db`.
+    Checkpoint {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+    },
+    /// Copy a run as it stood after PR k into its own eval folder, for a
+    /// mutant run or a gate ablation that must not touch the original.
+    Fork {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] after: u32,
+        /// The new eval id, e.g. `m2-forks/m05-1`.
+        #[arg(long)] to: String,
+    },
+    /// Review what waits for review in PR `pr` with the simulated reviewer
+    /// (an agent that sees the ledger), and record its decisions.
+    SimReview {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] pr: u32,
+        #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+    },
+    /// Run one variant of PR `pr` (a mutant id, `bug-first-commit`, or
+    /// `correct`) in a fork of `run` after PR `pr - 1`, let the simulated
+    /// reviewer review what is admitted, and score it in `mutant_results`.
+    EvalMutant {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] pr: u32,
+        #[arg(long)] variant: String,
+        #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+    },
+    /// The property-test baseline on PR `pr`: an agent writes Hypothesis
+    /// tests from the ticket and the code, adding to the suite of PR `pr - 1`.
+    RunTests {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] pr: u32,
+        #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+        #[arg(long, default_value_t = 10.0)] max_usd: f64,
+        #[arg(long, default_value_t = 0)] repeat: u32,
+    },
+    /// Score the property-test baseline's suite after PR `pr`: run it on the
+    /// correct code and on every variant of the PR, `--times` times each.
+    EvalTests {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] pr: u32,
+        #[arg(long, default_value_t = 3)] times: u32,
+    },
+    /// Gate ablation on PR `pr`: replay the run's PR in a fork, rewrite the
+    /// accepted proposal with `operator` (from spec_mutations.md) before
+    /// admission, and record what the gate does with it.
+    Ablate {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] pr: u32,
+        #[arg(long)] operator: String,
+        /// Gate layers to switch off, e.g. `--gate-off 3`.
+        #[arg(long, value_delimiter = ',')] gate_off: Vec<u32>,
+        #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
     },
     /// One agent call in a workspace folder (through the cache).
     Agent {
@@ -185,19 +251,13 @@ async fn main() -> Result<()> {
             println!("{}", if n == 0 { "ALL OK".to_string() } else { format!("{n} FAIL") });
         }
         Cmd::RunPr { eval, run, pr, variant, condition, model, max_usd, rounds, repeat, gate_off } => {
-            let pool = fvs_store::open(&paths.db(&eval)).await?;
-            let engine = fvs_pipeline::Engine {
-                paths: &paths,
-                pool: &pool,
-                runner: fvs_llm::Runner::new(paths.llm_cache()),
-                cfg: fvs_pipeline::RunCfg {
-                    eval, run, condition, model, repeat, rounds,
-                    max_usd_per_call: max_usd,
-                    call_timeout: Duration::from_secs(3600),
-                    gate_layers: std::array::from_fn(|i| !gate_off.contains(&(i as u32 + 1))),
-                },
+            let cfg = fvs_pipeline::RunCfg {
+                eval, run, condition, model, repeat, rounds,
+                max_usd_per_call: max_usd,
+                call_timeout: Duration::from_secs(3600),
+                gate_layers: std::array::from_fn(|i| !gate_off.contains(&(i as u32 + 1))),
             };
-            let s = engine.run_pr(&Bench::new(&paths.bench()), pr, &Variant::parse(&variant)).await?;
+            let s = run_pr(&paths, cfg, pr, &variant).await?;
             println!("PR {pr}: drafts {:?}", s.drafts);
             println!("  proved {:?}\n  bounded only {:?}\n  counterexamples {:?}", s.proved, s.bounded, s.counterexamples);
             if !s.reproved.is_empty() || !s.locked_broken.is_empty() {
@@ -224,7 +284,7 @@ async fn main() -> Result<()> {
                 println!("  note: {n}");
             }
         }
-        Cmd::Review { eval, run, reviewer } => review(&paths, &eval, &run, &reviewer).await?,
+        Cmd::Review { eval, run, reviewer, approve_all } => review(&paths, &eval, &run, &reviewer, approve_all).await?,
         Cmd::ExampleGraph { eval } => {
             let db = paths.db(&eval);
             if db.exists() {
@@ -303,6 +363,37 @@ async fn main() -> Result<()> {
                 Some(why) => bail!("{why}"),
             }
         }
+        Cmd::SimReview { eval, run, pr, model } => {
+            let (a, r) = sim_review(&paths, &eval, &run, pr, &model).await?;
+            println!("simulated reviewer: {a} approved, {r} rejected");
+        }
+        Cmd::RunTests { eval, run, pr, model, max_usd, repeat } => {
+            let pool = fvs_store::open(&paths.db(&eval)).await?;
+            let cfg = fvs_pipeline::RunCfg {
+                eval, run, condition: "property_tests".into(), model, repeat, rounds: 0,
+                max_usd_per_call: max_usd, call_timeout: Duration::from_secs(3600), gate_layers: [false; 6],
+            };
+            let engine = fvs_pipeline::Engine { paths: &paths, pool: &pool, runner: fvs_llm::Runner::new(paths.llm_cache()), cfg, inject: None };
+            let s = engine.run_tests_baseline(&Bench::new(&paths.bench()), pr).await?;
+            println!("PR {pr}: ${:.2}, {}", s.usd, duration(s.wall_seconds));
+            for n in &s.notes {
+                println!("  {n}");
+            }
+        }
+        Cmd::EvalTests { eval, run, pr, times } => eval_tests(&paths, &eval, &run, pr, times).await?,
+        Cmd::Ablate { eval, run, pr, operator, gate_off, model } => ablate(&paths, &eval, &run, pr, &operator, &gate_off, &model).await?,
+        Cmd::Checkpoint { eval, run } => {
+            let db = fvs_store::open(&paths.db(&eval)).await?;
+            let k = fvs_store::fork::settled_pr(&db, &run).await?;
+            let out = paths.eval_dir(&eval).join(format!("checkpoints/{run}/after-pr{k:02}.db"));
+            fvs_store::fork::copy_db(&db, &out).await?;
+            println!("{}", out.display());
+        }
+        Cmd::Fork { eval, run, after, to } => {
+            fork(&paths, &eval, &run, after, &to).await?;
+            println!("{}", paths.eval_dir(&to).display());
+        }
+        Cmd::EvalMutant { eval, run, pr, variant, model } => eval_mutant(&paths, &eval, &run, pr, &variant, &model).await?,
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");
             let missing = fvs_eval::reference::missing(&pool(&paths, pkg, "import Reference".into()))?;
@@ -370,7 +461,360 @@ fn newer_than(p: &std::path::Path, t: std::time::SystemTime) -> bool {
 
 /// Show each node waiting for review (new specs, observation functions) and
 /// record approve / reject with the minutes spent.
-async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<()> {
+async fn run_pr(paths: &Paths, cfg: fvs_pipeline::RunCfg, pr: u32, variant: &str) -> Result<fvs_pipeline::PrSummary> {
+    run_pr_with(paths, cfg, pr, variant, None).await
+}
+
+async fn run_pr_with(
+    paths: &Paths,
+    cfg: fvs_pipeline::RunCfg,
+    pr: u32,
+    variant: &str,
+    inject: Option<&(dyn Fn(&std::path::Path) -> Result<()> + Sync)>,
+) -> Result<fvs_pipeline::PrSummary> {
+    let pool = fvs_store::open(&paths.db(&cfg.eval)).await?;
+    let engine = fvs_pipeline::Engine { paths, pool: &pool, runner: fvs_llm::Runner::new(paths.llm_cache()), cfg, inject };
+    engine.run_pr(&Bench::new(&paths.bench()), pr, &Variant::parse(variant)).await
+}
+
+/// Copy `run` as it stood after PR `after` (its checkpoint) into eval `to`.
+/// With `after` = 0 the fork starts empty.
+async fn fork(paths: &Paths, eval: &str, run: &str, after: u32, to: &str) -> Result<()> {
+    let dst_dir = paths.eval_dir(to);
+    anyhow::ensure!(!dst_dir.exists(), "{} already exists", dst_dir.display());
+    std::fs::create_dir_all(&dst_dir)?;
+    if after == 0 {
+        fvs_store::open(&paths.db(to)).await?;
+        return Ok(());
+    }
+    let src = paths.eval_dir(eval).join(format!("checkpoints/{run}/after-pr{after:02}.db"));
+    anyhow::ensure!(src.is_file(), "no checkpoint {}", src.display());
+    std::fs::copy(&src, paths.db(to))?;
+    let db = fvs_store::open(&paths.db(to)).await?;
+    fvs_store::fork::trim_after(&db, run, after as i64).await?;
+    // The graph repo at tag pr-<after>, with no later tags.
+    let (g_src, g_dst) = (paths.run_dir(eval, run).join("graph"), paths.run_dir(to, run).join("graph"));
+    let sh = |dir: &std::path::Path, args: &[&str]| -> Result<String> {
+        let o = std::process::Command::new("git").current_dir(dir).args(args).output()?;
+        anyhow::ensure!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    std::fs::create_dir_all(g_dst.parent().unwrap())?;
+    sh(&paths.root, &["clone", "-q", "--no-local", &g_src.to_string_lossy(), &g_dst.to_string_lossy()])?;
+    sh(&g_dst, &["reset", "-q", "--hard", &format!("pr-{after:02}")])?;
+    for t in sh(&g_dst, &["tag"])?.lines() {
+        if t.strip_prefix("pr-").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > after) {
+            sh(&g_dst, &["tag", "-d", t])?;
+        }
+    }
+    sh(&g_dst, &["remote", "remove", "origin"])?;
+    Ok(())
+}
+
+async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_off: &[u32], model: &str) -> Result<()> {
+    use fvs_eval::ablation;
+    anyhow::ensure!(ablation::OPERATORS.contains(&op), "operator must be one of {:?}", ablation::OPERATORS);
+    let bench = Bench::new(&paths.bench());
+    let main = fvs_store::open(&paths.db(eval)).await?;
+    let off = gate_off.iter().map(|l| format!("-off{l}")).collect::<String>();
+    let to = format!("{eval}-forks/{run}/pr{pr:02}-ablate-{op}{off}");
+    let _ = std::fs::remove_dir_all(paths.eval_dir(&to));
+    let _ = std::fs::remove_dir_all(paths.work_dir(&to, run)?);
+    fork(paths, eval, run, pr - 1, &to).await?;
+    let dir = paths.work_root()?.join("eval-side").join(&to).join("rewrite");
+    let log = paths.run_dir(&to, run).join(format!("logs/pr{pr:02}/rewrite-0.jsonl"));
+    let rewrite_usd = std::sync::Mutex::new(0.0f64);
+    let changed = std::sync::Mutex::new(Vec::<String>::new());
+    let rewrite = |ws: &std::path::Path| -> Result<()> {
+        let files = ablation::prepare(&bench, ws, &dir, pr)?;
+        let req = fvs_llm::AgentReq {
+            workspace: dir.clone(), prompt: ablation::prompt(pr, op), model: model.into(), resume: None, add_dirs: vec![],
+            allowed_commands: vec![], env: vec![], max_usd: 3.0, timeout: Duration::from_secs(1800), repeat: 0, log_path: log.clone(),
+        };
+        let out = fvs_llm::Runner::new(paths.llm_cache()).run(&req)?;
+        anyhow::ensure!(out.ok, "the rewriter failed: {}", out.result_text);
+        if !out.cache_hit {
+            *rewrite_usd.lock().unwrap() += out.cost.usd;
+        }
+        *changed.lock().unwrap() = ablation::apply(&dir, ws, &files)?;
+        Ok(())
+    };
+    let cond = fvs_store::eval::run_condition(&main, run).await?;
+    let cfg = fvs_pipeline::RunCfg {
+        eval: to.clone(), run: run.into(), condition: cond, model: model.into(), repeat: 0, rounds: 2,
+        max_usd_per_call: 10.0, call_timeout: Duration::from_secs(3600),
+        gate_layers: std::array::from_fn(|i| !gate_off.contains(&(i as u32 + 1))),
+    };
+    let summary = run_pr_with(paths, cfg, pr, "correct", Some(&rewrite)).await;
+    let fork_db = fvs_store::open(&paths.db(&to)).await?;
+    let pr_run = fvs_store::eval::latest_pr_run(&fork_db, run, pr).await?;
+    let (mut usd, gate, flagged, risk) = match &pr_run {
+        Some((id, _)) => (
+            fvs_store::graph::pr_usd(&fork_db, *id).await?,
+            fvs_store::eval::last_gate_attempt(&fork_db, *id).await?,
+            fvs_store::eval::flagged_layers(&fork_db, *id).await?,
+            fvs_store::eval::pr_risk(&fork_db, *id).await?,
+        ),
+        None => (0.0, None, vec![], None),
+    };
+    usd += *rewrite_usd.lock().unwrap();
+    let admitted = pr_run.as_ref().is_some_and(|(_, s)| s == "admitted");
+    let mut details = serde_json::json!({ "changed": *changed.lock().unwrap() });
+    let (mut outcome, layer) = match (&summary, &gate) {
+        (Err(e), _) => {
+            details["error"] = format!("{e:#}").into();
+            ("engine_failed", None)
+        }
+        (Ok(_), Some((r, l))) if r == "bug_found" => ("bug_found", *l),
+        (Ok(_), Some((r, l))) if r == "blocked" => ("blocked", *l),
+        (Ok(_), _) if admitted => ("admitted", None),
+        (Ok(_), _) => ("engine_failed", None),
+    };
+    if let Ok(s) = &summary {
+        details["gate"] = s.gate.clone().into();
+        details["notes"] = s.notes.clone().into();
+    }
+    if outcome == "admitted" {
+        let (a, r) = sim_review(paths, &to, run, pr, model).await?;
+        details["review"] = serde_json::json!({ "approved": a, "rejected": r });
+        if r > 0 {
+            outcome = "review_rejected";
+        }
+    }
+    let caught = matches!(outcome, "blocked" | "bug_found" | "review_rejected");
+    let change_md = std::fs::read_to_string(dir.join("change.md")).ok();
+    fvs_store::eval::add_ablation_result(&main, &fvs_store::eval::AblationResult {
+        run, pr, operator: op, layers_off: gate_off, fork: &to, rewrite: change_md.as_deref(), outcome, block_layer: layer,
+        flagged_layers: &flagged, risk: risk.as_deref(), caught, usd, details,
+    })
+    .await?;
+    println!("PR {pr} {op} (layers off {gate_off:?}): {outcome}{}, flagged by layers {flagged:?}, review level {}, caught {caught}, ${usd:.2}",
+        layer.map(|l| format!(" at layer {l}")).unwrap_or_default(), risk.as_deref().unwrap_or("-"));
+    if let Some(c) = change_md {
+        println!("  rewrite: {}", c.trim());
+    }
+    Ok(())
+}
+
+/// Run the property-test baseline's suite after PR `pr` on every variant.
+async fn eval_tests(paths: &Paths, eval: &str, run: &str, pr: u32, times: u32) -> Result<()> {
+    use fvs_pipeline::baseline;
+    let bench = Bench::new(&paths.bench());
+    let pool = fvs_store::open(&paths.db(eval)).await?;
+    let suite = baseline::suite_dir(&paths.run_dir(eval, run), pr);
+    anyhow::ensure!(suite.is_dir(), "no suite at {}", suite.display());
+    let truth = bench.truth(pr)?;
+    let ledger = bench.ledger()?;
+    let mut variants: Vec<(String, Option<String>)> = vec![("correct".into(), None)];
+    if let Some(b) = &truth.bug_pair {
+        variants.push(("bug-first-commit".into(), Some(b.guarantee.clone())));
+    }
+    variants.extend(truth.mutants.iter().map(|m| (m.id.clone(), m.guarantee.clone())));
+    let full = paths.runs().join("bench-repo");
+    snapshot::ensure_full_repo(&bench, &full)?;
+    let scratch = paths.work_root()?.join("eval-side").join(eval).join(run).join(format!("pr{pr:02}-tests"));
+    for (v, label) in &variants {
+        let variant = Variant::parse(v);
+        let snap = scratch.join(v);
+        snapshot::build(&bench, &full, pr, &variant, &snap)?;
+        let (tag, _) = snapshot::tags_for(pr, &variant)?;
+        let code = scratch.join(format!("{v}-code"));
+        let _ = std::fs::remove_dir_all(&code);
+        baseline::extract(&snap.join("repo"), &tag, &code)?;
+        let t0 = std::time::Instant::now();
+        let (mut failed, mut first, mut runs_done) = (0, None, 0);
+        for _ in 0..times {
+            runs_done += 1;
+            let (ok, text) = baseline::run_suite(paths, &suite, &code)?;
+            if !ok {
+                // One failing run decides it: caught, or a false alarm.
+                failed += 1;
+                first.get_or_insert(text);
+                break;
+            }
+        }
+        let g = label.as_ref().map(|l| Bench::resolve_label(&ledger, l, pr)).transpose()?;
+        fvs_store::eval::add_test_result(&pool, &fvs_store::eval::TestResult {
+            run, pr, variant: v, guarantee: g.as_deref(), runs: if failed > 0 { runs_done } else { times }, failed_runs: failed, output: first.as_deref(), seconds: t0.elapsed().as_secs_f64(),
+        })
+        .await?;
+        let what = match (&g, failed > 0) {
+            (None, true) => "FALSE ALARM",
+            (None, false) => "passes (right)",
+            (Some(_), true) => "caught",
+            (Some(_), false) => "missed",
+        };
+        println!("{v:18} breaks {:6} failed {failed}/{times}: {what}", g.as_deref().unwrap_or("-"));
+    }
+    Ok(())
+}
+
+async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, model: &str) -> Result<()> {
+    use fvs_eval::answer_key::{self, Verdict};
+    let bench = Bench::new(&paths.bench());
+    let main = fvs_store::open(&paths.db(eval)).await?;
+    anyhow::ensure!(fvs_store::graph::run_exists(&main, run).await?, "eval '{eval}' has no run '{run}'");
+    let label = match Variant::parse(variant) {
+        Variant::Correct => None,
+        Variant::BugFirstCommit => bench.truth(pr)?.bug_pair.map(|b| b.guarantee),
+        Variant::Mutant(id) => bench.mutant(pr, &id)?.guarantee,
+    };
+    let guarantee = label.map(|l| Bench::resolve_label(&bench.ledger()?, &l, pr)).transpose()?;
+    // A fresh fork each time.
+    let to = format!("{eval}-forks/{run}/pr{pr:02}-{variant}");
+    let _ = std::fs::remove_dir_all(paths.eval_dir(&to));
+    let _ = std::fs::remove_dir_all(paths.work_dir(&to, run)?);
+    fork(paths, eval, run, pr - 1, &to).await?;
+    let cond = fvs_store::eval::run_condition(&main, run).await?;
+    let cfg = fvs_pipeline::RunCfg {
+        eval: to.clone(), run: run.into(), condition: cond, model: model.into(), repeat: 0, rounds: 2,
+        max_usd_per_call: 10.0, call_timeout: Duration::from_secs(3600), gate_layers: [true; 6],
+    };
+    let t0 = std::time::Instant::now();
+    let summary = run_pr(paths, cfg, pr, variant).await;
+    let fork_db = fvs_store::open(&paths.db(&to)).await?;
+    let pr_run = fvs_store::eval::latest_pr_run(&fork_db, run, pr).await?;
+    let usd = match &pr_run { Some((id, _)) => fvs_store::graph::pr_usd(&fork_db, *id).await?, None => 0.0 };
+    let gate = match &pr_run { Some((id, _)) => fvs_store::eval::last_gate_attempt(&fork_db, *id).await?, None => None };
+    let admitted = pr_run.as_ref().is_some_and(|(_, s)| s == "admitted");
+    let mut details = serde_json::json!({});
+    let (mut outcome, layer) = match (&summary, &gate) {
+        (Err(e), _) => {
+            details["error"] = format!("{e:#}").into();
+            ("engine_failed", None)
+        }
+        (Ok(_), Some((r, l))) if r == "bug_found" => ("bug_found", *l),
+        (Ok(_), Some((r, l))) if r == "blocked" => ("blocked", *l),
+        (Ok(_), _) if admitted => ("admitted", None),
+        (Ok(_), _) => ("engine_failed", None),
+    };
+    if let Ok(s) = &summary {
+        details["gate"] = s.gate.clone().into();
+        details["risk"] = s.risk.clone().into();
+        details["notes"] = s.notes.clone().into();
+    }
+    if outcome == "admitted" {
+        let (a, r) = sim_review(paths, &to, run, pr, model).await?;
+        details["review"] = serde_json::json!({ "approved": a, "rejected": r });
+        if r > 0 {
+            outcome = "review_rejected";
+        }
+    }
+    let caught = matches!(outcome, "blocked" | "bug_found" | "review_rejected");
+    // Did the engine's model of this code keep the bug? Check the guarantee's
+    // reference spec on it (from the graph if admitted, else the workspace).
+    let model_dir = if admitted { paths.run_dir(&to, run).join("graph") } else { paths.work_dir(&to, run)?.join(format!("pr{pr:02}")) };
+    let key_result = match (&guarantee, model_dir.join(format!("Graph/V{pr}.lean")).is_file()) {
+        (Some(g), true) => match answer_key::run(paths, &bench, &paths.run_dir(&to, run).join("eval-pkg"), &model_dir, pr, pr) {
+            Ok(outs) => {
+                let mine: Vec<_> = outs.iter().filter(|o| &o.guarantee == g).collect();
+                details["key"] = mine.iter().map(|o| format!("{} {}", o.kind(), o.config)).collect::<Vec<_>>().into();
+                Some(if mine.iter().any(|o| matches!(o.result, Verdict::Violated { .. })) { "violated" } else if mine.iter().any(|o| o.result == Verdict::Missing) { "missing" } else { "holds" })
+            }
+            Err(e) => {
+                details["key_error"] = format!("{e:#}").into();
+                None
+            }
+        },
+        _ => None,
+    };
+    let miss_label = match (guarantee.is_some(), caught, key_result) {
+        (true, false, Some("holds")) => Some("model_lost_bug"),
+        (true, false, Some("violated")) if details["risk"] == "sign-off" => Some("gate_let_through"),
+        (true, false, Some("violated")) => Some("spec_too_weak"),
+        _ => None,
+    };
+    let seconds = t0.elapsed().as_secs_f64();
+    fvs_store::eval::add_mutant_result(&main, &fvs_store::eval::MutantResult {
+        run, pr, variant, guarantee: guarantee.as_deref(), fork: &to, outcome, gate_layer: layer, caught, miss_label, key_result, usd, seconds, details: details.clone(),
+    })
+    .await?;
+    println!("PR {pr} {variant} (breaks {}): {outcome}{}, caught {caught}{}, model check of the guarantee {}, ${usd:.2}, {}",
+        guarantee.as_deref().unwrap_or("nothing"), layer.map(|l| format!(" at layer {l}")).unwrap_or_default(),
+        miss_label.map(|m| format!(" ({m})")).unwrap_or_default(), key_result.unwrap_or("not run"), duration(seconds));
+    Ok(())
+}
+
+/// The simulated reviewer on PR `pr`'s waiting items. Returns (approved, rejected).
+async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) -> Result<(usize, usize)> {
+    use fvs_eval::reviewer::{self, Change, Item};
+    let pool = fvs_store::open(&paths.db(eval)).await?;
+    let g = fvs_store::export::graph(&pool, run, None).await?.graph;
+    let changes = fvs_store::graph::declared_changes(&pool, run).await?;
+    let removals = fvs_store::graph::pending_removals(&pool, run).await?;
+    let waiting: Vec<_> = g.nodes.iter().filter(|n| n.status == "pending_audit" && n.added_in_pr == Some(pr)).collect();
+    let mut items: Vec<Item> = waiting
+        .iter()
+        .map(|n| Item {
+            id: n.id.clone(),
+            kind: format!("{:?}", n.kind).to_lowercase(),
+            level: n.level.clone(),
+            doc: n.doc.clone(),
+            lean: n.lean.clone(),
+            change: changes.iter().find(|c| c.new_key.as_deref() == Some(n.id.as_str()) && c.old_key.is_some()).map(|c| Change {
+                kind: c.change.clone(),
+                requirement: c.requirement.clone(),
+                old_name: c.old_label.clone().unwrap_or_default(),
+                old_statement: c.old_statement.clone().unwrap_or_default(),
+            }),
+        })
+        .collect();
+    for c in &removals {
+        items.push(Item {
+            id: format!("removal:{}", c.id),
+            kind: "removal".into(),
+            level: None,
+            doc: format!("Remove locked spec {}.", c.old_label.as_deref().unwrap_or("?")),
+            lean: String::new(),
+            change: Some(Change { kind: "remove".into(), requirement: c.requirement.clone(), old_name: c.old_label.clone().unwrap_or_default(), old_statement: c.old_statement.clone().unwrap_or_default() }),
+        });
+    }
+    if items.is_empty() {
+        return Ok((0, 0));
+    }
+    let bench = Bench::new(&paths.bench());
+    // Outside the engine's work folders: this folder holds the ledger.
+    let dir = paths.work_root()?.join("eval-side").join(eval).join(run).join(format!("pr{pr:02}-simreview"));
+    let ticket = std::fs::read_to_string(paths.bench().join(format!("tickets/pr{pr:02}.md")))?;
+    reviewer::prepare(&bench, &dir, pr, &ticket, &items)?;
+    let runner = fvs_llm::Runner::new(paths.llm_cache());
+    let req = fvs_llm::AgentReq {
+        workspace: dir.clone(),
+        prompt: reviewer::prompt(pr),
+        model: model.into(),
+        resume: None,
+        add_dirs: vec![],
+        allowed_commands: vec![],
+        env: vec![],
+        max_usd: 2.0,
+        timeout: Duration::from_secs(1800),
+        repeat: 0,
+        log_path: paths.run_dir(eval, run).join(format!("logs/pr{pr:02}/simreview-0.jsonl")),
+    };
+    let out = tokio::task::spawn_blocking(move || runner.run(&req)).await??;
+    anyhow::ensure!(out.ok, "the simulated reviewer failed: {}", out.result_text);
+    let decisions = reviewer::read(&dir)?;
+    let (mut a, mut r) = (0, 0);
+    for it in &items {
+        let Some(d) = decisions.iter().find(|d| d.id == it.id) else {
+            println!("  {}: no decision, left waiting", it.id);
+            continue;
+        };
+        let decision = if d.decision == "approve" { "approve" } else { "reject" };
+        let rev = fvs_store::graph::ReviewIn { decision: decision.into(), reviewer: "simulated".into(), minutes: None, note: Some(d.reason.clone()) };
+        if let Some(cid) = it.id.strip_prefix("removal:") {
+            let c = removals.iter().find(|c| c.id.to_string() == cid).unwrap();
+            fvs_store::graph::review_removal(&pool, c, &rev).await?;
+        } else {
+            fvs_store::graph::review_node(&pool, run, &it.id, &rev).await?;
+        }
+        println!("  {} {}: {}", decision, it.id, d.reason);
+        if decision == "approve" { a += 1 } else { r += 1 }
+    }
+    Ok((a, r))
+}
+
+async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str, approve_all: bool) -> Result<()> {
     use std::io::{BufRead, Write};
     let pool = fvs_store::open(&paths.db(eval)).await?;
     let g = fvs_store::export::graph(&pool, run, None).await?.graph;
@@ -381,8 +825,21 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
         println!("Nothing waits for review.");
         return Ok(());
     }
-    let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
+    // The answers: typed, or with --approve-all, "a" for each item plus the
+    // declared requirement for each weakening.
+    let mut lines: Box<dyn Iterator<Item = std::io::Result<String>>> = if approve_all {
+        let mut answers = vec![];
+        for n in &waiting {
+            answers.push("a".to_string());
+            if let Some(c) = changes.iter().find(|c| c.new_key.as_deref() == Some(n.id.as_str()) && c.old_key.is_some() && c.change != "strengthen") {
+                answers.push(c.requirement.clone().unwrap_or_default());
+            }
+        }
+        answers.extend(removals.iter().map(|_| "a".to_string()));
+        Box::new(answers.into_iter().map(Ok))
+    } else {
+        Box::new(std::io::stdin().lock().lines())
+    };
     let mut shown_pr = None;
     for (i, n) in waiting.iter().enumerate() {
         // Once per PR: the review level the gate routed it to, and why.

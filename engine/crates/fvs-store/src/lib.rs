@@ -5,6 +5,7 @@ pub mod eval;
 pub mod events;
 pub mod example;
 pub mod export;
+pub mod fork;
 pub mod graph;
 
 use anyhow::{Context, Result};

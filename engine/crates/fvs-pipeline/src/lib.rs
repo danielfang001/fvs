@@ -15,6 +15,7 @@
 //! 6. Admit: nodes, edges, proof records, gate attempt, review summary; commit
 //!    and tag the graph repo.
 
+pub mod baseline;
 pub mod check;
 pub mod gate;
 pub mod intent;
@@ -209,6 +210,9 @@ pub struct Engine<'a> {
     pub pool: &'a Pool,
     pub cfg: RunCfg,
     pub runner: Runner,
+    /// Eval harness only (gate ablation): called with the workspace after the
+    /// agent stages and before admission, to rewrite the proposal there.
+    pub inject: Option<&'a (dyn Fn(&Path) -> Result<()> + Sync)>,
 }
 
 impl Engine<'_> {
@@ -513,6 +517,13 @@ impl Engine<'_> {
                     }
                 }
             }
+        }
+        if let Some(rewrite) = self.inject {
+            rewrite(&ws.dir)?;
+            // Everything after this sees the proposal as rewritten.
+            let wpkg = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked };
+            specs.report = self.check(&wpkg, Kind::Specs, pr_run_id, "specs", specs.next_round, None, &mut summary).await?;
+            summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
         }
         let drafts = parse_drafts(&specs.report)?;
         let pr_kind = if pr == 1 { "initial".to_string() } else { specs.report.iter().find_map(|l| l.strip_prefix("info kind ")).unwrap_or("feature").to_string() };

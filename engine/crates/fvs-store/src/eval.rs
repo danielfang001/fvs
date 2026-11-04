@@ -89,3 +89,108 @@ mod tests {
         assert!(answer_key_blocker(&pool, "r", 1, "v3").await.unwrap().unwrap().contains("G3 missing"));
     }
 }
+
+/// One scored mutant run (see `migrations/0007_mutant_results.sql`).
+pub struct MutantResult<'a> {
+    pub run: &'a str,
+    pub pr: u32,
+    pub variant: &'a str,
+    pub guarantee: Option<&'a str>,
+    pub fork: &'a str,
+    pub outcome: &'a str,
+    pub gate_layer: Option<i64>,
+    pub caught: bool,
+    pub miss_label: Option<&'a str>,
+    pub key_result: Option<&'a str>,
+    pub usd: f64,
+    pub seconds: f64,
+    pub details: serde_json::Value,
+}
+
+pub async fn add_mutant_result(pool: &Pool, r: &MutantResult<'_>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO mutant_results (run_id, pr, variant, guarantee, fork, outcome, gate_layer, caught, miss_label, key_result, usd, seconds, details)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(r.run).bind(r.pr).bind(r.variant).bind(r.guarantee).bind(r.fork).bind(r.outcome).bind(r.gate_layer)
+    .bind(r.caught).bind(r.miss_label).bind(r.key_result).bind(r.usd).bind(r.seconds).bind(r.details.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The gate's last attempt on a PR run: (result, layer).
+pub async fn last_gate_attempt(pool: &Pool, pr_run_id: i64) -> Result<Option<(String, Option<i64>)>> {
+    Ok(sqlx::query_as("SELECT result, layer_number FROM gate_attempts WHERE pr_run_id = ? ORDER BY attempt DESC LIMIT 1")
+        .bind(pr_run_id).fetch_optional(pool).await?)
+}
+
+/// The condition a run was started with (`full`, ...).
+pub async fn run_condition(pool: &Pool, run: &str) -> Result<String> {
+    Ok(sqlx::query_scalar("SELECT condition FROM runs WHERE id = ?").bind(run).fetch_one(pool).await?)
+}
+
+/// The latest PR run of `run` for PR `pr`: (id, status).
+pub async fn latest_pr_run(pool: &Pool, run: &str, pr: u32) -> Result<Option<(i64, String)>> {
+    Ok(sqlx::query_as("SELECT id, status FROM pr_runs WHERE run_id = ? AND pr = ? ORDER BY id DESC LIMIT 1").bind(run).bind(pr).fetch_optional(pool).await?)
+}
+
+pub struct TestResult<'a> {
+    pub run: &'a str,
+    pub pr: u32,
+    pub variant: &'a str,
+    pub guarantee: Option<&'a str>,
+    pub runs: u32,
+    pub failed_runs: u32,
+    pub output: Option<&'a str>,
+    pub seconds: f64,
+}
+
+pub async fn add_test_result(pool: &Pool, r: &TestResult<'_>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO test_results (run_id, pr, variant, guarantee, runs, failed_runs, caught, output, seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(r.run).bind(r.pr).bind(r.variant).bind(r.guarantee).bind(r.runs).bind(r.failed_runs).bind(r.failed_runs > 0).bind(r.output).bind(r.seconds)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub struct AblationResult<'a> {
+    pub run: &'a str,
+    pub pr: u32,
+    pub operator: &'a str,
+    pub layers_off: &'a [u32],
+    pub fork: &'a str,
+    pub rewrite: Option<&'a str>,
+    pub outcome: &'a str,
+    pub block_layer: Option<i64>,
+    pub flagged_layers: &'a [i64],
+    pub risk: Option<&'a str>,
+    pub caught: bool,
+    pub usd: f64,
+    pub details: serde_json::Value,
+}
+
+pub async fn add_ablation_result(pool: &Pool, r: &AblationResult<'_>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO ablation_results (run_id, pr, operator, layers_off, fork, rewrite, outcome, block_layer, flagged_layers, risk, caught, usd, details)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(r.run).bind(r.pr).bind(r.operator).bind(serde_json::to_string(r.layers_off)?).bind(r.fork).bind(r.rewrite).bind(r.outcome)
+    .bind(r.block_layer).bind(serde_json::to_string(r.flagged_layers)?).bind(r.risk).bind(r.caught).bind(r.usd).bind(r.details.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Gate layers that flagged or rejected on a PR run.
+pub async fn flagged_layers(pool: &Pool, pr_run_id: i64) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar("SELECT DISTINCT layer FROM gate_log WHERE pr_run_id = ? AND verdict IN ('flag', 'reject') ORDER BY layer")
+        .bind(pr_run_id).fetch_all(pool).await?)
+}
+
+/// The review level a PR run was routed to.
+pub async fn pr_risk(pool: &Pool, pr_run_id: i64) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT risk FROM pr_runs WHERE id = ?").bind(pr_run_id).fetch_one(pool).await?)
+}

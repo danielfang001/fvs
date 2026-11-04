@@ -622,7 +622,7 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
     let layer = if outcome == "blocked" && !fails.is_empty() { Some(0) } else { layer };
     details["admission_fails"] = fails.into();
     details["own_checks_after_rewrite"] = own_fails.lock().unwrap().clone().into();
-    details["protocol"] = 2.into();
+    details["protocol"] = 3.into();
     if let Ok(s) = &summary {
         details["gate"] = s.gate.clone().into();
         details["notes"] = s.notes.clone().into();

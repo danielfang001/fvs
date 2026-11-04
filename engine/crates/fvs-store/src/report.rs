@@ -203,7 +203,7 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
     writeln!(md, "\n## 3. Gate ablation\n")?;
     let rows: Vec<(String, i64, String, String, String, Option<i64>, String, Option<String>, bool)> = sqlx::query_as(
         "SELECT run_id, pr, operator, layers_off, outcome, block_layer, COALESCE(flagged_layers, '[]'), risk, caught FROM ablation_results
-         WHERE id IN (SELECT MAX(id) FROM ablation_results WHERE json_extract(details, '$.protocol') = 2 GROUP BY run_id, pr, operator, layers_off) ORDER BY operator, layers_off, pr",
+         WHERE id IN (SELECT MAX(id) FROM ablation_results WHERE json_extract(details, '$.protocol') = 3 GROUP BY run_id, pr, operator, layers_off) ORDER BY operator, layers_off, pr",
     )
     .fetch_all(pool)
     .await?;

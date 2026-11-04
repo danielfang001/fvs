@@ -11,3 +11,4 @@ lean/.lake/
 target/
 .gstack/
 target-dev/
+target-agent/

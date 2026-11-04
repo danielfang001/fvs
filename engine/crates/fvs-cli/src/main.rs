@@ -424,8 +424,10 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
             let req = c.requirement.clone().unwrap_or_default();
             print!("  sign off on the weakening: type the requirement that justifies it ({req}) ");
             std::io::stdout().flush()?;
-            if lines.next().transpose()?.unwrap_or_default().trim() != req {
-                println!("  not signed off; skipped");
+            let norm = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+            let typed = lines.next().transpose()?.unwrap_or_default();
+            if norm(&typed) != norm(&req) {
+                println!("  you typed {:?}, not {req}: not signed off, so it stays waiting for review", typed.trim());
                 decision = "skip";
             }
         }

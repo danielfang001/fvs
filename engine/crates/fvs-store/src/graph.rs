@@ -558,6 +558,63 @@ pub async fn add_finding(pool: &Pool, run_id: &str, pr_run_id: i64, spec: &str, 
     Ok(())
 }
 
+/// A finding with no node: a draft the PR never admitted (the code has a bug).
+pub async fn add_finding_text(pool: &Pool, pr_run_id: i64, trace: &str) -> Result<()> {
+    sqlx::query("INSERT INTO findings (pr_run_id, kind, spec_id, trace) VALUES (?, 'undecided', NULL, ?)")
+        .bind(pr_run_id).bind(trace).execute(pool).await?;
+    Ok(())
+}
+
+/// The review level and the gate's reason for the admitted run of a PR.
+pub async fn pr_gate(pool: &Pool, run_id: &str, pr: u32) -> Result<Option<(Option<String>, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT p.risk, g.reason FROM pr_runs p JOIN gate_attempts g ON g.pr_run_id = p.id
+         WHERE p.run_id = ? AND p.pr = ? AND p.status = 'admitted' ORDER BY g.attempt DESC LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(pr)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn set_pr_risk(pool: &Pool, pr_run_id: i64, risk: &str) -> Result<()> {
+    sqlx::query("UPDATE pr_runs SET risk = ? WHERE id = ?").bind(risk).bind(pr_run_id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn pr_risk(pool: &Pool, pr_run_id: i64) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT risk FROM pr_runs WHERE id = ?").bind(pr_run_id).fetch_one(pool).await?)
+}
+
+/// Keys of every node that depends on `key`, directly or through others (gate layer 5).
+pub async fn dependents(pool: &Pool, run_id: &str, key: &str) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "WITH RECURSIVE down(id) AS (
+           SELECT e.dst FROM edges e JOIN nodes n ON n.id = e.src WHERE n.run_id = ?1 AND n.key = ?2
+           UNION SELECT e.dst FROM edges e JOIN down d ON e.src = d.id)
+         SELECT n.key FROM nodes n JOIN down d ON n.id = d.id ORDER BY n.key",
+    )
+    .bind(run_id)
+    .bind(key)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// Append checks to a node (e.g. the gate's back-translation of a spec).
+pub async fn add_node_checks(pool: &Pool, run_id: &str, key: &str, extra: &[Check]) -> Result<()> {
+    let (checks,): (String,) = sqlx::query_as("SELECT checks FROM nodes WHERE run_id = ? AND key = ?").bind(run_id).bind(key).fetch_one(pool).await?;
+    let mut all: Vec<Check> = serde_json::from_str(&checks)?;
+    all.extend(extra.iter().cloned());
+    sqlx::query("UPDATE nodes SET checks = ? WHERE run_id = ? AND key = ?")
+        .bind(serde_json::to_string(&all)?)
+        .bind(run_id)
+        .bind(key)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LlmCall {
     pub stage: String,

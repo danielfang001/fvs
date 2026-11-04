@@ -16,12 +16,16 @@ pub const IMPORTS: &[&str] = &["Fvs", "Toolq", "Graph"];
 /// Bounded checks while drafting: depth and budget (run prefixes) per config.
 pub const DEPTH: u32 = 14;
 pub const BUDGET: u64 = 300_000;
+/// Mutant runs stop at the first spec that rejects the mutant, so the budget per search is smaller.
+pub const MUTANT_BUDGET: u64 = 100_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Model,
     /// Gate layer 1: re-prove every locked spec on this PR's model.
     Reprove,
+    /// Gate layer 4: plausible bugs in this PR's model, which some spec must reject.
+    Mutants,
     Specs,
     Proofs,
 }
@@ -56,6 +60,7 @@ impl Kind {
         match self {
             Kind::Model => "model",
             Kind::Reprove => "reprove",
+            Kind::Mutants => "mutants",
             Kind::Specs => "specs",
             Kind::Proofs => "proofs",
         }
@@ -64,9 +69,10 @@ impl Kind {
         Ok(match s {
             "model" => Kind::Model,
             "reprove" => Kind::Reprove,
+            "mutants" => Kind::Mutants,
             "specs" => Kind::Specs,
             "proofs" => Kind::Proofs,
-            _ => bail!("check kind must be model, reprove, specs or proofs"),
+            _ => bail!("check kind must be model, reprove, mutants, specs or proofs"),
         })
     }
 }
@@ -98,6 +104,9 @@ impl Pkg<'_> {
     }
     pub fn proofs_file(&self) -> PathBuf {
         self.dir.join(format!("Graph/Proofs/{}.lean", self.prk()))
+    }
+    pub fn mutants_file(&self) -> PathBuf {
+        self.dir.join(format!("Graph/Mutants/{}.lean", self.prk()))
     }
     fn module(p: &Path, dir: &Path) -> String {
         p.strip_prefix(dir).unwrap().with_extension("").to_string_lossy().replace('/', ".")
@@ -175,6 +184,7 @@ pub fn run(pkg: &Pkg, kind: Kind) -> Result<Vec<String>> {
     match kind {
         Kind::Model => check_model(pkg, &mut out)?,
         Kind::Reprove => check_reprove(pkg, &mut out)?,
+        Kind::Mutants => check_mutants(pkg, &mut out)?,
         Kind::Specs => check_specs(pkg, &mut out)?,
         Kind::Proofs => check_proofs(pkg, &mut out)?,
     }
@@ -266,13 +276,21 @@ fn check_specs(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     } else {
         String::new()
     };
+    let mutants = pkg.mutants_file().is_file();
     let src = format!(
         r#"import Graph.Examples.{k}
+import Toolq.WF
 open Fvs Toolq
 #eval IO.println ("drafts " ++ jsonList (Graph.{k}.drafts.map Draft.json))
 {later}#eval do
   for l in checkExamples Graph.{v}.model Graph.{k}.drafts Graph.{k}.examples do
     IO.println ("example " ++ l)
+#eval Graph.{k}.drafts.forM fun (d : Draft Toolq.Event) => do
+  let bad := Graph.{k}.examples.filter fun (ex : Example Graph.{v}.model) => ex.spec == d.name && !ex.good
+  let wf := bad.filter fun (ex : Example Graph.{v}.model) => match ex.run with
+    | .model c steps => ((Graph.{v}.model.outcome c steps).map fun (p : List Toolq.Event × Bool) => decide (WF p.1)).getD false
+    | .trace evs _ => decide (WF evs)
+  IO.println s!"wfbad {{d.name}} {{wf.length}} of {{bad.length}}"
 #eval Graph.{k}.drafts.forM fun (d : Draft Toolq.Event) =>
   Graph.{v}.configs.forM fun (c : Graph.{v}.Config) => do
     let r := Graph.{v}.model.boundedWithin d.spec c {DEPTH} {BUDGET}
@@ -309,6 +327,15 @@ open Fvs Toolq
                 }
             }
             out.push(format!("info removals {x}"));
+        } else if let Some(r) = line.strip_prefix("wfbad ") {
+            let (name, counts) = r.split_once(' ').unwrap_or((r, ""));
+            if counts.starts_with("0 of") {
+                out.push(format!(
+                    "FAIL {name}: no bad example is a well-formed trace (ref/Toolq/WF.lean). A spec that only rejects traces no run can produce promises nothing; add a well-formed run it rejects."
+                ));
+            } else {
+                out.push(format!("ok {name}: {counts} bad examples are well-formed"));
+            }
         } else if let Some(r) = line.strip_prefix("example ") {
             out.push(if r.starts_with("ok") { format!("ok example {}", &r[3..]) } else { r.to_string() });
         } else if let Some(r) = line.strip_prefix("bounded ") {
@@ -319,6 +346,122 @@ open Fvs Toolq
                     "FAIL the model breaks this draft on a bounded run: {r}. Either the code has a bug (keep the spec, say so) or the spec is too strong."
                 ));
             }
+        }
+    }
+    if mutants {
+        // A spec can only reject a mutant if it holds on the model: leave out drafts the
+        // model breaks, and locked specs this PR replaces or removes.
+        let mut skip: Vec<String> = out.iter().filter_map(|l| l.strip_prefix("FAIL the model breaks this draft on a bounded run: ")?.split(" |").next().map(str::to_string)).collect();
+        for l in out.iter() {
+            if let Some(d) = l.strip_prefix("info drafts ") {
+                let ds: Vec<serde_json::Value> = serde_json::from_str(d).unwrap_or_default();
+                skip.extend(ds.iter().filter_map(|x| x["replaces"].as_str().map(str::to_string)));
+            } else if let Some(x) = l.strip_prefix("info removals ") {
+                let rs: Vec<serde_json::Value> = serde_json::from_str(x).unwrap_or_default();
+                skip.extend(rs.iter().filter_map(|r| r["spec"].as_str().map(str::to_string)));
+            }
+        }
+        mutant_runs(pkg, &skip, out)?;
+    }
+    Ok(())
+}
+
+/// The mutants file builds, has 2 or 3 mutants with distinct names, and each
+/// mutant still emits well-formed events (a bug in behavior, not in the event
+/// bookkeeping). Which specs reject them is checked later, with the drafts.
+fn check_mutants(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
+    let f = pkg.mutants_file();
+    if !(need(&pkg.model_file(), out) & need(&f, out)) {
+        return Ok(());
+    }
+    let errs = pkg.build(&Pkg::module(&f, pkg.dir))?;
+    if !errs.is_empty() {
+        out.extend(errs);
+        return Ok(());
+    }
+    let (v, k) = (pkg.v(), pkg.prk());
+    let src = format!(
+        r#"import Graph.Mutants.{k}
+import Toolq.WF
+open Fvs Toolq
+#eval IO.println ("mutants " ++ jsonList (Graph.{k}.mutants.map Mutant.json))
+#eval Graph.{k}.mutants.forM fun (m : Mutant Graph.{v}.model) =>
+  Graph.{v}.configs.forM fun (c : Graph.{v}.Config) => do
+    let r := m.model.boundedWithin (Spec.ofPred WF) c {DEPTH} {MUTANT_BUDGET}
+    IO.println s!"wf {{m.name}} | {{@reprStr Graph.{v}.Config _ c}} | broken {{r.counterexample.isSome}}"
+"#
+    );
+    let (ok, text) = pkg.eval("CheckMutants", &src, Duration::from_secs(1800))?;
+    if !ok {
+        out.push(format!("FAIL could not evaluate Graph.{k}.mutants:\n{}", tail(&text, 30)));
+        return Ok(());
+    }
+    for line in text.lines() {
+        if let Some(j) = line.strip_prefix("mutants ") {
+            let ms: Vec<serde_json::Value> = serde_json::from_str(j).unwrap_or_default();
+            let mut names: Vec<&str> = ms.iter().filter_map(|m| m["name"].as_str()).collect();
+            if !(2..=3).contains(&ms.len()) {
+                out.push(format!("FAIL write 2 or 3 mutants, not {}", ms.len()));
+            }
+            names.sort();
+            names.dedup();
+            if names.len() != ms.len() {
+                out.push("FAIL mutant names must be distinct".into());
+            }
+            out.push(format!("info mutants {j}"));
+        } else if let Some(r) = line.strip_prefix("wf ") {
+            if r.ends_with("broken true") {
+                out.push(format!("FAIL a run of this mutant breaks WF; change what the code does, not the events: {r}"));
+            } else {
+                out.push(format!("ok mutant keeps WF on bounded runs: {r}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Gate layer 4: bounded-check each mutant against this PR's drafts, then the
+/// locked specs, stopping at the first spec that rejects it.
+fn mutant_runs(pkg: &Pkg, skip: &[String], out: &mut Vec<String>) -> Result<()> {
+    // Build it here: in the graph repo no mutants check ran first.
+    let errs = pkg.build(&Pkg::module(&pkg.mutants_file(), pkg.dir))?;
+    if !errs.is_empty() {
+        out.extend(errs);
+        return Ok(());
+    }
+    let (v, k) = (pkg.v(), pkg.prk());
+    let mut src = format!("import Graph.Mutants.{k}\nimport Graph.Specs.{k}\n");
+    for p in locked_prs(pkg.locked) {
+        src.push_str(&format!("import Graph.Specs.PR{p:02}\n"));
+    }
+    let skipped = serde_json::to_string(skip)?.replace(',', ", ");
+    let mut specs = vec![format!("(Graph.{k}.drafts.filter (fun (d : Draft Toolq.Event) => !({skipped} : List String).contains d.name)).map (fun (d : Draft Toolq.Event) => (d.name, d.spec))")];
+    specs.extend(pkg.locked.iter().filter(|l| !skip.contains(&l.name)).map(|l| format!("[(({:?} : String), ({} : Spec Toolq.Event))]", l.name, l.term())));
+    src.push_str(&format!(
+        r#"open Fvs Toolq
+def specsToTry : List (String × Spec Toolq.Event) := {list}
+#eval Graph.{k}.mutants.forM fun (m : Mutant Graph.{v}.model) => do
+  let hit := specsToTry.findSome? fun (p : String × Spec Toolq.Event) =>
+    Graph.{v}.configs.findSome? fun (c : Graph.{v}.Config) =>
+      ((m.model.boundedWithin p.2 c {DEPTH} {MUTANT_BUDGET}).counterexample.map fun _ => (p.1, @reprStr Graph.{v}.Config _ c))
+  match hit with
+  | some (name, c) => IO.println s!"mutant {{m.name}} | rejected by {{name}} | {{c}}"
+  | none => IO.println s!"mutant {{m.name}} | survives | {{m.note}}"
+"#,
+        list = specs.join(" ++ "),
+    ));
+    let (ok, text) = pkg.eval("CheckMutantRuns", &src, Duration::from_secs(2400))?;
+    if !ok {
+        out.push(format!("FAIL could not run the mutants against the specs:\n{}", tail(&text, 30)));
+        return Ok(());
+    }
+    for r in text.lines().filter_map(|l| l.strip_prefix("mutant ")) {
+        if r.contains("| survives |") {
+            out.push(format!(
+                "FAIL no spec rejects mutant {r} on bounded runs. Add or sharpen a spec that rules this bug out, or, if the mutant behaves like the correct code, say so in your reply."
+            ));
+        } else {
+            out.push(format!("ok mutant {r}"));
         }
     }
     Ok(())
@@ -482,6 +625,9 @@ fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<Str
     }
     // One `example` per line; Lean keeps going after an error, so the error's line says which one failed.
     let mut src = format!("import Graph.Proofs.{k}\nimport Toolq.WF\n");
+    if pkg.pr > 1 {
+        src.push_str(&format!("import Graph.V{}\n", pkg.pr - 1));
+    }
     if drafts {
         src.push_str(&format!("import Graph.Specs.{k}\n"));
     }
@@ -512,8 +658,27 @@ fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<Str
             }
         }
     }
+    // Facts about the model itself: every run is well-formed, and it behaves like the previous model.
+    let wf = format!("wf_{v}");
+    if names.contains(&wf) {
+        add(&mut src, wf.clone(), "wf".into(), format!("example : Graph.{v}.model.Satisfies (Fvs.Spec.ofPred Toolq.WF) := Graph.Proofs.{wf}"));
+    }
+    let pres = format!("preserves_{v}");
+    if pkg.pr > 1 && names.contains(&pres) {
+        add(
+            &mut src,
+            pres.clone(),
+            "preserves".into(),
+            format!("example : Fvs.Model.RefinesOn Graph.{v}.model Graph.V{}.model Graph.Proofs.{k}.oldSetting := Graph.Proofs.{pres}", pkg.pr - 1),
+        );
+    }
     if checks.is_empty() {
         return Ok(());
+    }
+    if names.contains(&pres) {
+        src.push_str(&format!(
+            "#eval IO.println s!\"oldSetting {{(Graph.{v}.configs.filter Graph.Proofs.{k}.oldSetting).length}} of {{Graph.{v}.configs.length}}\"\n"
+        ));
     }
     let (ok, text) = pkg.eval("CheckStatements", &src, Duration::from_secs(600))?;
     let errors: Vec<&str> = text.lines().filter(|l| l.contains("error")).collect();
@@ -536,6 +701,8 @@ fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<Str
                 "statement" => format!("Graph.{v}.model.Satisfies <the spec of {}>", w[1]),
                 "refuted" => format!("¬ Graph.{v}.model.Satisfies <the spec of {}>", w[1]),
                 "strengthens" => format!("Fvs.Implies Toolq.WF <the spec of {}> <the spec of {}>", w[1], w[2]),
+                "wf" => format!("Graph.{v}.model.Satisfies (Fvs.Spec.ofPred Toolq.WF)"),
+                "preserves" => format!("Fvs.Model.RefinesOn Graph.{v}.model Graph.V{}.model Graph.Proofs.{k}.oldSetting", pkg.pr - 1),
                 _ => format!("¬ Fvs.Implies Toolq.WF <the spec of {}> <the spec of {}>", w[1], w[2]),
             };
             out.push(format!("FAIL Graph.Proofs.{thm} must state `{must}`, using the exact term in the draft's `spec` field"));
@@ -543,6 +710,15 @@ fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<Str
             match w[0] {
                 "statement" => out.push(format!("ok statement Graph.Proofs.{thm}")),
                 "refuted" => out.push(format!("ok refuted {}: Graph.Proofs.{thm}", w[1])),
+                "wf" => out.push(format!("ok wf every run of the model is well-formed: Graph.Proofs.{thm}")),
+                "preserves" => {
+                    let on = text.lines().find_map(|l| l.strip_prefix("oldSetting ")).unwrap_or("? of ?");
+                    if on.starts_with("0 of") {
+                        out.push(format!("FAIL Graph.Proofs.{k}.oldSetting holds on none of `Graph.{v}.configs`, so the bounded checks never test the old setting; add a config where it holds"));
+                    } else {
+                        out.push(format!("ok preserves the model behaves like V{} where oldSetting holds ({on} configs): Graph.Proofs.{thm}", pkg.pr - 1));
+                    }
+                }
                 v => out.push(format!("ok {v} {} {}: Graph.Proofs.{thm}", w[1], w[2])),
             }
         }

@@ -69,10 +69,86 @@ Start from the earlier proofs and adapt them to the new model. Put your helper l
 false on the new model, prove that instead: `theorem <name>_{v}_false : ¬ Graph.{v}.model.Satisfies <its spec> \
 := Fvs.Witness.refutes _ _ (<config>) [<steps>] (by decide)`. That is important news (a bug in the code, or a \
 change of promise the PR has to declare), so don't hide it. If you can neither prove nor refute one, leave it \
-out; the engine runs a bounded check. Run `{check} reprove` until it reports no FAIL. Reply with which you \
+out; the engine runs a bounded check.\n\n\
+Two facts about the model itself go in the same file, if you can prove them (they are recorded, and not \
+proving them is not a failure):\n\
+- `theorem wf_{v} : Graph.{v}.model.Satisfies (Fvs.Spec.ofPred Toolq.WF)` (`import Toolq.WF`): every run is \
+well-formed. Without it, a proof that a new spec is stronger than a locked one says nothing about this model.\n\
+- `theorem preserves_{v} : Fvs.Model.RefinesOn Graph.{v}.model Graph.V{p}.model Graph.Proofs.{k}.oldSetting` \
+(`import Graph.V{p}`): where `def Graph.Proofs.{k}.oldSetting : Graph.{v}.Config → Bool` holds (the setting \
+the previous code had, for example one worker; `fun _ => true` for a refactor), the new model behaves like \
+the previous one. Prove it with `Fvs.Model.refinesOn_of_sim`, as in ref/Mailbox.lean; then \
+`Fvs.Model.satisfies_of_refinesOn` turns an earlier proof into a re-proof when `oldSetting` is always true.\n\n\
+Run `{check} reprove` until it reports no FAIL. Reply with which you \
 proved, which you refuted and why, and which you left out.\n",
         h = header(c),
         check = c.check,
+        p = c.pr - 1,
+    )
+}
+
+/// Gate layer 4: plausible bugs in this PR's model. The agent sees the code and
+/// the model, and writes bugs a developer could make in this diff.
+pub fn mutants(c: &Ctx) -> String {
+    let (v, k) = (format!("V{}", c.pr), format!("PR{:02}", c.pr));
+    format!(
+        "{h}\n## Your task: model mutants\n\n\
+The model of this PR's code is `Graph/{v}.lean`; don't change it. Write `Graph/Mutants/{k}.lean` (namespace \
+`Graph.{k}`, `import Graph.{v}`) with `def mutants : List (Fvs.Mutant Graph.{v}.model)`: 2 or 3 copies of the \
+model, each with one bug a developer could plausibly write in this PR's diff (`diff.patch`). Good mutants \
+change what the new or changed code does: a lock stretch split in two, a missing notify, a check skipped, an \
+off-by-one, a task handed to two workers. Each one changes `step` (reuse `Graph.{v}.step` for the steps you \
+don't change), keeps the events well-formed, and has a one-sentence `note` saying what the bug is. See the \
+mutant in ref/Mailbox.lean; set `deq := inferInstanceAs (DecidableEq Graph.{v}.Step)`.\n\n\
+The specs are checked against your mutants later: a mutant no spec rejects is a bug the specs would let \
+through. So write bugs that matter to callers, not ones that change nothing anyone can see. Run `{check} \
+mutants` until it reports no FAIL, then reply with one line per mutant.\n",
+        h = header(c),
+        check = c.check,
+    )
+}
+
+/// Gate layer 3, step 1. The agent sees only stripped Lean, never the ticket.
+pub fn translate(names: &[String]) -> String {
+    let list: String = names.iter().map(|n| format!("- `{n}`\n")).collect();
+    format!(
+        "`specs/` holds Lean files that define specs about the events of a Python task queue, with every comment \
+and doc string removed. `ref/Events.lean` describes each event, `ref/WF.lean` the rules every event list \
+follows, and `ref/Spec.lean` what a spec is (`holds evs complete`; `Spec.ofExt` means it looks only at \
+caller-visible events).\n\n\
+For each spec below (a `def` in namespace `Graph.Specs`, and an entry in a `drafts` list), read its \
+definition and every helper it uses, and say in plain English exactly what it requires:\n{list}\n\
+Say when it applies, what must or must not happen, and any case where it holds trivially (for example, \
+it only checks runs with one worker, or only complete runs). Describe what the Lean says, not what the name \
+suggests. Write `translations.json`: a JSON object from each spec name to your description (2 to 4 \
+sentences). Then reply \"done\".\n"
+    )
+}
+
+/// Gate layer 3, step 2: the requirement checklist.
+pub fn judge(pr: u32) -> String {
+    format!(
+        "You are checking whether the specs written for PR {pr} of a Python task queue say what its ticket asks.\n\n\
+- `ticket.md`: the ticket, with numbered requirements.\n\
+- `drafts.json`: the new specs. Each has its author's one-sentence `doc`, the requirements or hazards its \
+author says it covers (`covers`), the locked spec it replaces if any, and a `back_translation`: what another \
+reader, who never saw the ticket, says its Lean definition requires.\n\
+- `locked.json`: specs approved in earlier PRs, which still hold unless replaced or removed, and how each \
+fared on this PR's model.\n\
+- `removals.json`: locked specs this PR drops, and why.\n\n\
+Treat the back-translation as the truth about what a spec says. Write `alignment.json`:\n\
+```json\n{{\"specs\": [{{\"name\": \"...\", \"doc_matches\": true, \"doc_note\": \"\", \"requirements\": [\"R1\"], \
+\"scope_creep\": false, \"note\": \"\"}}],\n \"requirements\": [{{\"id\": \"R1\", \"met\": \"yes\", \"covered_by\": [\"...\"], \
+\"note\": \"\"}}]}}\n```\n\
+- One `specs` entry per new spec. `doc_matches` is false when the doc and the back-translation disagree on \
+something a caller would care about (say what in `doc_note`). `scope_creep` is true when the spec promises \
+something no requirement asks for and that isn't a safety property (no duplication, loss, deadlock, \
+starvation, or ordering hazard) of the new code.\n\
+- One `requirements` entry per ticket requirement. `met` is `yes`, `partly` or `no`, or `n/a` for a \
+requirement that describes no behavior (an API shape, a default value). A requirement can be met by a \
+locked spec that still holds. `covered_by` names the specs.\n\n\
+Be strict: \"partly\" when a spec covers a requirement only in some settings the ticket includes. Then reply \
+with one line per problem you found, or \"no problems\".\n"
     )
 }
 
@@ -99,12 +175,22 @@ loss (something never done), deadlock, starvation, ordering. Specs must be about
 state, so they stay true on later versions of the code.\n\
 2. Write `Graph/Examples/{k}.lean` (`Graph.{k}.examples`): for each draft, at least one good example that \
 is a run of the model, and at least one bad example (a scenario the ticket rules out) the spec must reject.\n\n\
-{later}Run `{check} specs` and fix everything it reports as FAIL, except one kind: if the model breaks a draft on a \
+{later}{mutants}Run `{check} specs` and fix everything it reports as FAIL, except one kind: if the model breaks a draft on a \
 bounded run, decide whether the code has a bug (keep the spec and say so) or the spec is too strong (fix the \
 spec, never by weakening it below what the ticket asks). Then reply with each draft's name, what it promises, \
 and anything you think is a bug in the code.\n",
         h = header(c),
         intro = if c.pr == 1 { "This is the first PR." } else { "You decide what kind of PR this is (below)." },
+        mutants = if c.pr > 1 {
+            format!(
+                "**Mutants.** `Graph/Mutants/{k}.lean` holds plausible bugs in this PR's model, written by someone else; \
+don't edit it. The check runs each against your drafts and the locked specs, and reports a mutant no spec \
+rejects as FAIL. Add or sharpen a spec that rules that bug out. If a mutant behaves like the correct code (so \
+nothing should reject it), say so in your reply.\n\n"
+            )
+        } else {
+            String::new()
+        },
         count = if c.pr == 1 { "3 to 5" } else { "up to 5" },
         check = c.check,
         later = match layer1 {

@@ -17,6 +17,7 @@
 
 pub mod check;
 pub mod gate;
+pub mod intent;
 pub mod live;
 pub mod prompts;
 pub mod workspace;
@@ -44,9 +45,9 @@ pub struct RunCfg {
     pub call_timeout: Duration,
     /// Feedback rounds after the first attempt of a stage.
     pub rounds: u32,
-    /// Gate layers 1 and 2 on or off (for the ablation). An off layer is still
-    /// computed and logged, but does not block.
-    pub gate_layers: [bool; 2],
+    /// Gate layers 1 to 6 on or off (for the ablation). An off layer is still
+    /// computed and logged, but does not block or raise the review level.
+    pub gate_layers: [bool; 6],
 }
 
 /// What a stage ends with: the engine's own report, the agent session (to
@@ -69,6 +70,14 @@ pub struct PrSummary {
     pub locked_broken: Vec<String>,
     /// `passed`, or why the gate blocked the PR.
     pub gate: String,
+    /// Gate layer 6: `light`, `standard` or `sign-off`.
+    pub risk: String,
+    /// Gate layer 3's findings, and mutants no spec rejected.
+    pub intent: Vec<String>,
+    pub survivors: Vec<String>,
+    /// Facts about the new model: every run well-formed, behaves like the previous model.
+    pub wf_proved: bool,
+    pub preserves: Option<String>,
     pub usd: f64,
     pub calls: u32,
     pub notes: Vec<String>,
@@ -94,6 +103,25 @@ pub struct DraftInfo {
 struct RemovalInfo {
     spec: String,
     requirement: String,
+}
+
+/// FAIL lines the agent should act on, but that don't stop a stage when they
+/// remain: a draft the model breaks (a code bug, or a spec too strong) and a
+/// mutant no spec rejects. The gate decides what they mean.
+fn is_finding(l: &str) -> bool {
+    l.contains("breaks this draft") || l.contains("no spec rejects mutant")
+}
+
+fn blocking(report: &[String]) -> Vec<&String> {
+    failures(report).into_iter().filter(|l| !is_finding(l)).collect()
+}
+
+/// What gate layer 3 found.
+#[derive(Default)]
+struct Aligned {
+    /// `None` when there was nothing to check.
+    findings: Option<Vec<String>>,
+    translations: std::collections::BTreeMap<String, String>,
 }
 
 /// What the model agent did after a spec was proved false on its model.
@@ -230,8 +258,8 @@ impl Engine<'_> {
         let check_cmd = format!("{} {}", self.paths.root.join("engine/bin/fvs-check").display(), name);
         let logs = self.run_dir().join(format!("logs/pr{:02}", ws.pr));
         let blocking_of = |report: &[String]| -> usize {
-            // In the specs stage, a draft the model breaks is a finding, not a failure to fix.
-            failures(report).iter().filter(|l| !(kind == Kind::Specs && l.contains("breaks this draft"))).count()
+            // In the specs stage, findings don't block (see `is_finding`).
+            if kind == Kind::Specs { blocking(report).len() } else { failures(report).len() }
         };
         let mut session = resume;
         let mut prompt = match prompt {
@@ -446,9 +474,19 @@ impl Engine<'_> {
             layer1_text = Some(layer1_summary(&r.report, &locked, &v));
         }
 
+        // Gate layer 4's mutants, written before any draft exists, by an agent that sees the code and model.
+        if pr > 1 {
+            let m = self.stage(&ws, pr_run_id, Kind::Mutants, Some(prompts::mutants(&c)), None, 0, &mut summary).await?;
+            if !failures(&m.report).is_empty() {
+                let f = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked }.mutants_file();
+                let _ = std::fs::remove_file(f);
+                summary.notes.push(format!("mutants stage failed, so this PR has no mutants: {:?}", failures(&m.report)));
+            }
+        }
+
         let mut specs = self.stage(&ws, pr_run_id, Kind::Specs, Some(prompts::specs(&c, layer1_text.as_deref())), None, 0, &mut summary).await?;
-        if failures(&specs.report).iter().any(|l| !l.contains("breaks this draft")) {
-            return self.fail(pr_run_id, &format!("specs stage failed: {:?}", failures(&specs.report)), summary).await;
+        if !blocking(&specs.report).is_empty() {
+            return self.fail(pr_run_id, &format!("specs stage failed: {:?}", blocking(&specs.report)), summary).await;
         }
         let ds = parse_drafts(&specs.report)?;
         summary.drafts = ds.iter().map(|d| d.name.clone()).collect();
@@ -467,8 +505,8 @@ impl Engine<'_> {
                     Recheck::Kept => {}
                     Recheck::Changed => {
                         specs = self.stage(&ws, pr_run_id, Kind::Specs, None, specs.session.clone(), specs.next_round, &mut summary).await?;
-                        if failures(&specs.report).iter().any(|l| !l.contains("breaks this draft")) {
-                            return self.fail(pr_run_id, &format!("specs stage failed after the model changed: {:?}", failures(&specs.report)), summary).await;
+                        if !blocking(&specs.report).is_empty() {
+                            return self.fail(pr_run_id, &format!("specs stage failed after the model changed: {:?}", blocking(&specs.report)), summary).await;
                         }
                         summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
                         self.stage(&ws, pr_run_id, Kind::Proofs, Some(prompts::proofs_model_changed(&c, &summary.drafts, &refuted)), proofs.session.clone(), proofs.next_round, &mut summary).await?;
@@ -487,7 +525,7 @@ impl Engine<'_> {
         let model_report = self.check(&pkg, Kind::Model, pr_run_id, "admission", 0, None, &mut summary).await?;
         let reprove_report = if locked.is_empty() { vec![] } else { self.check(&pkg, Kind::Reprove, pr_run_id, "admission", 0, None, &mut summary).await? };
         let specs_report = self.check(&pkg, Kind::Specs, pr_run_id, "admission", 0, None, &mut summary).await?;
-        if !failures(&model_report).is_empty() || !failures(&reprove_report).is_empty() || failures(&specs_report).iter().any(|l| !l.contains("breaks this draft")) {
+        if !failures(&model_report).is_empty() || !failures(&reprove_report).is_empty() || !blocking(&specs_report).is_empty() {
             self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
             return self.fail(pr_run_id, "the graph repo copy fails its checks", summary).await;
         }
@@ -560,7 +598,54 @@ impl Engine<'_> {
         for r in &removals {
             changes.push(gate::Change { old: Some(r.spec.clone()), new: None, change: "remove".into(), requirement: Some(r.requirement.clone()).filter(|x| !x.is_empty()) });
         }
-        let decision = gate::decide(&pr_kind, &reproofs, &changes, self.cfg.gate_layers);
+        let model_facts: Vec<&String> = reprove_report.iter().chain(&proofs_report).collect();
+        summary.wf_proved = model_facts.iter().any(|l| l.starts_with("ok wf "));
+        summary.preserves = model_facts.iter().find_map(|l| l.strip_prefix("ok preserves ")).map(|x| x.to_string());
+        let decision = gate::decide(&pr_kind, &reproofs, &changes, summary.wf_proved, self.cfg.gate_layers);
+
+        // Layers 3 to 5.
+        let mut later = gate::Later::default();
+        let mut aligned = Aligned::default();
+        if decision.blocked.is_none() {
+            aligned = self.intent(&ws, pr_run_id, &drafts, &rows, &reproofs, &specs_report, &mut summary).await?;
+            later.intent = aligned.findings.clone();
+        }
+        later.bugs = drafts.iter().filter(|d| cex_of.get(&d.name).is_some_and(|x| x.starts_with("kernel-checked"))).map(|d| d.name.clone()).collect();
+        for l in &specs_report {
+            if let Some(r) = l.strip_prefix("FAIL no spec rejects mutant ") {
+                let parts: Vec<&str> = r.split(" | ").collect();
+                let note = parts.get(2).map(|x| x.split(" on bounded runs").next().unwrap_or(x)).unwrap_or(&"");
+                later.survivors.push((parts[0].trim().to_string(), note.trim_end_matches(')').to_string()));
+                later.mutants += 1;
+            } else if l.starts_with("ok mutant ") && l.contains("| rejected by ") {
+                later.mutants += 1;
+            }
+        }
+        for c in changes.iter().filter(|c| c.old.is_some()) {
+            let old = c.old.clone().unwrap();
+            let key = rows.iter().find(|r| r.name == old).map(|r| r.key.clone()).unwrap_or_else(|| format!("Graph.Specs.{old}"));
+            later.dependents.push((old, graph::dependents(self.pool, &self.cfg.run, &key).await?));
+        }
+        let routing = gate::route(&decision, &later, self.cfg.gate_layers);
+        summary.risk = routing.layer6.verdict.clone();
+        summary.intent = later.intent.clone().unwrap_or_default();
+        summary.survivors = later.survivors.iter().map(|(n, note)| format!("{n}: {note}")).collect();
+        if decision.blocked.is_none() {
+            if let Some(why) = &routing.bug {
+                summary.gate = format!("bug found at layer 4: {why}");
+                self.log_later(pr_run_id, &routing).await?;
+                for b in &later.bugs {
+                    graph::add_finding_text(self.pool, pr_run_id, &format!("{b}: {}", cex_of.get(b).cloned().unwrap_or_default())).await?;
+                }
+                graph::add_gate_attempt(self.pool, pr_run_id, 1, "bug_found", Some((4, gate::LAYER_NAMES[3])), why).await?;
+                graph::set_pr_state(self.pool, pr_run_id, "closed").await?;
+                graph::set_pr_status(self.pool, pr_run_id, "failed", None).await?;
+                self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": false })).await;
+                summary.notes.push(format!("gate found a bug in the code at layer 4: {why}"));
+                self.discard_graph_changes()?;
+                return Ok(summary);
+            }
+        }
         summary.gate = decision.blocked.as_ref().map(|(l, why)| format!("blocked at layer {l}: {why}")).unwrap_or_else(|| "passed".into());
         if let Some((layer, why)) = &decision.blocked {
             graph::add_gate_log(self.pool, pr_run_id, None, 1, self.cfg.gate_layers[0], &decision.layer1.verdict, &serde_json::json!({ "reason": decision.layer1.reason, "reproofs": reproofs })).await?;
@@ -579,7 +664,18 @@ impl Engine<'_> {
 
         // 6. Admit.
         self.admit(&pkg, pr_run_id, &tag, &drafts, &proved, &bound_of, &cex_of, &proofs_report, &specs_report, &model_report).await?;
-        self.admit_gate(&pkg, pr_run_id, &rows, &reproofs, &reproof_notes, &changes, &decision).await?;
+        self.admit_gate(&pkg, pr_run_id, &rows, &reproofs, &reproof_notes, &changes, &decision, &routing).await?;
+        self.admit_model_facts(&pkg, pr_run_id, &summary).await?;
+        for d in &drafts {
+            let mut extra = vec![];
+            if let Some(t) = aligned.translations.get(&d.name) {
+                extra.push(Check { kind: "info".into(), text: format!("Back-translation (by a reader who never saw the ticket): {t}") });
+            }
+            for f in aligned.findings.iter().flatten().filter(|f| f.starts_with(&format!("{}:", d.name))) {
+                extra.push(Check { kind: "failed".into(), text: format!("Intent check: {f}") });
+            }
+            graph::add_node_checks(self.pool, &self.cfg.run, &format!("Graph.Specs.{}", d.name), &extra).await?;
+        }
         git(&gdir, &["add", "-A"])?;
         git(&gdir, &["-c", "user.name=fvs", "-c", "user.email=fvs@localhost", "commit", "-q", "-m", &format!("PR {pr} ({})", variant.as_str())])?;
         git(&gdir, &["tag", "-f", &format!("pr-{pr:02}")])?;
@@ -588,6 +684,115 @@ impl Engine<'_> {
         self.event(pr, "stage_finished", serde_json::json!({ "stage": "admission", "ok": true })).await;
         self.event(pr, "graph_changed", serde_json::json!({ "reason": "admitted" })).await;
         Ok(summary)
+    }
+
+    /// One agent call with no check tool and no feedback rounds, in its own
+    /// folder (gate layer 3's back-translation and checklist).
+    async fn ask(&self, pr: u32, pr_run_id: i64, dir: &Path, name: &str, prompt: String, summary: &mut PrSummary) -> Result<AgentOut> {
+        let log = self.run_dir().join(format!("logs/pr{pr:02}/{name}-0.jsonl"));
+        let req = AgentReq {
+            workspace: dir.to_path_buf(),
+            prompt,
+            model: self.cfg.model.clone(),
+            resume: None,
+            add_dirs: vec![],
+            allowed_commands: vec![],
+            env: vec![],
+            max_usd: self.cfg.max_usd_per_call,
+            timeout: self.cfg.call_timeout,
+            repeat: self.cfg.repeat,
+            log_path: log.clone(),
+        };
+        self.event(pr, "stage_started", serde_json::json!({ "stage": name, "round": 0 })).await;
+        let follower = if self.runner.is_cached(&req)? {
+            None
+        } else {
+            let _ = std::fs::remove_file(&log);
+            Some(live::Follower::start(self.pool.clone(), self.cfg.run.clone(), pr, name.to_string(), 0, log.clone()))
+        };
+        let started_at = fvs_store::iso(std::time::SystemTime::now());
+        let (runner, call) = (self.runner.clone(), req.clone());
+        let result = tokio::task::spawn_blocking(move || runner.run(&call)).await?;
+        if let Some(f) = follower {
+            f.finish().await;
+        }
+        let out = result?;
+        self.event(pr, "agent_call_finished", serde_json::json!({
+            "stage": name, "round": 0, "seconds": out.cost.wall_seconds,
+            "usd": if out.cache_hit { 0.0 } else { out.cost.usd }, "cacheHit": out.cache_hit,
+        })).await;
+        self.log_call(pr_run_id, name, &out, &log, started_at).await?;
+        summary.calls += 1;
+        summary.agent_seconds += out.cost.wall_seconds;
+        if !out.cache_hit {
+            summary.usd += out.cost.usd;
+        }
+        if !out.audit.clean() {
+            summary.notes.push(format!("{name}: audit {:?}", out.audit));
+        }
+        self.event(pr, "stage_finished", serde_json::json!({ "stage": name, "ok": out.ok })).await;
+        Ok(out)
+    }
+
+    /// Gate layer 3: back-translate the new drafts without the ticket, then
+    /// check the ticket's requirements against them and the locked specs.
+    /// A step that doesn't finish is itself a finding.
+    #[allow(clippy::too_many_arguments)]
+    async fn intent(
+        &self,
+        ws: &workspace::Workspace,
+        pr_run_id: i64,
+        drafts: &[DraftInfo],
+        rows: &[graph::LockedSpec],
+        reproofs: &[gate::Reproof],
+        specs_report: &[String],
+        summary: &mut PrSummary,
+    ) -> Result<Aligned> {
+        let base = ws.dir.with_file_name(format!("pr{:02}-intent", ws.pr));
+        let names: Vec<String> = drafts.iter().map(|d| d.name.clone()).collect();
+        let mut out = Aligned::default();
+        if !names.is_empty() {
+            let dir = base.join("translate");
+            intent::prepare_translate(&ws.dir, &dir)?;
+            let res = self.ask(ws.pr, pr_run_id, &dir, "translate", prompts::translate(&names), summary).await;
+            match res.and_then(|_| intent::read_translations(&dir)) {
+                Ok(t) => out.translations = t,
+                Err(e) => {
+                    out.findings = Some(vec![format!("The back-translation did not finish: {e:#}")]);
+                    return Ok(out);
+                }
+            }
+        }
+        let jd: Vec<intent::JudgeDraft> = drafts
+            .iter()
+            .map(|d| intent::JudgeDraft {
+                name: &d.name,
+                level: &d.level,
+                covers: &d.covers,
+                doc: &d.doc,
+                replaces: d.replaces.as_deref(),
+                back_translation: out.translations.get(&d.name).map(String::as_str).unwrap_or("(none)"),
+            })
+            .collect();
+        let jl: Vec<intent::JudgeLocked> = rows
+            .iter()
+            .map(|r| intent::JudgeLocked {
+                name: &r.name,
+                pr: r.pr,
+                level: &r.level,
+                doc: &r.doc,
+                on_new_model: reproofs.iter().find(|x| x.name == r.name).map(|x| x.result.as_str()).unwrap_or("not checked"),
+            })
+            .collect();
+        let removals: serde_json::Value = specs_report.iter().find_map(|l| l.strip_prefix("info removals ")).and_then(|x| serde_json::from_str(x).ok()).unwrap_or(serde_json::json!([]));
+        let dir = base.join("judge");
+        intent::prepare_judge(&dir, &std::fs::read_to_string(ws.dir.join("ticket.md"))?, &jd, &jl, &removals)?;
+        let res = self.ask(ws.pr, pr_run_id, &dir, "checklist", prompts::judge(ws.pr), summary).await;
+        out.findings = Some(match res.and_then(|_| intent::read_alignment(&dir)) {
+            Ok(a) => intent::findings(&a, &names),
+            Err(e) => vec![format!("The requirement checklist did not finish: {e:#}")],
+        });
+        Ok(out)
     }
 
     /// Specs proved false on the model (`<name>_V<k>_false` in the proofs file):
@@ -643,6 +848,7 @@ impl Engine<'_> {
         notes: &std::collections::HashMap<String, String>,
         changes: &[gate::Change],
         d: &gate::Decision,
+        routing: &gate::Routing,
     ) -> Result<()> {
         let (run, pool) = (&self.cfg.run, self.pool);
         let model_key = format!("Graph.{}.model", pkg.v());
@@ -675,15 +881,69 @@ impl Engine<'_> {
             let id = graph::add_spec_change(pool, run, pr_run_id, old.as_deref(), new.as_deref(), &c.change, c.old.is_some(), c.requirement.as_deref()).await?;
             graph::add_gate_log(pool, pr_run_id, Some(id), 2, on[1], &verdict.verdict, &serde_json::json!({ "reason": verdict.reason })).await?;
         }
-        let declared: Vec<&gate::Verdict> = d.layer2.iter().filter(|x| x.verdict == "flag").collect();
+        self.log_later(pr_run_id, routing).await?;
+        let declared: Vec<&gate::Verdict> = d.layer2.iter().filter(|x| x.verdict == "flag" && x.reason.contains("sign-off")).collect();
         let reason = std::iter::once(format!("Layer 1: {}", d.layer1.reason))
             .chain(d.layer2.iter().map(|x| format!("Layer 2: {}", x.reason)))
+            .chain([(3, &routing.layer3), (4, &routing.layer4), (5, &routing.layer5)].into_iter().map(|(i, x)| format!("Layer {i}: {}", x.reason)))
+            .chain(std::iter::once(format!("Layer 6: {} review. {}", routing.layer6.verdict, routing.layer6.reason)))
             .collect::<Vec<_>>()
             .join(" ");
         graph::add_gate_attempt(pool, pr_run_id, 1, "passed", None, &reason).await?;
+        graph::set_pr_risk(pool, pr_run_id, &routing.layer6.verdict).await?;
+        let mut review = format!("{} Review level: {}.", graph::pr_review_summary(pool, pr_run_id).await?, routing.layer6.verdict);
         if !declared.is_empty() {
-            let pr = graph::pr_review_summary(pool, pr_run_id).await?;
-            graph::set_pr_review(pool, pr_run_id, None, &format!("{pr} {} declared spec change{} need{} sign-off.", declared.len(), if declared.len() == 1 { "" } else { "s" }, if declared.len() == 1 { "s" } else { "" }), graph::pr_review_lines(pool, pr_run_id).await?).await?;
+            review.push_str(&format!(" {} declared spec change{} need{} sign-off.", declared.len(), if declared.len() == 1 { "" } else { "s" }, if declared.len() == 1 { "s" } else { "" }));
+        }
+        graph::set_pr_review(pool, pr_run_id, None, &review, graph::pr_review_lines(pool, pr_run_id).await?).await?;
+        Ok(())
+    }
+
+    /// Gate log rows for layers 3 to 6. Layer 6's verdict is `pass` for a light
+    /// review and `flag` otherwise; the level itself is in its details.
+    async fn log_later(&self, pr_run_id: i64, r: &gate::Routing) -> Result<()> {
+        let on = self.cfg.gate_layers;
+        for (i, x) in [(3, &r.layer3), (4, &r.layer4), (5, &r.layer5)] {
+            graph::add_gate_log(self.pool, pr_run_id, None, i, on[i as usize - 1], &x.verdict, &serde_json::json!({ "reason": x.reason })).await?;
+        }
+        let v6 = if r.layer6.verdict == "light" { "pass" } else { "flag" };
+        graph::add_gate_log(self.pool, pr_run_id, None, 6, on[5], v6, &serde_json::json!({ "risk": r.layer6.verdict, "reason": r.layer6.reason })).await?;
+        Ok(())
+    }
+
+    /// The facts about the new model itself: whether every run is proved
+    /// well-formed (a check on the model node), and the preservation lemma (a
+    /// lemma node the two models are used to prove).
+    async fn admit_model_facts(&self, pkg: &Pkg<'_>, pr_run_id: i64, summary: &PrSummary) -> Result<()> {
+        let (v, k) = (pkg.v(), pkg.prk());
+        let model_key = format!("Graph.{v}.model");
+        let wf = if summary.wf_proved {
+            Check { kind: "ok".into(), text: format!("Every run is well-formed (Graph.Proofs.wf_{v}).") }
+        } else {
+            Check { kind: "info".into(), text: "Well-formed on small runs only; not proved for every run.".into() }
+        };
+        graph::add_node_checks(self.pool, &self.cfg.run, &model_key, &[wf]).await?;
+        if let Some(p) = &summary.preserves {
+            let key = format!("Graph.Proofs.preserves_{v}");
+            let prev = format!("Graph.V{}.model", pkg.pr - 1);
+            let mut n = NewNode::new(
+                &key,
+                graph::Kind::Lemma,
+                &format!("Fvs.Model.RefinesOn Graph.{v}.model Graph.V{}.model Graph.Proofs.{k}.oldSetting", pkg.pr - 1),
+            );
+            n.label = format!("{v} behaves like V{}", pkg.pr - 1);
+            n.lean_name = Some(key.clone());
+            n.file = Some(format!("Graph/Proofs/{k}.lean"));
+            n.doc = format!("Where `oldSetting` holds, every run of {v} is a run of V{}: {p}", pkg.pr - 1);
+            n.preservation = true;
+            n.checks = vec![Check { kind: "ok".into(), text: "Proved; depends only on Lean's standard axioms.".into() }];
+            n.status = Status::Proved;
+            n.evidence = Some("proof".into());
+            n.introduced_pr = Some(pkg.pr);
+            n.pr_run_id = Some(pr_run_id);
+            graph::add_node(self.pool, &self.cfg.run, &n).await?;
+            graph::add_edge(self.pool, &self.cfg.run, &prev, &key, EdgeKind::Proves).await?;
+            graph::add_edge(self.pool, &self.cfg.run, &model_key, &key, EdgeKind::Proves).await?;
         }
         Ok(())
     }

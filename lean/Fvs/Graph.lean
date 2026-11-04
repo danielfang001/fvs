@@ -95,6 +95,35 @@ def checkExamples {X I} (M : Model X I) (drafts : List (Draft (Ev X I))) (exs : 
     (if mine.any (!·.good) then [] else [s!"FAIL {d.name}: no bad example"])
   lines ++ missing
 
+/-! ## Model mutants
+
+A mutant is the model with one plausible bug: the same states and steps, but a
+different `step` (and, rarely, `obs`). The gate checks that some spec, new or
+locked, rejects each mutant on a bounded run. A mutant no spec rejects is a
+bug the PR's specs would let through. -/
+
+structure Mutant {X I : Type} (M : Model X I) where
+  name : String
+  /-- The bug, in one sentence. -/
+  note : String
+  step : M.Config → M.State → M.Step → Option M.State
+  obs : M.Config → M.State → M.Step → List (Ev X I) := M.obs
+  /-- Write `inferInstanceAs (DecidableEq Graph.V<k>.Step)`. -/
+  deq : DecidableEq M.Step
+
+/-- The mutant as a model. It only offers the original model's candidate
+steps, so `complete` holds by construction. -/
+def Mutant.model {X I} {M : Model X I} (m : Mutant M) : Model X I :=
+  have := m.deq
+  { M with
+    step := fun c s st => if st ∈ M.candidates c s then m.step c s st else none
+    obs := m.obs
+    complete := by
+      intro c s st s' h
+      by_cases hm : st ∈ M.candidates c s
+      · exact hm
+      · simp [hm] at h }
+
 /-! ## JSON for the engine (used only by engine-generated check files) -/
 
 def jsonStr (s : String) : String :=
@@ -116,5 +145,8 @@ def Draft.json {E} (d : Draft E) : String :=
 
 def Removal.json (r : Removal) : String :=
   "{\"spec\": " ++ jsonStr r.spec ++ ", \"requirement\": " ++ jsonStr r.requirement ++ ", \"reason\": " ++ jsonStr r.reason ++ "}"
+
+def Mutant.json {X I} {M : Model X I} (m : Mutant M) : String :=
+  "{\"name\": " ++ jsonStr m.name ++ ", \"note\": " ++ jsonStr m.note ++ "}"
 
 end Fvs

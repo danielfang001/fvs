@@ -194,7 +194,7 @@ async fn main() -> Result<()> {
                     eval, run, condition, model, repeat, rounds,
                     max_usd_per_call: max_usd,
                     call_timeout: Duration::from_secs(3600),
-                    gate_layers: [!gate_off.contains(&1), !gate_off.contains(&2)],
+                    gate_layers: std::array::from_fn(|i| !gate_off.contains(&(i as u32 + 1))),
                 },
             };
             let s = engine.run_pr(&Bench::new(&paths.bench()), pr, &Variant::parse(&variant)).await?;
@@ -204,6 +204,16 @@ async fn main() -> Result<()> {
                 println!("  locked specs re-proved {:?}, broken {:?}", s.reproved, s.locked_broken);
             }
             println!("  gate {}", if s.gate.is_empty() { "not reached" } else { &s.gate });
+            if !s.risk.is_empty() {
+                println!("  review level {}", s.risk);
+            }
+            for f in &s.intent {
+                println!("  intent: {f}");
+            }
+            for m in &s.survivors {
+                println!("  mutant no spec rejects: {m}");
+            }
+            println!("  model: every run well-formed {}, behaves like the previous model {}", if s.wf_proved { "proved" } else { "not proved" }, s.preserves.as_deref().unwrap_or("not proved"));
             println!("  {} model calls, ${:.2}", s.calls, s.usd);
             let other = (s.wall_seconds - s.agent_seconds - s.check_seconds).max(0.0);
             println!(
@@ -373,7 +383,18 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
     }
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
+    let mut shown_pr = None;
     for (i, n) in waiting.iter().enumerate() {
+        // Once per PR: the review level the gate routed it to, and why.
+        if shown_pr != n.added_in_pr {
+            shown_pr = n.added_in_pr;
+            if let Some((risk, reason)) = fvs_store::graph::pr_gate(&pool, run, n.added_in_pr.unwrap_or(0)).await? {
+                println!("\n=== PR {}: {} review ===", n.added_in_pr.unwrap_or(0), risk.as_deref().unwrap_or("standard"));
+                for part in reason.split(" Layer ").filter(|p| !p.is_empty()) {
+                    println!("  Layer {}", part.trim_start_matches("Layer "));
+                }
+            }
+        }
         println!("\n[{}/{}] {} ({:?}{}), PR {}", i + 1, waiting.len(), n.id, n.kind,
             n.level.as_deref().map(|l| format!(", {l}")).unwrap_or_default(), n.added_in_pr.unwrap_or(0));
         println!("{}\n", n.doc);
@@ -389,15 +410,29 @@ async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str) -> Result<
             println!("  Approving it retires the old spec. The old statement:\n\n{}\n", c.old_statement.as_deref().unwrap_or(""));
         }
         let t0 = std::time::Instant::now();
+        let weakening = changes.iter().find(|c| c.new_key.as_deref() == Some(n.id.as_str()) && c.old_key.is_some() && c.change != "strengthen");
         print!("approve / reject / skip? [a/r/s] ");
         std::io::stdout().flush()?;
         let answer = lines.next().transpose()?.unwrap_or_default();
-        let minutes = t0.elapsed().as_secs_f64() / 60.0;
-        let decision = match answer.trim() {
+        let mut decision = match answer.trim() {
             "a" => "approve",
             "r" => "reject",
             _ => continue,
         };
+        // Signing off on a weakening means naming the requirement that justifies it.
+        if let (Some(c), "approve") = (weakening, decision) {
+            let req = c.requirement.clone().unwrap_or_default();
+            print!("  sign off on the weakening: type the requirement that justifies it ({req}) ");
+            std::io::stdout().flush()?;
+            if lines.next().transpose()?.unwrap_or_default().trim() != req {
+                println!("  not signed off; skipped");
+                decision = "skip";
+            }
+        }
+        if decision == "skip" {
+            continue;
+        }
+        let minutes = t0.elapsed().as_secs_f64() / 60.0;
         let note = if decision == "reject" {
             print!("why? ");
             std::io::stdout().flush()?;

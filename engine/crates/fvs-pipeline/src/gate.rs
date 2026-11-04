@@ -1,5 +1,5 @@
-//! Gate layers 1 and 2: the decision, from the facts the checks found. Pure,
-//! so each rule can be tested without a run.
+//! The gate's decision, from the facts the checks found. Pure, so each rule
+//! can be tested without a run.
 //!
 //! Layer 1 (forced to change?): every locked spec is re-proved on the new
 //! model. A locked spec the new model breaks must be covered by a declared
@@ -10,7 +10,20 @@
 //! Layer 2 (spec diff type): each change is an add, a strengthen (Lean proved
 //! new implies old on every well-formed trace), a weaken (anything else) or a
 //! remove. Weaken and remove need a person's sign-off and must name the ticket
-//! requirement that justifies them.
+//! requirement that justifies them. A strengthening only counts on this model
+//! if every run of it is proved well-formed.
+//!
+//! Layer 3 (intent alignment): what the requirement checklist found. Flags only.
+//!
+//! Layer 4 (behavior): a draft the model breaks is a bug in the code, and stops
+//! the PR. A mutant no spec rejects is flagged. (Good and bad examples, and a
+//! well-formed bad example per draft, are enforced by the specs check.)
+//!
+//! Layer 5 (blast radius): what depends on a changed locked spec.
+//!
+//! Layer 6 (route): one review level from all of the above: `light` (add-only,
+//! nothing flagged), `standard` (something flagged), or `sign-off` (a declared
+//! weakening or removal, or a change many facts depend on).
 
 use serde::Serialize;
 
@@ -54,9 +67,12 @@ pub struct Decision {
     pub blocked: Option<(u32, String)>,
 }
 
-pub const LAYER_NAMES: [&str; 2] = ["forced to change", "spec diff type"];
+pub const LAYER_NAMES: [&str; 6] = ["forced to change", "spec diff type", "intent alignment", "behavior on examples", "blast radius", "route"];
 
-pub fn decide(kind: &str, reproofs: &[Reproof], changes: &[Change], enabled: [bool; 2]) -> Decision {
+/// A blast radius this big needs sign-off even for a strengthening.
+pub const SIGN_OFF_RADIUS: usize = 3;
+
+pub fn decide(kind: &str, reproofs: &[Reproof], changes: &[Change], wf_proved: bool, enabled: [bool; 6]) -> Decision {
     let touched = |name: &str| changes.iter().any(|c| c.old.as_deref() == Some(name));
     let broken: Vec<&str> = reproofs.iter().filter(|r| r.result == "counterexample" && !touched(&r.name)).map(|r| r.name.as_str()).collect();
     let keeps_promises = kind == "refactor" || kind == "optimization";
@@ -102,7 +118,10 @@ pub fn decide(kind: &str, reproofs: &[Reproof], changes: &[Change], enabled: [bo
             };
             match c.change.as_str() {
                 "add" => v("pass", format!("{what}: a new spec.")),
-                "strengthen" => v("pass", format!("{what}: Lean proved the new spec implies the old one on every well-formed trace.")),
+                "strengthen" if wf_proved => v("pass", format!("{what}: Lean proved the new spec implies the old one on every well-formed trace.")),
+                "strengthen" => v("flag", format!(
+                    "{what}: Lean proved the new spec implies the old one on every well-formed trace, but this model's runs are only checked to be well-formed on small runs."
+                )),
                 weak => match &c.requirement {
                     Some(r) => v("flag", format!("{what}: a {weak}, justified by {r}. Needs a person's sign-off.")),
                     None => v("reject", format!("{what}: a {weak} must name the ticket requirement that justifies it.")),
@@ -120,6 +139,87 @@ pub fn decide(kind: &str, reproofs: &[Reproof], changes: &[Change], enabled: [bo
     Decision { layer1, layer2, blocked }
 }
 
+/// What layers 3 to 5 look at, beyond layers 1 and 2.
+#[derive(Clone, Debug, Default)]
+pub struct Later {
+    /// Layer 3 findings, one sentence each; `None` if the checklist didn't run.
+    pub intent: Option<Vec<String>>,
+    /// Drafts the model breaks (kernel-checked): bugs in the code.
+    pub bugs: Vec<String>,
+    /// Mutants no spec rejected: (name, what the bug is).
+    pub survivors: Vec<(String, String)>,
+    pub mutants: usize,
+    /// For each changed locked spec, the facts that depend on it.
+    pub dependents: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Routing {
+    pub layer3: Verdict,
+    pub layer4: Verdict,
+    pub layer5: Verdict,
+    /// Its verdict is the review level: `light`, `standard` or `sign-off`.
+    pub layer6: Verdict,
+    /// Layer 4 found a bug in the code: the PR is not admitted.
+    pub bug: Option<String>,
+}
+
+pub fn route(d: &Decision, later: &Later, enabled: [bool; 6]) -> Routing {
+    let layer3 = match &later.intent {
+        None => v("pass", "No new specs to check against the ticket.".into()),
+        Some(f) if f.is_empty() => v("pass", "Every requirement is covered, and every new spec says what its doc says.".into()),
+        Some(f) => v("flag", f.join(" ")),
+    };
+    let layer4 = if !later.bugs.is_empty() {
+        v("reject", format!(
+            "The model breaks {} on a kernel-checked run: a bug in the code, reported on the PR with the run.",
+            later.bugs.join(", ")
+        ))
+    } else if !later.survivors.is_empty() {
+        let list: Vec<String> = later.survivors.iter().map(|(n, note)| format!("{n} ({note})")).collect();
+        v("flag", format!("{} of {} mutants pass every spec: {}.", later.survivors.len(), later.mutants, list.join("; ")))
+    } else if later.mutants > 0 {
+        v("pass", format!("Every spec has a well-formed bad example, and some spec rejects each of the {} mutants.", later.mutants))
+    } else {
+        v("pass", "Every spec has a well-formed bad example. No mutants for this PR.".into())
+    };
+    let widest = later.dependents.iter().map(|(_, ds)| ds.len()).max().unwrap_or(0);
+    let layer5 = if later.dependents.is_empty() {
+        v("pass", "No locked spec changes.".into())
+    } else {
+        let list: Vec<String> = later.dependents.iter().map(|(n, ds)| {
+            if ds.is_empty() { format!("nothing depends on {n}") } else { format!("{} depend{} on {n} ({})", ds.len(), if ds.len() == 1 { "s" } else { "" }, ds.join(", ")) }
+        }).collect();
+        v(if widest > 0 { "flag" } else { "pass" }, format!("{}.", list.join("; ")))
+    };
+    let on = |i: usize| enabled[i];
+    let flagged = |x: &Verdict, i: usize| on(i) && x.verdict == "flag";
+    let sign_off = (on(1) && d.layer2.iter().any(|x| x.verdict == "flag" && !x.reason.contains("only checked to be well-formed")))
+        || (on(4) && widest >= SIGN_OFF_RADIUS);
+    let standard = flagged(&d.layer1, 0)
+        || d.layer2.iter().any(|x| flagged(x, 1))
+        || flagged(&layer3, 2)
+        || flagged(&layer4, 3)
+        || flagged(&layer5, 4);
+    let layer6 = if !on(5) {
+        v("standard", "Routing is off: every PR gets the standard review.".into())
+    } else if sign_off {
+        v("sign-off", "A declared weakening or removal, or a change many facts depend on: a person signs off on each change with the requirement that justifies it.".into())
+    } else if standard {
+        let why: Vec<&str> = [(&d.layer1, 0, "layer 1"), (&layer3, 2, "layer 3"), (&layer4, 3, "layer 4"), (&layer5, 4, "layer 5")]
+            .iter()
+            .filter(|(x, i, _)| flagged(x, *i))
+            .map(|(_, _, n)| *n)
+            .chain(d.layer2.iter().any(|x| flagged(x, 1)).then_some("layer 2"))
+            .collect();
+        v("standard", format!("Flagged by {}: review each new spec with its examples, back-translation and flags.", why.join(", ")))
+    } else {
+        v("light", "Add-only, aligned with the ticket, every mutant rejected: a quick read of each new statement.".into())
+    };
+    let bug = (on(3) && layer4.verdict == "reject").then(|| layer4.reason.clone());
+    Routing { layer3, layer4, layer5, layer6, bug }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,18 +230,18 @@ mod tests {
     fn c(old: Option<&str>, new: Option<&str>, change: &str, req: Option<&str>) -> Change {
         Change { old: old.map(Into::into), new: new.map(Into::into), change: change.into(), requirement: req.map(Into::into) }
     }
-    const ON: [bool; 2] = [true, true];
+    const ON: [bool; 6] = [true; 6];
 
     #[test]
     fn a_refactor_that_keeps_everything_passes() {
-        let d = decide("refactor", &[r("a", "external", "proved"), r("b", "external", "proved")], &[], ON);
+        let d = decide("refactor", &[r("a", "external", "proved"), r("b", "external", "proved")], &[], true, ON);
         assert_eq!(d.layer1.verdict, "pass");
         assert!(d.blocked.is_none());
     }
 
     #[test]
     fn a_broken_locked_spec_without_a_declared_change_is_rejected() {
-        let d = decide("feature", &[r("order", "external", "counterexample")], &[], ON);
+        let d = decide("feature", &[r("order", "external", "counterexample")], &[], true, ON);
         assert_eq!(d.blocked.unwrap().0, 1);
     }
 
@@ -151,6 +251,7 @@ mod tests {
             "feature",
             &[r("order", "external", "counterexample")],
             &[c(Some("order"), Some("order2"), "weaken", Some("R1"))],
+            true,
             ON,
         );
         assert_eq!(d.layer1.verdict, "pass");
@@ -160,29 +261,29 @@ mod tests {
 
     #[test]
     fn a_weakening_without_a_requirement_is_rejected_by_layer_2() {
-        let d = decide("feature", &[r("order", "external", "counterexample")], &[c(Some("order"), Some("o2"), "weaken", None)], ON);
+        let d = decide("feature", &[r("order", "external", "counterexample")], &[c(Some("order"), Some("o2"), "weaken", None)], true, ON);
         assert_eq!(d.blocked.unwrap().0, 2);
     }
 
     #[test]
     fn a_refactor_may_not_change_an_external_spec_that_still_holds() {
-        let d = decide("refactor", &[r("a", "external", "proved")], &[c(Some("a"), Some("a2"), "strengthen", None)], ON);
+        let d = decide("refactor", &[r("a", "external", "proved")], &[c(Some("a"), Some("a2"), "strengthen", None)], true, ON);
         assert_eq!(d.blocked.unwrap().0, 1);
         // An internal one it may.
-        let d = decide("refactor", &[r("a", "internal", "proved")], &[c(Some("a"), Some("a2"), "strengthen", None)], ON);
+        let d = decide("refactor", &[r("a", "internal", "proved")], &[c(Some("a"), Some("a2"), "strengthen", None)], true, ON);
         assert!(d.blocked.is_none());
     }
 
     #[test]
     fn a_layer_that_is_off_records_but_does_not_block() {
-        let d = decide("feature", &[r("order", "external", "counterexample")], &[], [false, true]);
+        let d = decide("feature", &[r("order", "external", "counterexample")], &[], true, [false, true, true, true, true, true]);
         assert_eq!(d.layer1.verdict, "reject");
         assert!(d.blocked.is_none());
     }
 
     #[test]
     fn bounded_only_reproofs_are_flagged() {
-        let d = decide("feature", &[r("a", "external", "bounded_ok")], &[c(None, Some("n"), "add", Some("R1"))], ON);
+        let d = decide("feature", &[r("a", "external", "bounded_ok")], &[c(None, Some("n"), "add", Some("R1"))], true, ON);
         assert_eq!(d.layer1.verdict, "flag");
         assert_eq!(d.layer2[0].verdict, "pass");
     }
@@ -190,7 +291,7 @@ mod tests {
     #[test]
     fn a_declared_break_is_counted_not_called_reproved() {
         let rs = [r("a", "external", "proved"), r("order", "external", "counterexample")];
-        let d = decide("feature", &rs, &[c(Some("order"), Some("order1"), "weaken", Some("R3"))], ON);
+        let d = decide("feature", &rs, &[c(Some("order"), Some("order1"), "weaken", Some("R3"))], true, ON);
         assert_eq!(d.layer1.verdict, "pass");
         assert!(d.layer1.reason.starts_with("1 of 2 locked specs re-proved"), "{}", d.layer1.reason);
         assert!(d.layer1.reason.contains("order"));
@@ -198,8 +299,56 @@ mod tests {
 
     #[test]
     fn a_refactor_cannot_declare_away_a_broken_external_spec() {
-        let d = decide("refactor", &[r("order", "external", "counterexample")], &[c(Some("order"), Some("o2"), "weaken", Some("R1"))], ON);
+        let d = decide("refactor", &[r("order", "external", "counterexample")], &[c(Some("order"), Some("o2"), "weaken", Some("R1"))], true, ON);
         assert_eq!(d.layer1.verdict, "reject");
         assert!(d.blocked.is_some());
+    }
+
+    fn add_only() -> Decision {
+        decide("feature", &[r("a", "external", "proved")], &[c(None, Some("n"), "add", Some("R1"))], true, ON)
+    }
+
+    #[test]
+    fn add_only_and_aligned_routes_to_a_light_review() {
+        let r = route(&add_only(), &Later { intent: Some(vec![]), mutants: 2, ..Default::default() }, ON);
+        assert_eq!(r.layer6.verdict, "light");
+        assert!(r.bug.is_none());
+    }
+
+    #[test]
+    fn a_misaligned_spec_or_a_surviving_mutant_routes_to_standard() {
+        let r = route(&add_only(), &Later { intent: Some(vec!["R2: no spec covers it.".into()]), mutants: 2, ..Default::default() }, ON);
+        assert_eq!((r.layer3.verdict.as_str(), r.layer6.verdict.as_str()), ("flag", "standard"));
+        let r = route(&add_only(), &Later { intent: Some(vec![]), mutants: 2, survivors: vec![("m".into(), "skips notify".into())], ..Default::default() }, ON);
+        assert_eq!((r.layer4.verdict.as_str(), r.layer6.verdict.as_str()), ("flag", "standard"));
+        // With layer 4 off, the same survivor is logged but doesn't raise the level.
+        let mut off = ON;
+        off[3] = false;
+        assert_eq!(route(&add_only(), &Later { intent: Some(vec![]), mutants: 2, survivors: vec![("m".into(), "x".into())], ..Default::default() }, off).layer6.verdict, "light");
+    }
+
+    #[test]
+    fn a_bug_in_the_code_stops_the_pr() {
+        let r = route(&add_only(), &Later { bugs: vec!["n".into()], ..Default::default() }, ON);
+        assert_eq!(r.layer4.verdict, "reject");
+        assert!(r.bug.is_some());
+    }
+
+    #[test]
+    fn a_declared_weakening_or_a_wide_change_needs_sign_off() {
+        let d = decide("feature", &[r("order", "external", "counterexample")], &[c(Some("order"), Some("o1"), "weaken", Some("R3"))], true, ON);
+        assert_eq!(route(&d, &Later::default(), ON).layer6.verdict, "sign-off");
+        let d = decide("feature", &[r("a", "external", "proved")], &[c(Some("a"), Some("a2"), "strengthen", None)], true, ON);
+        let wide = Later { dependents: vec![("a".into(), vec!["x".into(), "y".into(), "z".into()])], ..Default::default() };
+        assert_eq!(route(&d, &wide, ON).layer6.verdict, "sign-off");
+        let narrow = Later { dependents: vec![("a".into(), vec!["x".into()])], ..Default::default() };
+        assert_eq!(route(&d, &narrow, ON).layer6.verdict, "standard");
+    }
+
+    #[test]
+    fn a_strengthening_without_a_wf_proof_is_flagged_but_not_sign_off() {
+        let d = decide("feature", &[r("a", "external", "proved")], &[c(Some("a"), Some("a2"), "strengthen", None)], false, ON);
+        assert_eq!(d.layer2[0].verdict, "flag");
+        assert_eq!(route(&d, &Later::default(), ON).layer6.verdict, "standard");
     }
 }

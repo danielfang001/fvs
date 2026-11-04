@@ -591,7 +591,96 @@ retires the spec with no successor.
   (`callsWithinPool`, `takenInOrder`, `takenOnce`), all proved. $11.52,
   55 minutes. Answer key clean.
 
-**Not in M3:** the "new model behaves like the old one" lemma (planned for
-M4, where PR 3's one-worker case is the first that needs it), and proving the
-model satisfies `WF` (needed for a strengthening to count on this model; today
-`WF` is bounded-checked on every model).
+**Not in M3**, and still to do:
+- **M4 itself** (from the brief): gate layers 3 to 6 (intent alignment,
+  behavior on examples, blast radius, routing), then PRs 4 to 8.
+- **Two smaller items**, which fit into M4 but aren't its main part:
+  - the "new model behaves like the old one" lemma, which the brief puts in
+    the draft step (for example, PR 3 with one worker acts like PR 2);
+  - a Lean proof that every run of a model is well-formed (`WF`). A
+    strengthening proof only covers well-formed traces, and today `WF` is
+    checked on small runs only.
+
+## 12. M4: gate layers 3 to 6
+
+The run order from PR 2 on: model → re-prove (layer 1) → **mutants** → specs →
+proofs → admission, which runs every check again, then **back-translation
+and checklist** (layer 3), and the gate decision for all six layers.
+
+**Layer 3, intent alignment** (`fvs-pipeline/src/intent.rs`). Two agent calls,
+each in its own folder, with no check tool:
+1. Back-translation. The folder has the spec files of every PR so far with
+   all comments, `doc`, `reason` and `requirement` strings and `covers` tags
+   removed, plus the fixed event vocabulary and spec library. The agent writes
+   what each new spec requires in plain English. It never sees the ticket.
+2. Checklist. The folder has the ticket, each new draft (doc, tags, and its
+   back-translation), the locked specs with how each fared on the new model,
+   and the removals. The agent writes `alignment.json`: per spec, whether the
+   doc matches the Lean and whether it promises more than the ticket asks;
+   per requirement, `yes`, `partly`, `no` or `n/a`.
+
+A mismatch, a requirement not fully covered, or a spec beyond the ticket is a
+flag. Layer 3 never blocks: its findings are judgments by a model, so they
+send the PR to a closer review. A step that doesn't finish is itself a flag.
+The back-translation and the flags are added to each spec node's checks.
+
+**Layer 4, behavior on examples.**
+- The specs check already requires a good example that is a model run and a
+  bad example for each draft. New: at least one bad example must be a
+  well-formed trace. A spec that only rejects impossible traces promises
+  nothing. This is how we check that a spec's conditions can actually occur;
+  it checks well-formed traces, not runs of the model.
+- **Model mutants.** After re-proving, a separate agent writes 2 or 3 mutants
+  of the new model (`Fvs.Mutant`: the same model with a different `step`),
+  each a plausible bug in this PR's diff, before any draft exists.
+  `fvs check mutants` requires each to build and keep the events well-formed.
+  The specs check runs each mutant against this PR's drafts, then the locked
+  specs, stopping at the first that rejects it (budget 100,000 per search).
+  Specs that don't hold on the model itself are left out: drafts the model
+  breaks, and locked specs this PR replaces or removes. A mutant no spec
+  rejects is fed back to the specs agent like a failure. If it remains at
+  admission, layer 4 flags it.
+- A draft the model breaks on a kernel-checked run is a bug in the code. The
+  gate records `bug_found` at layer 4, writes a finding with the run, and
+  doesn't admit the PR (as for PR 4's first commit).
+
+**Layer 5, blast radius:** for each changed locked spec, every node that
+depends on it through edges. Any dependent is a flag; 3 or more need
+sign-off. In toolq specs are rarely used to prove other facts, so this is
+usually empty.
+
+**Layer 6, route:** one review level, stored in `pr_runs.risk`.
+- `sign-off`: a declared weakening or removal, or a change with 3 or more
+  dependents. The reviewer approves a weakening by typing the requirement
+  that justifies it.
+- `standard`: anything flagged by layers 1 to 5. That includes a
+  strengthening when the model's runs aren't proved well-formed.
+- `light`: add-only, aligned with the ticket, every mutant rejected.
+
+`--gate-off 3,4,...` switches any layer off for the ablation. An off layer is
+still computed and logged, but never blocks or raises the level. With
+layer 6 off, every PR gets `standard`.
+
+**Facts about the model** (in the re-prove stage, optional):
+- `wf_V<k>` proves every run is well-formed. Without it a strengthening is
+  flagged, since `Implies WF` only covers well-formed traces.
+- `preserves_V<k>` proves that where `oldSetting` holds, every run of the new
+  model is a run of the previous one with the same events and the same
+  completeness. It becomes a lemma node (`preservation`), with an edge from
+  each of the two models.
+
+The library has `Fvs.Model.RefinesOn`, the simulation rule `refinesOn_of_sim`
+(and `stuck_eq` for its last condition), and `satisfies_of_refinesOn`. In
+`docs/Mailbox.lean`, a second mailbox version inherits the first one's proof
+this way. Both facts are checked by statement, like spec theorems.
+`oldSetting` must hold on at least one config, or the bounded checks never
+test the old setting.
+
+**Limits.**
+- Layer 3's verdicts come from a model, and are only as good as its reading.
+- Layer 4's mutants are written by a model too. A mutant that behaves like
+  the correct code survives every spec; the specs agent can say so, but the
+  flag stays for the reviewer.
+- Mutants differ from the benchmark's code mutants (M5). These are bugs in
+  the Lean model, used to check that the spec set has teeth before
+  admission.

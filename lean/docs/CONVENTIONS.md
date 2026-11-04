@@ -113,6 +113,11 @@ the spec must hold) and at least one **bad** example (the spec must be
 violated), usually a hand-written event list (`.trace events complete`)
 describing a scenario the ticket rules out. Build them from the ticket.
 
+At least one bad example per draft must be **well-formed** (`ref/Toolq/WF.lean`):
+a run that could happen, which the spec rules out. A spec that only rejects
+traces no run can produce (a task resolved before it was submitted) promises
+nothing.
+
 ## Proofs: `Graph/Proofs/PR<k>.lean`
 
 In namespace `Graph.Proofs`:
@@ -172,7 +177,33 @@ every caller-visible promise. Write drafts only for behavior the PR adds; a
 refactor may have none (`drafts := []`, `examples := []`). Always define
 `removals` (`[]` if none).
 
+**Facts about the model** (optional, recorded; put them in the proofs file):
+- `theorem wf_V<k> : Graph.V<k>.model.Satisfies (Fvs.Spec.ofPred Toolq.WF)`:
+  every run is well-formed. A `_strengthens` proof only covers well-formed
+  traces, so without this it counts for less.
+- `theorem preserves_V<k> : Fvs.Model.RefinesOn Graph.V<k>.model Graph.V<k-1>.model Graph.Proofs.PR<k>.oldSetting`,
+  with `def Graph.Proofs.PR<k>.oldSetting : Graph.V<k>.Config → Bool` the
+  setting the previous code had (one worker; `fun _ => true` for a refactor):
+  there, the new model behaves like the previous one. Prove it with
+  `Fvs.Model.refinesOn_of_sim` (relate each new state to an old one, match
+  each new step with old steps that emit the same events); `ref/Mailbox.lean`
+  has one. Where `oldSetting` is always true, `Fvs.Model.satisfies_of_refinesOn`
+  turns each earlier proof into a re-proof. `oldSetting` must hold on at least
+  one of `configs`.
+
+**Mutants** (`Graph/Mutants/PR<k>.lean`, namespace `Graph.PR<k>`): `def mutants
+: List (Fvs.Mutant Graph.V<k>.model)`, 2 or 3 copies of the model with one
+plausible bug each, written by a separate agent before the specs. Each changes
+`step`, keeps the events well-formed, and has a one-sentence `note`. The specs
+check runs every mutant against the drafts and the locked specs; a mutant no
+spec rejects is a bug the specs would let through. Never edit this file from
+the specs stage.
+
 **What stops a PR** (the gate): a locked spec the new model breaks with no
 declared change (a bug in the code, or a change of promise the PR didn't
 declare); a refactor or optimization that changes a caller-visible spec that
-still holds; a weakening or removal that names no ticket requirement.
+still holds; a weakening or removal that names no ticket requirement; a
+draft the model breaks on a kernel-checked run (a bug in the code). Other
+findings (a requirement no spec covers, a doc that says something the Lean
+doesn't, a mutant no spec rejects) don't stop the PR: they send it to a more
+careful review.

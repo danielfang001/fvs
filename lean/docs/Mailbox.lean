@@ -122,5 +122,87 @@ theorem takesBounded_holds : model.Satisfies takesBounded.ofExt := by
     simp only [Spec.ofExt, takesBounded]
     omega
 
+
+/-! ## A model mutant
+
+The model with one plausible bug: `take` forgets to empty the box. Some spec
+must reject it on a bounded run, here `takesBounded` (the same item is taken twice). -/
+
+def mutants : List (Mutant model) := [
+  { name := "takeKeepsItem", note := "take returns the item but leaves it in the box",
+    step := fun c s st => match st with
+      | .put => step c s .put
+      | .take => some s
+    deq := inferInstanceAs (DecidableEq Step) }
+]
+
+#guard mutants.all fun m => (m.model.boundedWithin takesBounded.ofExt { puts := 2 } 6 1000).counterexample.isSome
+
 end Mailbox
 
+/-! ## A second version, and the preservation lemma
+
+Version 2 counts puts in a new field and behaves the same. `preserves` relates
+each version-2 state to the version-1 state with the same `next` and `item`,
+so the version-1 proof carries over without being redone. -/
+
+namespace Mailbox2
+open Fvs Mailbox
+
+/-- Version 2 counts puts in a new field; behavior is unchanged. -/
+structure State where
+  next : Nat
+  item : Option Nat
+  puts : Nat
+  deriving Repr
+
+def step (c : Config) (s : State) : Step → Option State
+  | .put => if s.next > c.puts then none
+            else some { s with next := s.next + 1, puts := s.puts + 1, item := if s.item.isNone then some s.next else s.item }
+  | .take => some { s with item := none }
+
+def obs (_ : Config) (s : State) : Step → List Event
+  | .put => [.ext (.putCalled s.next), .ext (if s.item.isNone then .putOk s.next else .putFull s.next)]
+  | .take => [.ext (.took s.item)]
+
+def model : Model Ext Impl where
+  Config := Config
+  State := State
+  Step := Step
+  valid _ := true
+  init _ := { next := 1, item := none, puts := 0 }
+  initObs _ := []
+  step := step
+  candidates _ _ := [.put, .take]
+  complete _ _ st _ _ := by cases st <;> simp
+  obs := obs
+
+theorem preserves : model.RefinesOn Mailbox.model (fun _ => true) := by
+  apply Model.refinesOn_of_sim model Mailbox.model _ (fun (c : Config) => c)
+    (fun _ (s : State) (t : Mailbox.State) => s.next = t.next ∧ s.item = t.item)
+  · intro c _ _; rfl
+  · intro c _ _; exact ⟨⟨rfl, rfl⟩, rfl⟩
+  · intro c s t st s' _ _ ⟨hn, hi⟩ hs
+    refine ⟨[st], ?_⟩
+    cases st with
+    | put =>
+      simp only [model, step] at hs
+      split at hs
+      · contradiction
+      · rename_i hle
+        injection hs with hs; subst hs
+        refine ⟨{ t with next := t.next + 1, item := if t.item.isNone then some t.next else t.item }, ?_, ?_⟩
+        · simp [Model.execFrom, Mailbox.model, Mailbox.step, ← hn, hle, obs, Mailbox.obs, model, hi]
+        · simp [hn, hi]
+    | take =>
+      simp only [model, step] at hs
+      injection hs with hs; subst hs
+      exact ⟨{ t with item := none }, by simp [Model.execFrom, Mailbox.model, Mailbox.step, obs, Mailbox.obs, model, hi], by simp [hn]⟩
+  · intro c s t _ _ _
+    apply Model.stuck_eq
+    exact ⟨fun _ => ⟨.take, rfl⟩, fun _ => ⟨.take, rfl⟩⟩
+
+theorem takesBounded_v2 : model.Satisfies takesBounded.ofExt :=
+  Model.satisfies_of_refinesOn preserves takesBounded_holds
+
+end Mailbox2

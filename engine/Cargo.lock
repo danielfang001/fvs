@@ -551,6 +551,7 @@ dependencies = [
  "fvs-core",
  "fvs-lean",
  "serde",
+ "serde_json",
  "serde_yaml",
  "sha2",
  "tempfile",

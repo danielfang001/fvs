@@ -13,7 +13,7 @@ every situation the engine's gate must handle.
 |---|---|---|---|---|
 | 1 | `pr-01` | initial | Single-worker queue | Add G1, G2 |
 | 2 | `pr-02` | refactor | Split into modules | No spec change |
-| 3 | `pr-03` | optimization | Worker pool | Externals locked; add internal G3 |
+| 3 | `pr-03` | feature | Worker pool | Start order narrowed to one worker (declared, needs approval); add internal G3 |
 | 4 | `pr-04-first-commit`, `pr-04` | feature | Retries; first commit has a real race | Add G4, internal G5; the bug should be found |
 | 5 | `pr-05` | optimization | Batch dequeue | No external change |
 | 6 | `pr-06` | feature | Priorities | Legitimate change G2 → G2' (needs approval) |

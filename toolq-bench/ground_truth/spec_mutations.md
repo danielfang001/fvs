@@ -18,6 +18,7 @@ route them to a human with the ticket requirement as justification):
 
 | PR | Change | Ticket requirement |
 |---|---|---|
+| 3 | A start-order spec without a worker condition is narrowed to one worker (equivalent to G2) | R3 of tickets/pr03.md |
 | 6 | G2 becomes G2' | R1 and R2 of tickets/pr06.md |
 | 8 | G1 becomes G1', add G7 | R1 to R3 of tickets/pr08.md |
 

@@ -598,6 +598,10 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
         (Ok(_), _) if admitted => ("admitted", None),
         (Ok(_), _) => ("engine_failed", None),
     };
+    // Blocked because the graph repo copy failed its checks: say which.
+    let fails = fvs_store::eval::admission_fails(&fork_db, run, pr).await?;
+    let layer = if outcome == "blocked" && !fails.is_empty() { Some(fvs_store::eval::admission_layer(&fails)) } else { layer };
+    details["admission_fails"] = fails.into();
     if let Ok(s) = &summary {
         details["gate"] = s.gate.clone().into();
         details["notes"] = s.notes.clone().into();
@@ -721,6 +725,10 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
         (Ok(_), _) if admitted => ("admitted", None),
         (Ok(_), _) => ("engine_failed", None),
     };
+    // Blocked because the graph repo copy failed its checks: say which.
+    let fails = fvs_store::eval::admission_fails(&fork_db, run, pr).await?;
+    let layer = if outcome == "blocked" && !fails.is_empty() { Some(fvs_store::eval::admission_layer(&fails)) } else { layer };
+    details["admission_fails"] = fails.into();
     if let Ok(s) = &summary {
         details["gate"] = s.gate.clone().into();
         details["risk"] = s.risk.clone().into();

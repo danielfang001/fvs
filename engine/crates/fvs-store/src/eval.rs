@@ -202,3 +202,21 @@ pub async fn rejecting_layers(pool: &Pool, pr_run_id: i64) -> Result<Vec<i64>> {
     Ok(sqlx::query_scalar("SELECT DISTINCT layer FROM gate_log WHERE pr_run_id = ? AND verdict = 'reject' ORDER BY layer")
         .bind(pr_run_id).fetch_all(pool).await?)
 }
+
+/// The FAIL lines of the last failed admission check of PR `pr` in `run`
+/// (when the graph repo copy failed its checks).
+pub async fn admission_fails(pool: &Pool, run: &str, pr: u32) -> Result<Vec<String>> {
+    let data: Option<String> = sqlx::query_scalar(
+        "SELECT data FROM events WHERE run_id = ? AND pr = ? AND kind = 'check_finished' AND json_extract(data, '$.stage') = 'admission' AND json_extract(data, '$.ok') = 0 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(run).bind(pr).fetch_optional(pool).await?;
+    let v: serde_json::Value = data.map(|d| serde_json::from_str(&d)).transpose()?.unwrap_or_default();
+    Ok(v["fails"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
+}
+
+/// The layer an admission-check failure belongs to: a draft's own example
+/// that no longer behaves as labeled is layer 4 (behavior on examples);
+/// anything else (a proof or re-proof that breaks) is layer 1.
+pub fn admission_layer(fails: &[String]) -> i64 {
+    if fails.iter().any(|f| f.contains(": expected violated, got holds") || f.contains(": expected holds, got violated")) { 4 } else { 1 }
+}

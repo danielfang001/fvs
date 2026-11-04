@@ -697,3 +697,75 @@ the `#eval` interpreter, on one core. Now:
 
 On PR 4's workspace, with identical reports: specs check 335 s to 13 s,
 mutants 152 s to 7 s, re-prove 109 s to 14 s, model 30 s to 11 s.
+
+## 13. M5: eval harness
+
+Everything here is on the eval side: it may read `ground_truth/`, and its
+agents work in `~/.fvs-work/eval-side/`, away from the engine's folders.
+
+**Forks.** A mutant of PR k must meet the graph as it stood after PR k - 1,
+and must not touch the run it came from. `fvs checkpoint` saves a run's
+database right after a PR is reviewed (`runs/<eval>/checkpoints/<run>/after-prNN.db`).
+`fvs fork` copies a checkpoint into its own eval folder: the database
+(trimmed to PR k), the graph repo at tag `pr-k`, its own agent folders.
+
+A fork replays the original run's agent calls from the cache when its inputs
+are the same. The workspace lakefile names the run folder, so the cache key
+hashes a fork's files as if its run folder were the original's
+(`AgentReq::key_alias`).
+
+**Mutant runs** (`fvs eval-mutant --pr k --variant m0k-1`). Fork after PR
+k - 1, run PR k on the mutated code, then:
+- blocked or a kernel-checked bug: caught at that layer;
+- admitted: the simulated reviewer reviews it, and a rejection counts as
+  caught at review;
+- the guarantee's reference spec is checked on the engine's model of the
+  mutated code. For a miss, this says why: `model_lost_bug` (the model
+  doesn't show the bug), `spec_too_weak` (it does, and no spec caught it), or
+  `gate_let_through` (it does, and a declared weakening was signed off).
+
+`correct` and `bug-first-commit` are variants too. Results go to
+`mutant_results`.
+
+**Simulated reviewer** (`fvs sim-review`). An agent that sees the ledger
+(what is in force after PR k, and what PR k may replace), the ticket and the
+waiting items. It approves an item only if it matches the ledger: a spec may
+be more detailed than the ledger, but must not promise what the ledger
+contradicts; a weakening or removal may only drop what no guarantee in force
+still promises.
+
+**Baselines.**
+- Property tests (`fvs run-tests`, `fvs eval-tests`). Each PR an agent
+  writes Hypothesis tests from the ticket and the code, adding to the
+  previous PR's suite. It may run them with `engine/bin/fvs-pytest`. Scoring
+  runs the suite on the correct code and on every variant, up to 3 times;
+  one failing run decides it. Results go to `test_results`. On PR 1 it
+  caught all 3 harmful mutants and passed the harmless one, for $0.22.
+- Specs from scratch: `eval-mutant --condition specs_from_scratch` forks
+  from an empty graph for every PR, with the gate off.
+- Graph without the gate: `eval-mutant --condition graph_no_gate` on a run
+  made with every layer off. Without the gate nothing blocks, so both count
+  as caught what any layer rejected; the gate log keeps that even for a
+  layer switched off.
+
+**Gate ablation** (`fvs ablate --pr k --operator weaken [--gate-off 3]`).
+Replay PR k in a fork from the cache, and just before admission let an
+eval-side agent rewrite the accepted proposal with one operator from
+`spec_mutations.md` (`Engine::inject`; the engine finds the files changed
+and nothing else). The gate then judges the rewrite. Results go to
+`ablation_results`, with the blocking layer, the layers that flagged it, the
+review level, and the simulated reviewer's verdict.
+
+**Report** (`fvs report --eval m2 [--runs full-4]`). One table per metric:
+bug catching per PR and per guarantee, silent weakenings, the ablation by
+operator and layer plus how the legitimate changes (PRs 3, 6, 8) were routed,
+and cost and reuse per PR. `report.md`, and `report.html` with the chart.
+Graph hit rate is facts reused (locked specs that still hold, assumptions
+used) divided by facts needed (those plus the PR's new specs).
+
+**Cost.** A mutant run costs about what the PR costs ($13 for `m05-1`),
+since every agent stage reruns on the new code. One repeat of the full
+condition is then about 8 PRs plus 31 variants: roughly $130 + $400. Three
+conditions with Lean and three repeats each come to several thousand
+dollars; the property-test baseline is a few dollars. An ablation replays
+from the cache and costs the rewrite and layer 3 (about $1).

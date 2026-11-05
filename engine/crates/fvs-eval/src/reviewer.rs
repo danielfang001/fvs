@@ -20,6 +20,10 @@ pub struct Item {
     pub lean: String,
     /// A declared replacement or removal: what it replaces, and why.
     pub change: Option<Change>,
+    /// What the gate's automatic checks flagged about this item, as
+    /// "layer N: reason".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gate: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -81,6 +85,7 @@ pub fn prompt(pr: u32) -> String {
 Approve an item if and only if it matches the ledger:
 - A spec may be more detailed than the ledger, or be an internal fact about the implementation, as long as everything it promises is true of code that keeps every guarantee in force. Reject a spec that promises something the ledger contradicts, or that only holds for buggy code.
 - A declared weakening or removal drops promises. Approve it only if what it drops is not promised by any guarantee in force after this PR (for example, the ledger replaces that guarantee in this PR, or the old spec promised more than any guarantee). Reject it if it gives up something a guarantee in force still promises.
+- `gate` lists what the engine's automatic checks flagged about an item. A flag is a lead, not a verdict: check it against the Lean, and reject if it is right.
 - Judge the Lean, not the doc. A doc that says more than the Lean is not a reason to reject; a Lean statement that promises less than a guarantee it replaces is.
 - An observation function says which events the code emits. Approve it unless its doc or Lean shows it hides behavior a guarantee is about.
 - `lost_proof`: a locked spec that was proved on the previous model has only small-run checks on this one. Approve keeping it unproved only if the details give a real reason the proof could not be redone on this model. Reject it if no reason is given, or if what the agent said doesn't match (for example, it says it proved the spec but no proof is there).

@@ -859,6 +859,7 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
                 old_name: c.old_label.clone().unwrap_or_default(),
                 old_statement: c.old_statement.clone().unwrap_or_default(),
             }),
+            gate: vec![],
         })
         .collect();
     for c in &removals {
@@ -869,7 +870,21 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
             doc: format!("Remove locked spec {}.", c.old_label.as_deref().unwrap_or("?")),
             lean: String::new(),
             change: Some(Change { kind: "remove".into(), requirement: c.requirement.clone(), old_name: c.old_label.clone().unwrap_or_default(), old_statement: c.old_statement.clone().unwrap_or_default() }),
+            gate: vec![],
         });
+    }
+    // Each item gets the gate flags about it: by its spec change, or naming it.
+    if let Some((id, _)) = fvs_store::eval::latest_pr_run(&pool, run, pr).await? {
+        let flags = fvs_store::eval::gate_flags(&pool, id).await?;
+        for it in items.iter_mut() {
+            let short = it.id.rsplit('.').next().unwrap_or(&it.id).to_string();
+            let named = regex::Regex::new(&format!(r"\b{}\b", regex::escape(&short))).unwrap();
+            it.gate = flags
+                .iter()
+                .filter(|(_, k, r)| k.as_deref() == Some(it.id.as_str()) || named.is_match(r))
+                .map(|(l, _, r)| format!("layer {l}: {r}"))
+                .collect();
+        }
     }
     let questions: Vec<_> = fvs_store::graph::pending_gate_questions(&pool, run).await?.into_iter().filter(|q| q.pr == pr as i64).collect();
     for q in &questions {
@@ -880,6 +895,7 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
             doc: q.question.clone(),
             lean: q.details.clone().unwrap_or_default(),
             change: None,
+            gate: vec![],
         });
     }
     if items.is_empty() {

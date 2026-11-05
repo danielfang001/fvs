@@ -190,6 +190,18 @@ pub async fn flagged_layers(pool: &Pool, pr_run_id: i64) -> Result<Vec<i64>> {
         .bind(pr_run_id).fetch_all(pool).await?)
 }
 
+/// What the switched-on gate layers flagged or rejected on a PR run: (layer,
+/// the spec change's new spec key if any, the reason text).
+pub async fn gate_flags(pool: &Pool, pr_run_id: i64) -> Result<Vec<(i64, Option<String>, String)>> {
+    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT g.layer, (SELECT n.key FROM spec_changes c JOIN nodes n ON n.id = c.new_spec WHERE c.id = g.spec_change_id),
+                json_extract(g.details, '$.reason')
+         FROM gate_log g WHERE g.pr_run_id = ? AND g.enabled = 1 AND g.verdict IN ('flag', 'reject') ORDER BY g.layer, g.id",
+    )
+    .bind(pr_run_id).fetch_all(pool).await?;
+    Ok(rows.into_iter().filter_map(|(l, k, r)| Some((l, k, r?))).collect())
+}
+
 /// The review level a PR run was routed to.
 pub async fn pr_risk(pool: &Pool, pr_run_id: i64) -> Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT risk FROM pr_runs WHERE id = ?").bind(pr_run_id).fetch_one(pool).await?)

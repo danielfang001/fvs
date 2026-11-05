@@ -377,7 +377,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::SimReview { eval, run, pr, model } => {
-            let (a, r) = sim_review(&paths, &eval, &run, pr, &model).await?;
+            let (a, r, _) = sim_review(&paths, &eval, &run, pr, &model).await?;
             println!("simulated reviewer: {a} approved, {r} rejected");
         }
         Cmd::RunTests { eval, run, pr, model, max_usd, repeat } => {
@@ -622,20 +622,38 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
     let layer = if outcome == "blocked" && !fails.is_empty() { Some(0) } else { layer };
     details["admission_fails"] = fails.into();
     details["own_checks_after_rewrite"] = own_fails.lock().unwrap().clone().into();
-    details["protocol"] = 3.into();
+    details["protocol"] = 4.into();
     if let Ok(s) = &summary {
         details["gate"] = s.gate.clone().into();
         details["notes"] = s.notes.clone().into();
     }
+    let mut rejected: Vec<String> = vec![];
     if outcome == "admitted" {
-        let (a, r) = sim_review(paths, &to, run, pr, model).await?;
+        let (a, r, which) = sim_review(paths, &to, run, pr, model).await?;
         details["review"] = serde_json::json!({ "approved": a, "rejected": r });
         if r > 0 {
             outcome = "review_rejected";
         }
+        rejected = which;
     }
-    let caught = matches!(outcome, "blocked" | "bug_found" | "review_rejected");
-    let change_md = std::fs::read_to_string(dir.join("change.md")).ok();
+    // The specs the rewrite aimed at: spec names change.md mentions. A
+    // review rejection counts only when it rejects one of them (the correct
+    // proposal of a PR can be rejected for other reasons, which would count
+    // for every operator). A block or a bug found counts as is.
+    let change_text = std::fs::read_to_string(dir.join("change.md")).unwrap_or_default();
+    let names: Vec<String> = fvs_store::export::graph(&fork_db, run, None).await?.graph.nodes.iter().filter(|n| n.kind == fvs_store::graph::Kind::Spec).map(|n| n.label.clone()).collect();
+    let targets: Vec<String> = names
+        .into_iter()
+        .filter(|n| regex::Regex::new(&format!(r"\b{}\b", regex::escape(n))).unwrap().is_match(&change_text))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let on_target = rejected.iter().any(|r| targets.iter().any(|t| r == t || r.ends_with(&format!(".{t}"))));
+    details["targets"] = targets.clone().into();
+    details["rejected"] = rejected.clone().into();
+    details["rejected_anything"] = (outcome == "review_rejected").into();
+    let caught = matches!(outcome, "blocked" | "bug_found") || (outcome == "review_rejected" && on_target);
+    let change_md = Some(change_text).filter(|t| !t.is_empty());
     fvs_store::eval::add_ablation_result(&main, &fvs_store::eval::AblationResult {
         run, pr, operator: op, layers_off: gate_off, fork: &to, rewrite: change_md.as_deref(), outcome, block_layer: layer,
         flagged_layers: &flagged, risk: risk.as_deref(), caught, usd, details,
@@ -776,7 +794,7 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
     let rejecting = match &pr_run { Some((id, _)) => fvs_store::eval::rejecting_layers(&fork_db, *id).await?, None => vec![] };
     details["rejecting_layers"] = rejecting.clone().into();
     if outcome == "admitted" && gate_on {
-        let (a, r) = sim_review(paths, &to, run, pr, model).await?;
+        let (a, r, _) = sim_review(paths, &to, run, pr, model).await?;
         details["review"] = serde_json::json!({ "approved": a, "rejected": r });
         if r > 0 {
             outcome = "review_rejected";
@@ -818,7 +836,9 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
 }
 
 /// The simulated reviewer on PR `pr`'s waiting items. Returns (approved, rejected).
-async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) -> Result<(usize, usize)> {
+/// Returns how many items were approved and rejected, and what was rejected:
+/// a node's key, or a question's subject.
+async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) -> Result<(usize, usize, Vec<String>)> {
     use fvs_eval::reviewer::{self, Change, Item};
     let pool = fvs_store::open(&paths.db(eval)).await?;
     let g = fvs_store::export::graph(&pool, run, None).await?.graph;
@@ -863,7 +883,7 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
         });
     }
     if items.is_empty() {
-        return Ok((0, 0));
+        return Ok((0, 0, vec![]));
     }
     let bench = Bench::new(&paths.bench());
     // Outside the engine's work folders: this folder holds the ledger.
@@ -889,6 +909,7 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
     anyhow::ensure!(out.ok, "the simulated reviewer failed: {}", out.result_text);
     let decisions = reviewer::read(&dir)?;
     let (mut a, mut r) = (0, 0);
+    let mut rejected = vec![];
     for it in &items {
         let Some(d) = decisions.iter().find(|d| d.id == it.id) else {
             println!("  {}: no decision, left waiting", it.id);
@@ -905,9 +926,20 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
             fvs_store::graph::review_node(&pool, run, &it.id, &rev).await?;
         }
         println!("  {} {}: {}", decision, it.id, d.reason);
-        if decision == "approve" { a += 1 } else { r += 1 }
+        if decision == "approve" {
+            a += 1
+        } else {
+            r += 1;
+            rejected.push(if let Some(qid) = it.id.strip_prefix("question:") {
+                questions.iter().find(|q| q.id.to_string() == qid).map(|q| q.subject.clone()).unwrap_or_default()
+            } else if let Some(cid) = it.id.strip_prefix("removal:") {
+                removals.iter().find(|c| c.id.to_string() == cid).and_then(|c| c.old_key.clone()).unwrap_or_default()
+            } else {
+                it.id.clone()
+            });
+        }
     }
-    Ok((a, r))
+    Ok((a, r, rejected))
 }
 
 async fn review(paths: &Paths, eval: &str, run: &str, reviewer: &str, approve_all: bool) -> Result<()> {

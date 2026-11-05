@@ -37,6 +37,10 @@ pub struct Locked {
     pub pr: u32,
     pub index: usize,
     pub level: String,
+    /// Proved on the previous admitted PR's model: the re-prove check then
+    /// needs a proof on this one, or a written reason for leaving it out.
+    #[serde(default)]
+    pub was_proved: bool,
 }
 
 impl Locked {
@@ -631,7 +635,111 @@ fn check_reprove(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
             out.push(format!("info a bounded run breaks locked spec: {r}"));
         }
     }
+    lost_proofs(pkg, out)
+}
+
+/// A locked spec proved on the previous model must be proved or refuted on
+/// this one (or broken on a bounded run). If not, the engine tries the old
+/// proof itself, with the old model's name replaced by the new one: if that
+/// goes through, the proof was simply not redone (FAIL). Otherwise the
+/// proofs file must say why the spec is left out, on a line
+/// `-- left out: <name>: <reason>`.
+fn lost_proofs(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
+    let (v, k) = (pkg.v(), pkg.prk());
+    let src = std::fs::read_to_string(pkg.proofs_file()).unwrap_or_default();
+    let reasons = left_out(&src);
+    let names: Vec<String> = pkg.locked.iter().filter(|l| l.was_proved).map(|l| l.name.clone()).collect();
+    let proved = proved(out, &v, &names);
+    let refuted = refuted(out);
+    let missing: Vec<String> = names
+        .into_iter()
+        .filter(|n| {
+            let broken = out.iter().any(|l| l.starts_with(&format!("info a bounded run breaks locked spec: {n} |")));
+            !(proved.contains(n) || refuted.contains(n) || broken)
+        })
+        .collect();
+    let old_ok = old_proofs_hold(pkg, &missing, out)?;
+    for n in &missing {
+        if let Some(q) = old_ok.get(n) {
+            out.push(format!(
+                "FAIL {n}: the V{q} proof `{n}_V{q}` goes through on {v} as it is (with V{q} renamed to {v}). Add it to Graph/Proofs/{k}.lean."
+            ));
+            continue;
+        }
+        match reasons.get(n) {
+            Some(r) => out.push(format!("info {n} was proved on the previous model and is left out here: {r}")),
+            None => out.push(format!(
+                "FAIL {n} was proved on the previous model and has no proof on {v}. Adapt the earlier proof in \
+Graph/Proofs/, or, if it can't be redone on this model, add a line `-- left out: {n}: <why>` to Graph/Proofs/{k}.lean."
+            )),
+        }
+    }
     Ok(())
+}
+
+/// For each name, the latest earlier proofs file with a theorem `<name>_V<q>`.
+/// Each such file is copied with `V<q>` renamed to this PR's model and run;
+/// returns the names whose renamed old proof uses only the allowed axioms,
+/// with the `q` it came from.
+fn old_proofs_hold(pkg: &Pkg, names: &[String], out: &mut Vec<String>) -> Result<std::collections::HashMap<String, u32>> {
+    let mut found = std::collections::HashMap::new();
+    if names.is_empty() {
+        return Ok(found);
+    }
+    let mut by_file: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
+    for n in names {
+        let hit = (1..pkg.pr).rev().find(|q| {
+            let f = pkg.dir.join(format!("Graph/Proofs/PR{q:02}.lean"));
+            std::fs::read_to_string(f).is_ok_and(|s| theorem_names(&s).contains(&format!("{n}_V{q}")))
+        });
+        match hit {
+            Some(q) => by_file.entry(q).or_default().push(n.clone()),
+            None => out.push(format!("info {n}: no earlier proof file has `{n}_V<n>`, so the old proof was not retried")),
+        }
+    }
+    for (q, ns) in by_file {
+        let old = std::fs::read_to_string(pkg.dir.join(format!("Graph/Proofs/PR{q:02}.lean")))?;
+        let mut src = rename_model(&old, q, pkg.pr);
+        src.push('\n');
+        for n in &ns {
+            src.push_str(&format!("#print axioms Graph.Proofs.{n}_V{}\n", pkg.pr));
+        }
+        let (_, text) = pkg.eval(&format!("RetryOldProofs{q:02}"), &src, Duration::from_secs(900))?;
+        for n in ns {
+            let full = format!("'Graph.Proofs.{n}_V{}'", pkg.pr);
+            let ok = text
+                .lines()
+                .find(|l| l.contains(&full) && l.contains("depends on axioms"))
+                .is_some_and(|l| hygiene::parse_axioms(l).iter().all(|a| hygiene::ALLOWED_AXIOMS.contains(&a.as_str())))
+                || text.lines().any(|l| l.contains(&full) && l.contains("does not depend on any axioms"));
+            if ok {
+                found.insert(n, q);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// An old proofs file with model `V<q>` renamed to `V<pr>`: `Graph.V<q>`
+/// and every name ending in `_V<q>`.
+pub fn rename_model(src: &str, q: u32, pr: u32) -> String {
+    let re = regex::Regex::new(&format!(r"(Graph\.V|_V){q}([^0-9]|$)")).unwrap();
+    src.lines()
+        .map(|l| re.replace_all(l, format!("${{1}}{pr}${{2}}").as_str()).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `-- left out: <name>: <reason>` lines of a proofs file. A reason
+/// shorter than 10 characters doesn't count.
+pub fn left_out(src: &str) -> std::collections::HashMap<String, String> {
+    src.lines()
+        .filter_map(|l| {
+            let (n, r) = l.trim().strip_prefix("-- left out:")?.split_once(':')?;
+            let r = r.trim();
+            (r.len() >= 10).then(|| (n.trim().trim_matches('`').to_string(), r.to_string()))
+        })
+        .collect()
 }
 
 /// PRs that locked specs come from, each once, in order.
@@ -909,7 +1017,7 @@ mod tests {
 
     #[test]
     fn locked_specs_name_their_draft() {
-        let l = Locked { name: "x".into(), pr: 1, index: 2, level: "external".into() };
+        let l = Locked { name: "x".into(), pr: 1, index: 2, level: "external".into(), was_proved: false };
         assert_eq!(l.term(), "(Graph.PR01.drafts[2]'(by decide)).spec");
     }
 
@@ -918,5 +1026,22 @@ mod tests {
         let src = "namespace Graph.Proofs\ntheorem a_V1 : True := trivial\n  theorem not_top : True := trivial\nprivate theorem b' : True := trivial\n\
 namespace PR02\ntheorem helper : True := trivial\nend PR02\ntheorem c_V2 : True := trivial\nend Graph.Proofs\ntheorem outside : True := trivial\n";
         assert_eq!(theorem_names(src), vec!["a_V1", "b'", "PR02.helper", "c_V2"]);
+    }
+
+    #[test]
+    fn left_out_lines_are_read() {
+        let src = "theorem a : True := trivial\n-- left out: allResolved: the new retry loop needs a new invariant\n-- left out: x: short\n";
+        let m = left_out(src);
+        assert_eq!(m.get("allResolved").map(String::as_str), Some("the new retry loop needs a new invariant"));
+        assert!(!m.contains_key("x"));
+    }
+
+    #[test]
+    fn old_proofs_are_renamed_to_the_new_model() {
+        let src = "import Graph.V4\nimport Graph.V3\ntheorem allResolved_V4 : Graph.V4.model.Satisfies x := foo_V4 bar_V41";
+        assert_eq!(
+            rename_model(src, 4, 5),
+            "import Graph.V5\nimport Graph.V3\ntheorem allResolved_V5 : Graph.V5.model.Satisfies x := foo_V5 bar_V41"
+        );
     }
 }

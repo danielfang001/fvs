@@ -8,6 +8,8 @@ pub struct Ctx<'a> {
     /// Locked specs from earlier PRs, by Lean name, with their doc sentence.
     pub locked: &'a [(String, String)],
     pub check: &'a str,
+    /// Locked specs proved on the previous model.
+    pub proved_before: &'a [String],
 }
 
 fn header(c: &Ctx) -> String {
@@ -57,7 +59,11 @@ names of code that didn't change, and don't import the previous model. Never edi
 /// Gate layer 1: re-prove the locked specs on the new model.
 pub fn reprove(c: &Ctx) -> String {
     let (v, k) = (format!("V{}", c.pr), format!("PR{:02}", c.pr));
-    let list: String = c.locked.iter().map(|(n, _)| format!("- `{n}_{v}`\n")).collect();
+    let list: String = c
+        .locked
+        .iter()
+        .map(|(n, _)| format!("- `{n}_{v}`{}\n", if c.proved_before.contains(n) { format!(" (proved on V{})", c.pr - 1) } else { String::new() }))
+        .collect();
     format!(
         "{h}\n## Your task: re-prove the locked specs on the new model\n\n\
 The model of this PR's code is `Graph/{v}.lean`; don't change it. Each locked spec was proved on an earlier \
@@ -69,7 +75,10 @@ Start from the earlier proofs and adapt them to the new model. Put your helper l
 false on the new model, prove that instead: `theorem <name>_{v}_false : ¬ Graph.{v}.model.Satisfies <its spec> \
 := Fvs.Witness.refutes _ _ (<config>) [<steps>] (by decide)`. That is important news (a bug in the code, or a \
 change of promise the PR has to declare), so don't hide it. If you can neither prove nor refute one, leave it \
-out; the engine runs a bounded check.\n\n\
+out; the engine runs a bounded check. A spec marked \"proved on V{p}\" had a proof on the previous model, so \
+adapt that proof. Leave one of those out only with a \
+line `-- left out: <name>: <why>` in your file, saying what in the new model stops the old proof; the check \
+fails without it, and a person reads the reason before the PR goes in.\n\n\
 Two facts about the model itself go in the same file, if you can prove them (they are recorded, and not \
 proving them is not a failure):\n\
 - `theorem wf_{v} : Graph.{v}.model.Satisfies (Fvs.Spec.ofPred Toolq.WF)` (`import Toolq.WF`): every run is \
@@ -296,12 +305,12 @@ mod tests {
     #[test]
     fn prompts_name_the_allowed_command() {
         let reqs = vec![("R1".to_string(), "x".to_string())];
-        let c = Ctx { pr: 1, kind: "initial", requirements: &reqs, locked: &[], check: "/x/fvs-check" };
+        let c = Ctx { pr: 1, kind: "initial", requirements: &reqs, locked: &[], check: "/x/fvs-check", proved_before: &[] };
         assert!(model(&c).contains("`/x/fvs-check model`"));
         assert!(specs(&c, None).contains("`/x/fvs-check specs`"));
         assert!(proofs(&c, &["a".into()], &[]).contains("`/x/fvs-check proofs`"));
         let locked = vec![("a".to_string(), "A.".to_string())];
-        let c2 = Ctx { pr: 2, kind: "feature", requirements: &reqs, locked: &locked, check: "/x/fvs-check" };
+        let c2 = Ctx { pr: 2, kind: "feature", requirements: &reqs, locked: &locked, check: "/x/fvs-check", proved_before: &[] };
         assert!(reprove(&c2).contains("`/x/fvs-check reprove`"));
         assert!(reprove(&c2).contains("`a_V2`"));
         assert!(specs(&c2, Some("- `a`: proved")).contains("def kind : Fvs.PrKind"));

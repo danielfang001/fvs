@@ -450,8 +450,11 @@ impl Engine<'_> {
         let assumptions: Vec<graph::Assumption> = serde_yaml::from_str(&vis.read_to_string(Path::new("interface/assumptions.yaml"))?)?;
         graph::seed_assumptions(self.pool, &self.cfg.run, &assumptions, pr).await?;
         let rows = graph::locked_spec_list(self.pool, &self.cfg.run).await?;
-        let locked: Vec<check::Locked> =
-            rows.iter().map(|l| check::Locked { name: l.name.clone(), pr: l.pr as u32, index: l.index as usize, level: l.level.clone() }).collect();
+        let mut locked: Vec<check::Locked> = vec![];
+        for l in &rows {
+            let was_proved = graph::was_proved(self.pool, &self.cfg.run, &l.key, pr).await?;
+            locked.push(check::Locked { name: l.name.clone(), pr: l.pr as u32, index: l.index as usize, level: l.level.clone(), was_proved });
+        }
         let locked_docs: Vec<(String, String)> = rows.iter().map(|l| (l.name.clone(), l.doc.clone())).collect();
 
         // 3. Agent stages.
@@ -460,7 +463,8 @@ impl Engine<'_> {
         let v = format!("V{pr}");
         // The prompts say `<script> model` etc.; the allowed command is built the same way in `stage`.
         let script = self.paths.root.join("engine/bin/fvs-check").display().to_string();
-        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked_docs, check: &script };
+        let proved_before: Vec<String> = locked.iter().filter(|l| l.was_proved).map(|l| l.name.clone()).collect();
+        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked_docs, check: &script, proved_before: &proved_before };
         let model = self.stage(&ws, pr_run_id, Kind::Model, Some(prompts::model(&c)), None, 0, &mut summary).await?;
         if !failures(&model.report).is_empty() {
             return self.fail(pr_run_id, &format!("model stage failed: {:?}", failures(&model.report)), summary).await;
@@ -601,9 +605,7 @@ impl Engine<'_> {
                 reproof_notes.insert(l.name.clone(), b.join("; "));
                 "bounded_ok"
             };
-            let key = rows.iter().find(|r| r.name == l.name).map(|r| r.key.clone()).unwrap_or_else(|| format!("Graph.Specs.{}", l.name));
-            let was_proved = graph::was_proved(self.pool, &self.cfg.run, &key, pr).await?;
-            reproofs.push(gate::Reproof { name: l.name.clone(), level: l.level.clone(), result: result.into(), was_proved });
+            reproofs.push(gate::Reproof { name: l.name.clone(), level: l.level.clone(), result: result.into(), was_proved: l.was_proved });
         }
         summary.reproved = reproofs.iter().filter(|r| r.result == "proved").map(|r| r.name.clone()).collect();
         summary.locked_broken = reproofs.iter().filter(|r| r.result == "counterexample").map(|r| r.name.clone()).collect();
@@ -694,7 +696,7 @@ impl Engine<'_> {
         self.admit(&pkg, pr_run_id, &tag, &drafts, &proved, &bound_of, &cex_of, &proofs_report, &specs_report, &model_report).await?;
         self.admit_gate(&pkg, pr_run_id, &rows, &reproofs, &reproof_notes, &changes, &decision, &routing).await?;
         self.admit_model_facts(&pkg, pr_run_id, &summary).await?;
-        self.ask_sign_off(pr, pr_run_id, &locked, &decision, &later, &reproof_notes, &summary).await?;
+        self.ask_sign_off(pr, pr_run_id, &ws.dir, &locked, &decision, &later, &reproof_notes, &summary).await?;
         for d in &drafts {
             let mut extra = vec![];
             if let Some(t) = aligned.translations.get(&d.name) {
@@ -723,6 +725,7 @@ impl Engine<'_> {
         &self,
         pr: u32,
         pr_run_id: i64,
+        ws: &Path,
         locked: &[check::Locked],
         decision: &gate::Decision,
         later: &gate::Later,
@@ -730,6 +733,8 @@ impl Engine<'_> {
         summary: &PrSummary,
     ) -> Result<()> {
         let said = summary.notes.iter().find_map(|n| n.strip_prefix("reprove: ")).unwrap_or("(no reply recorded)");
+        let k = format!("PR{pr:02}");
+        let reasons = check::left_out(&std::fs::read_to_string(ws.join(format!("Graph/Proofs/{k}.lean"))).unwrap_or_default());
         if self.cfg.gate_layers[0] {
             for name in &decision.lost_proofs {
                 let from = locked.iter().find(|l| &l.name == name).map(|l| l.pr).unwrap_or(0);
@@ -738,7 +743,10 @@ impl Engine<'_> {
                     "{name} (locked, PR {from}) was proved on V{}. On V{pr} it has no proof, only small-run checks. Approve keeping it unproved?",
                     pr - 1
                 );
-                let details = format!("Small-run checks on V{pr}: {bounds}\n\nWhat the agent that re-proves locked specs said: {said}");
+                let why = reasons.get(name).map(String::as_str).unwrap_or("(none written)");
+                let details = format!(
+                    "The re-prove agent's written reason for leaving it out: {why}\n\nSmall-run checks on V{pr}: {bounds}\n\nThe re-prove agent's reply: {said}"
+                );
                 graph::add_gate_question(self.pool, pr_run_id, "lost_proof", name, &q, &details).await?;
             }
         }

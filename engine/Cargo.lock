@@ -529,6 +529,7 @@ dependencies = [
  "fvs-llm",
  "fvs-pipeline",
  "fvs-store",
+ "regex",
  "serde_json",
  "serde_yaml",
  "tokio",

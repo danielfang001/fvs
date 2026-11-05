@@ -55,6 +55,8 @@ correct code.
 | `nodes` | `axiom` (written assumption), `model`, `observation` (a model's obs function), `lemma`, `spec` |
 | `model_sources` | file a model describes, with commit and step-to-lines map |
 | `edges` | "`dst` depends on `src`": `proves` (src used to prove dst), `assumes` (model dst relies on assumption src), `observes` (dst is the observation function of model src) |
+
+The graph API adds three edge types that link PRs, built from other tables when the graph is exported (not stored in `edges`, and not dependencies): `next_version` (model v(n-1) to model vn, from the served models), `replaces` (a locked spec to the spec a later PR replaced it with, from `spec_changes`, with `change` and `pr`), and `reproves` (a later model to an earlier PR's locked spec, from `proof_history`, with `result` and `pr`; one per model and spec).
 | `gate_attempts` | gate attempt per PR, as the frontend shows it |
 | `pr_reuse` | existing node a PR built on (also the graph hit rate's numerator) |
 | `proof_history` | locked spec re-proved (or bounded-checked) on a model version |

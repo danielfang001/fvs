@@ -54,8 +54,21 @@ pub struct CodeRef {
 pub struct Edge {
     pub from: String,
     pub to: String,
+    /// `proves`, `assumes`, `observes` (within one PR), or the edges that
+    /// link PRs: `next_version` (model v(n-1) to model vn), `replaces` (a
+    /// locked spec to the spec a later PR replaced it with), and `reproves`
+    /// (a later model to a locked spec it was checked against).
     #[serde(rename = "type")]
     pub kind: String,
+    /// `reproves` only: `proved`, `bounded` or `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<&'static str>,
+    /// `replaces` only: `weaken` or `strengthen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// `replaces` and `reproves`: the PR that made the link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u32>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -237,7 +250,41 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
     let mut edges = vec![];
     for r in sqlx::query("SELECT src, dst, kind FROM edges WHERE run_id = ? ORDER BY rowid").bind(run_id).fetch_all(pool).await? {
         if let (Some(f), Some(t)) = (key_of.get(&r.get::<i64, _>("src")), key_of.get(&r.get::<i64, _>("dst"))) {
-            edges.push(Edge { from: f.clone(), to: t.clone(), kind: r.get("kind") });
+            edges.push(Edge { from: f.clone(), to: t.clone(), kind: r.get("kind"), result: None, change: None, pr: None });
+        }
+    }
+    // Edges that link PRs. Model vn follows model v(n-1).
+    let mut models: Vec<(u32, String)> = nodes.iter().filter(|n| n.kind == Kind::Model).filter_map(|n| Some((n.added_in_pr?, n.id.clone()))).collect();
+    models.sort();
+    for w in models.windows(2) {
+        edges.push(Edge { from: w[0].1.clone(), to: w[1].1.clone(), kind: "next_version".into(), result: None, change: None, pr: Some(w[1].0) });
+    }
+    // A locked spec and the spec a later PR replaced it with.
+    for r in sqlx::query(
+        "SELECT c.old_spec, c.new_spec, c.change, p.pr FROM spec_changes c JOIN pr_runs p ON p.id = c.pr_run_id
+         WHERE p.run_id = ? AND p.variant = 'correct' AND c.change IN ('weaken', 'strengthen') ORDER BY c.id",
+    )
+    .bind(run_id).fetch_all(pool).await?
+    {
+        let (o, n) = (r.get::<Option<i64>, _>("old_spec"), r.get::<Option<i64>, _>("new_spec"));
+        if let (Some(f), Some(t)) = (o.and_then(|o| key_of.get(&o)), n.and_then(|n| key_of.get(&n))) {
+            edges.push(Edge { from: f.clone(), to: t.clone(), kind: "replaces".into(), result: None, change: Some(r.get("change")), pr: Some(r.get("pr")) });
+        }
+    }
+    // A later model checked against an earlier PR's locked spec.
+    for r in sqlx::query(
+        "SELECT h.spec_id, h.model_id, h.result, p.pr FROM proof_history h JOIN pr_runs p ON p.id = h.pr_run_id
+         JOIN nodes s ON s.id = h.spec_id JOIN nodes m ON m.id = h.model_id
+         WHERE p.run_id = ? AND p.variant = 'correct' AND s.introduced_pr < m.introduced_pr AND p.pr <= ? ORDER BY h.id",
+    )
+    .bind(run_id).bind(max).fetch_all(pool).await?
+    {
+        if let (Some(m), Some(sp)) = (key_of.get(&r.get::<i64, _>("model_id")), key_of.get(&r.get::<i64, _>("spec_id"))) {
+            let result = served_result(&r.get::<String, _>("result"));
+            let pr: u32 = r.get("pr");
+            // One edge per (model, spec): a later check of the same pair wins.
+            edges.retain(|e| !(e.kind == "reproves" && &e.from == m && &e.to == sp));
+            edges.push(Edge { from: m.clone(), to: sp.clone(), kind: "reproves".into(), result: Some(result), change: None, pr: Some(pr) });
         }
     }
 

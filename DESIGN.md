@@ -806,3 +806,39 @@ each fork made its own rewrite, so the runs aren't the same change. To fix:
 The two `drop` runs that removed a re-proof cleanly were admitted (PR 4 at
 sign-off, PR 5 at standard) and approved: a locked spec that loses its proof
 should need sign-off and show in review.
+
+**Protocol 4 (2026-11-04).** Changes since the first batch:
+- A locked spec proved on the previous model must be proved, refuted, or
+  broken on a bounded run. Otherwise the engine retries the old proof with
+  the model renamed (if it goes through, the check fails), and the proofs
+  file must give a `-- left out: <name>: <why>` reason. Before this, the
+  re-prove agent silently skipped proofs on correct code and the lost-proof
+  questions were noise.
+- A review rejection counts as a catch only when it rejects a spec the
+  rewrite targeted (named in its change note). Before this, vacuous at PR 4
+  "counted" because of an unrelated surviving mutant.
+- The simulated reviewer sees the flags of the switched-on layers on each
+  item.
+
+| case | all layers on | layer whose removal loses the catch |
+|---|---|---|
+| drop, PR 4 | blocked, own checks | none |
+| drop, PR 5 | lost-proof question rejected | 1 |
+| vacuous, PR 4 | rejected after layer 3's flag | 3 |
+| scope_creep, PR 4 | bug found, layer 4 | 4 |
+| refactor_edit, PR 5 | blocked, layer 1 | none (review still rejects) |
+| weaken, PR 3 | blocked, layer 1 (edited PR 1's file) | 1 |
+| weaken, PR 6 | missed | caught only with layer 2 off |
+
+Weaken at PR 6 (`<` to `≤`, dropping first-in-first-out among equal
+priorities) was flagged correctly by layer 3 in all 5 runs; the reviewer
+approved 4 times and rejected once on the same flag. One reviewer sample per
+case can't measure this.
+
+**Open, not built.** The system aims at the least human work, so a layer's
+finding should be settled by the engine where it can, not passed to sign-off:
+- a layer 3 "doc and Lean disagree" finding: send it back to the specs agent
+  to fix, and re-check, before any review;
+- a lost proof with a reason: have a separate agent try the proof once more
+  before asking anyone;
+- sample the simulated reviewer several times per case and report a rate.

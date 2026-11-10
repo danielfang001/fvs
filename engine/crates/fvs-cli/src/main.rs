@@ -81,6 +81,9 @@ enum Cmd {
         #[arg(long, default_value_t = 0)] repeat: u32,
         /// Gate layers to switch off (still computed and logged, never blocking), e.g. `--gate-off 1,2`.
         #[arg(long, value_delimiter = ',')] gate_off: Vec<u32>,
+        /// Reuse the agent calls of this run of the same eval where the inputs
+        /// are the same (the graph without the gate replays the full engine's).
+        #[arg(long)] replay_from: Option<String>,
     },
     /// Review new specs and observation functions waiting for a person.
     Review {
@@ -138,6 +141,9 @@ enum Cmd {
         /// `specs_from_scratch` starts every PR from an empty graph, and it and
         /// `graph_no_gate` run with every gate layer off.
         #[arg(long)] condition: Option<String>,
+        /// Reuse the agent calls, and the proofs seed, of this run of the
+        /// same eval (the graph without the gate replays the full engine's).
+        #[arg(long)] replay_from: Option<String>,
     },
     /// The property-test baseline on PR `pr`: an agent writes Hypothesis
     /// tests from the ticket and the code, adding to the suite of PR `pr - 1`.
@@ -262,13 +268,17 @@ async fn main() -> Result<()> {
             let n = fvs_pipeline::check::failures(&report).len();
             println!("{}", if n == 0 { "ALL OK".to_string() } else { format!("{n} FAIL") });
         }
-        Cmd::RunPr { eval, run, pr, variant, condition, model, max_usd, rounds, repeat, gate_off } => {
+        Cmd::RunPr { eval, run, pr, variant, condition, model, max_usd, rounds, repeat, gate_off, replay_from } => {
+            let key_alias = replay_from.map(|r| (paths.run_dir(&eval, &run).display().to_string(), paths.run_dir(&eval, &r).display().to_string()));
+            // Only the full engine gates; the baselines compute every layer and never block.
+            let gate_on = condition == "full";
             let cfg = fvs_pipeline::RunCfg {
                 eval, run, condition, model, repeat, rounds,
                 max_usd_per_call: max_usd,
                 call_timeout: Duration::from_secs(3600),
-                gate_layers: std::array::from_fn(|i| !gate_off.contains(&(i as u32 + 1))),
-                key_alias: None,
+                gate_layers: std::array::from_fn(|i| gate_on && !gate_off.contains(&(i as u32 + 1))),
+                key_alias,
+                seed: None,
             };
             let s = run_pr(&paths, cfg, pr, &variant).await?;
             println!("PR {pr}: drafts {:?}", s.drafts);
@@ -384,7 +394,7 @@ async fn main() -> Result<()> {
             let pool = fvs_store::open(&paths.db(&eval)).await?;
             let cfg = fvs_pipeline::RunCfg {
                 eval, run, condition: "property_tests".into(), model, repeat, rounds: 0,
-                max_usd_per_call: max_usd, call_timeout: Duration::from_secs(3600), gate_layers: [false; 6], key_alias: None,
+                max_usd_per_call: max_usd, call_timeout: Duration::from_secs(3600), gate_layers: [false; 6], key_alias: None, seed: None,
             };
             let engine = fvs_pipeline::Engine { paths: &paths, pool: &pool, runner: fvs_llm::Runner::new(paths.llm_cache()), cfg, inject: None };
             let s = engine.run_tests_baseline(&Bench::new(&paths.bench()), pr).await?;
@@ -414,7 +424,9 @@ async fn main() -> Result<()> {
             fork(&paths, &eval, &run, after, &to).await?;
             println!("{}", paths.eval_dir(&to).display());
         }
-        Cmd::EvalMutant { eval, run, pr, variant, model, condition } => eval_mutant(&paths, &eval, &run, pr, &variant, &model, condition).await?,
+        Cmd::EvalMutant { eval, run, pr, variant, model, condition, replay_from } => {
+            eval_mutant(&paths, &eval, &run, pr, &variant, &model, condition, replay_from.as_deref()).await?
+        }
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");
             let missing = fvs_eval::reference::missing(&pool(&paths, pkg, "import Reference".into()))?;
@@ -590,6 +602,7 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
         max_usd_per_call: 10.0, call_timeout: Duration::from_secs(3600),
         gate_layers: std::array::from_fn(|i| !gate_off.contains(&(i as u32 + 1))),
         key_alias: Some(fork_alias(paths, eval, &to, run)),
+        seed: None,
     };
     let summary = run_pr_with(paths, cfg, pr, "correct", Some(&rewrite)).await;
     let fork_db = fvs_store::open(&paths.db(&to)).await?;
@@ -734,7 +747,8 @@ async fn eval_tests(paths: &Paths, eval: &str, run: &str, pr: u32, times: u32) -
     Ok(())
 }
 
-async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, model: &str, condition: Option<String>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, model: &str, condition: Option<String>, replay_from: Option<&str>) -> Result<()> {
     use fvs_eval::answer_key::{self, Verdict};
     let bench = Bench::new(&paths.bench());
     let main = fvs_store::open(&paths.db(eval)).await?;
@@ -755,10 +769,18 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
     let _ = std::fs::remove_dir_all(paths.eval_dir(&to));
     let _ = std::fs::remove_dir_all(paths.work_dir(&to, run)?);
     fork(paths, eval, run, if scratch { 0 } else { pr - 1 }, &to).await?;
+    // A buggy variant starts from the proofs of the same PR's correct run
+    // (see `fvs_pipeline::Seed`); the specs-from-scratch runs have no chain.
+    let src = paths.run_dir(eval, replay_from.unwrap_or(run));
+    let seed = (!scratch && !matches!(Variant::parse(variant), Variant::Correct)).then(|| fvs_pipeline::Seed {
+        reproofs: std::fs::read_to_string(src.join(format!("reproofs/PR{pr:02}.lean"))).ok(),
+        proofs: std::fs::read_to_string(src.join(format!("graph/Graph/Proofs/PR{pr:02}.lean"))).ok(),
+    });
     let cfg = fvs_pipeline::RunCfg {
         eval: to.clone(), run: run.into(), condition: cond.clone(), model: model.into(), repeat: 0, rounds: 2,
         max_usd_per_call: 10.0, call_timeout: Duration::from_secs(3600), gate_layers: [gate_on; 6],
-        key_alias: Some(fork_alias(paths, eval, &to, run)),
+        key_alias: Some((paths.run_dir(&to, run).display().to_string(), src.display().to_string())),
+        seed,
     };
     let t0 = std::time::Instant::now();
     let summary = run_pr(paths, cfg, pr, variant).await;

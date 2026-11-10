@@ -51,7 +51,26 @@ pub struct RunCfg {
     pub gate_layers: [bool; 6],
     /// Set for a fork: see `AgentReq::key_alias`.
     pub key_alias: Option<(String, String)>,
+    /// A variant of a PR whose correct code already ran: its proofs, to
+    /// start from.
+    pub seed: Option<Seed>,
 }
+
+/// Proofs from the run of the same PR on its correct code. The re-proofs are
+/// checked first and the re-prove agent is called only if any fail; the
+/// final proofs file is given to the proofs agent to read. Every proof is
+/// still checked by Lean, so a seed can't make a false result, only save
+/// the agents finding the same proofs again.
+#[derive(Clone, Debug, Default)]
+pub struct Seed {
+    /// The proofs file right after the re-prove stage.
+    pub reproofs: Option<String>,
+    /// The proofs file as admitted.
+    pub proofs: Option<String>,
+}
+
+const SEED_NOTE: &str = "\n`Graph/Proofs/{k}.lean` already holds proofs from an earlier run of this PR on slightly \
+different code. Start from them: run the check, keep what passes, and fix or replace what fails.\n";
 
 /// What a stage ends with: the engine's own report, the agent session (to
 /// resume later), and the next round number.
@@ -475,7 +494,26 @@ impl Engine<'_> {
         // tells the drafting agent whether anything has to change.
         let mut layer1_text = None;
         if !locked.is_empty() {
-            let mut r = self.stage(&ws, pr_run_id, Kind::Reprove, Some(prompts::reprove(&c)), None, 0, &mut summary).await?;
+            let pkg = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &ws.locked };
+            let seeded = match self.cfg.seed.as_ref().and_then(|x| x.reproofs.as_ref()) {
+                Some(src) => {
+                    std::fs::create_dir_all(pkg.proofs_file().parent().unwrap())?;
+                    std::fs::write(pkg.proofs_file(), src)?;
+                    Some(self.check(&pkg, Kind::Reprove, pr_run_id, "reprove", 0, None, &mut summary).await?)
+                }
+                None => None,
+            };
+            let mut r = match seeded {
+                Some(report) if failures(&report).is_empty() => {
+                    summary.notes.push("reprove: the re-proofs from the correct code's run all pass on this code".into());
+                    StageOut { report, session: None, next_round: 1 }
+                }
+                Some(_) => {
+                    let p = prompts::reprove(&c) + &SEED_NOTE.replace("{k}", &format!("PR{pr:02}"));
+                    self.stage(&ws, pr_run_id, Kind::Reprove, Some(p), None, 1, &mut summary).await?
+                }
+                None => self.stage(&ws, pr_run_id, Kind::Reprove, Some(prompts::reprove(&c)), None, 0, &mut summary).await?,
+            };
             if !failures(&r.report).is_empty() {
                 return self.fail(pr_run_id, &format!("re-proving stage failed: {:?}", failures(&r.report)), summary).await;
             }
@@ -485,11 +523,23 @@ impl Engine<'_> {
                     Recheck::Failed(why) => return self.fail(pr_run_id, &why, summary).await,
                     Recheck::Kept => {}
                     Recheck::Changed => {
-                        r = self.stage(&ws, pr_run_id, Kind::Reprove, Some(prompts::reprove_model_changed(&c, &refuted)), r.session.clone(), r.next_round, &mut summary).await?;
+                        // No session when the seeded re-proofs passed without an agent.
+                        let p = match &r.session {
+                            Some(_) => prompts::reprove_model_changed(&c, &refuted),
+                            None => prompts::reprove(&c) + "\n" + &prompts::reprove_model_changed(&c, &refuted),
+                        };
+                        r = self.stage(&ws, pr_run_id, Kind::Reprove, Some(p), r.session.clone(), r.next_round, &mut summary).await?;
                     }
                 }
             }
             layer1_text = Some(layer1_summary(&r.report, &locked, &v));
+            // Kept for the variants of this PR (see `Seed`).
+            let f = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked }.proofs_file();
+            if f.is_file() {
+                let d = self.run_dir().join("reproofs");
+                std::fs::create_dir_all(&d)?;
+                std::fs::copy(&f, d.join(format!("PR{pr:02}.lean")))?;
+            }
         }
 
         // Gate layer 4's mutants, written before any draft exists, by an agent that sees the code and model.
@@ -511,7 +561,13 @@ impl Engine<'_> {
         let replacing: Vec<(String, String)> = ds.iter().filter_map(|d| Some((d.name.clone(), d.replaces.clone()?))).collect();
         // The locked specs were re-proved already; with no new draft there is nothing to prove.
         if !summary.drafts.is_empty() {
-            let proofs = self.stage(&ws, pr_run_id, Kind::Proofs, Some(prompts::proofs(&c, &summary.drafts, &replacing)), None, 0, &mut summary).await?;
+            let mut p = prompts::proofs(&c, &summary.drafts, &replacing);
+            if let Some(src) = self.cfg.seed.as_ref().and_then(|x| x.proofs.as_ref()) {
+                std::fs::write(ws.dir.join("ref/earlier-proofs.lean"), src)?;
+                p.push_str("\n`ref/earlier-proofs.lean` is the proofs file from an earlier run of this PR on slightly \
+different code, with its own drafts. Where your drafts match, adapt those proofs instead of starting over.\n");
+            }
+            let proofs = self.stage(&ws, pr_run_id, Kind::Proofs, Some(p), None, 0, &mut summary).await?;
 
             // A draft the proofs agent proved false. The bounded check passed on it, so
             // either the run is longer than the bounded check goes, or the model allows

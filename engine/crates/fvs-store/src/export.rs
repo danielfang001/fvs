@@ -16,6 +16,7 @@
 //! has no blocked observation).
 
 use crate::graph::{Check, Kind, Status};
+use crate::results::{self, CheckResult, Config};
 use crate::Pool;
 use anyhow::Result;
 use serde::Serialize;
@@ -38,6 +39,8 @@ pub struct Node {
     pub doc: String,
     pub doc_provenance: String,
     pub checks: Vec<Check>,
+    /// The same checks as data, one per check (see `results.rs`).
+    pub results: Vec<CheckResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_ref: Option<CodeRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +137,9 @@ pub struct ProofRecord {
     pub result: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
+    /// `bound` read as configs, as in a `bounded` result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configs: Option<Vec<Config>>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -237,13 +243,26 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
             level: r.get("level"),
             preservation: (kind == Kind::Lemma).then(|| r.get::<bool, _>("preservation")),
             added_in_pr: r.get::<Option<u32>, _>("introduced_pr"),
-            lean: r.get("statement"),
+            // `doc` already holds the doc comment.
+            lean: results::strip_doc_comment(&r.get::<String, _>("statement")).to_string(),
             doc: r.get("doc"),
             doc_provenance: r.get("doc_provenance"),
+            results: results::results(&checks),
             checks,
             code_ref,
             blocked_reason: (served == "blocked").then(|| r.get::<Option<String>, _>("blocked_reason").unwrap_or_default()),
         });
+    }
+
+    // A spec's bounded check ran on the model of the PR that added it.
+    let model_of: HashMap<Option<u32>, String> =
+        nodes.iter().filter(|n| n.kind == Kind::Model).map(|n| (n.added_in_pr, n.id.clone())).collect();
+    for n in nodes.iter_mut() {
+        for res in n.results.iter_mut() {
+            if let CheckResult::Bounded { model, .. } = res {
+                *model = model_of.get(&n.added_in_pr).cloned();
+            }
+        }
     }
 
     // Edges between served nodes
@@ -347,12 +366,14 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
     {
         if let (Some(s), Some(m)) = (key_of.get(&r.get::<i64, _>("spec_id")), key_of.get(&r.get::<i64, _>("model_id"))) {
             let result = served_result(r.get::<String, _>("result").as_str());
+            let bound: Option<String> = if result == "bounded" { r.get("bound") } else { None };
             proof_history.push(ProofRecord {
                 spec_id: s.clone(),
                 model_id: m.clone(),
                 pr: r.get("pr"),
                 result,
-                bound: if result == "bounded" { r.get("bound") } else { None },
+                configs: bound.as_deref().map(results::configs),
+                bound,
             });
         }
     }

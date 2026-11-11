@@ -14,8 +14,8 @@ use std::time::Duration;
 pub const IMPORTS: &[&str] = &["Fvs", "Toolq", "Graph"];
 
 /// Bounded checks while drafting: depth and budget (run prefixes) per config.
-pub const DEPTH: u32 = 14;
-pub const BUDGET: u64 = 300_000;
+pub const DEPTH: u32 = fvs_store::results::DEPTH;
+pub const BUDGET: u64 = fvs_store::results::BUDGET;
 /// Mutant runs stop at the first spec that rejects the mutant, so the budget per search is smaller.
 pub const MUTANT_BUDGET: u64 = 100_000;
 

@@ -366,6 +366,54 @@ the API under `/api`. It prints one line to stdout, the URL to open. The API:
 Inserting an edge checks the same rules as the frontend's `validate()`.
 `tools/validate_graph.ts` runs the frontend's own `validate()` on an export.
 
+**Check results.** Each node has `results` next to `checks`: the same checks
+as data, so the explorer can show one line per check (for example "bounded:
+3 setups, no counterexample, search cut off at 300,000") with details behind
+a click. `checks` stays until the explorer stops reading it.
+
+The export builds `results` by reading the stored check sentences back
+(`fvs-store/src/results.rs`), so nothing new is stored. The sentences are the
+engine's own format, so this is reliable, and runs made before `results`
+existed (the M6 runs in `runs/m2`) get them without a rerun. New runs go
+through the same code, so there is one place that turns a sentence into a
+result and no second copy that could disagree with it.
+
+Each result has a `check` name and that check's fields:
+
+| `check` | fields | from the sentence |
+|---|---|---|
+| `examples` | `passed`, `failed` (always 0: a failing example stops admission) | "4 examples behave as expected." |
+| `bounded` | `model` (the model of the PR that added the spec), `depth` (14), `limit` (300,000 run prefixes per config), `configs` | "Bounded check only, not proved: ..." |
+| `proof` | `axioms`; `theorem` when the sentence names it | "'Graph.Proofs.x_V1' depends on axioms: [...]". "Proved; depends only on Lean's standard axioms." gives `propext`, `Classical.choice`, `Quot.sound` and no theorem. |
+| `covers` | `requirements` (`R2`), `hazards` (`loss`, without `hazard:`) | "Covers R2, hazard:loss." |
+| `well_formed` | `proved`, `theorem` (or null), `configs` (the small-run WF checks, left out when none) | "Every run is well-formed (Graph.Proofs.wf_V1).", "Well-formed on small runs only; ...", and every "WF holds on bounded runs: ..." line. A model gets one `well_formed` result. |
+| `type_checks` | none | "type-checks" |
+| `describes` | `files`, `commit` | "Describes a.py at pr01. Not proven to match the code." |
+| `intent` | `ok` (false when the check's kind is `failed`), `reason` | "Intent check: ..." |
+| `back_translation` | `text` (prose) | "Back-translation (...): ..." |
+| `counterexample` | `kernelChecked`, `theorem` (a proof of the negation) or null, `configs` | a rejected spec's "kernel-checked ..." or "NOT kernel-confirmed ..." check |
+| `superseded` | `by` (node id) | added by the export for a replaced spec |
+| `other` | `kind`, `text` | any sentence not above, so nothing is lost |
+
+"Waiting for a person's audit." and "Written modeling assumption. Not
+proven." give no result: the node's status and kind already say it.
+
+A config is `{ inputs, counterexample, states, complete }`. `inputs` is the
+model's `Config` by field name, in declared order; field names differ per
+model version (V1 has `submits`, `shutdowns`, `cancels`). Nat, Bool and lists
+become JSON numbers, bools and arrays; `none` is null and `some 2` is 2; any
+other value stays a string. `counterexample` is a list of model steps
+(`"Graph.V5.Step.take 1"`), not events, or null. `states` is how many run
+prefixes the search tried. `complete: false` means it hit the limit before
+trying every run up to the depth.
+
+`proofHistory` entries keep `bound` and add `configs`, `bound` read the same
+way (an empty list when `bound` holds no config, like "see checks").
+
+A node's `lean` is served without its leading `/-- ... -/` doc comment,
+because `doc` already holds it and the explorer showed it twice. The
+database keeps the full text.
+
 **Example graph.** `fvs example-graph` builds one from the hand-written
 PR 1 model, and it passes `validate()`. Commands:
 
@@ -396,6 +444,7 @@ engine run's rows.
 | `status` | axiom → `assumed`; proved model or lemma → `proven`; locked spec → `audited`; proved or bounded spec waiting for review → `pending_audit`; rejected → `blocked` with `blockedReason`. Drafts aren't exported. A superseded spec stays `audited`, with a `checks` entry naming its replacement. |
 | `preservation` | lemmas that relate model v_k to v_(k-1) |
 | `checks` | `#print axioms` output, bounded-check results, example results, in Lean's own wording |
+| `results` | the same checks as data (see "Check results" above) |
 | `codeRef` | `model_sources` |
 | `doc`, `docProvenance` | need a `doc_provenance` column (added in M1) |
 | edges | all three edge kinds, as "used to prove" |

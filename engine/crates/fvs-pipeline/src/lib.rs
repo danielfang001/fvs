@@ -17,6 +17,7 @@
 
 pub mod baseline;
 pub mod check;
+pub mod examples;
 pub mod gate;
 pub mod intent;
 pub mod live;
@@ -143,6 +144,8 @@ pub fn blocking(report: &[String]) -> Vec<&String> {
 struct Aligned {
     /// `None` when there was nothing to check.
     findings: Option<Vec<String>>,
+    /// The checklist finished, so a draft with no finding passed.
+    checked: bool,
     translations: std::collections::BTreeMap<String, String>,
 }
 
@@ -752,6 +755,17 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
         self.admit(&pkg, pr_run_id, &tag, &drafts, &proved, &bound_of, &cex_of, &proofs_report, &specs_report, &model_report).await?;
         self.admit_gate(&pkg, pr_run_id, &rows, &reproofs, &reproof_notes, &changes, &decision, &routing).await?;
         self.admit_model_facts(&pkg, pr_run_id, &summary).await?;
+        // Each example as data, for the export. Not a check: a failure here only loses the list.
+        match examples::dump(self.paths, &gdir, pr) {
+            Ok(ds) => {
+                for d in &ds {
+                    if let Err(e) = graph::add_example(self.pool, &self.cfg.run, pr_run_id, d).await {
+                        summary.notes.push(format!("example of {} not kept: {e:#}", d.spec));
+                    }
+                }
+            }
+            Err(e) => summary.notes.push(format!("examples not kept: {e:#}")),
+        }
         self.ask_sign_off(pr, pr_run_id, &ws.dir, &locked, &decision, &later, &reproof_notes, &summary).await?;
         for d in &drafts {
             let mut extra = vec![];
@@ -760,6 +774,9 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
             }
             for f in aligned.findings.iter().flatten().filter(|f| f.starts_with(&format!("{}:", d.name))) {
                 extra.push(Check { kind: "failed".into(), text: format!("Intent check: {f}") });
+            }
+            if aligned.checked && !extra.iter().any(|c| c.kind == "failed") {
+                extra.push(Check { kind: "ok".into(), text: fvs_store::results::INTENT_OK.into() });
             }
             graph::add_node_checks(self.pool, &self.cfg.run, &format!("Graph.Specs.{}", d.name), &extra).await?;
         }
@@ -923,7 +940,10 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
         intent::prepare_judge(&dir, &std::fs::read_to_string(ws.dir.join("ticket.md"))?, &jd, &jl, &removals)?;
         let res = self.ask(ws.pr, pr_run_id, &dir, "checklist", prompts::judge(ws.pr), summary).await;
         out.findings = Some(match res.and_then(|_| intent::read_alignment(&dir)) {
-            Ok(a) => intent::findings(&a, &names),
+            Ok(a) => {
+                out.checked = true;
+                intent::findings(&a, &names)
+            }
             Err(e) => vec![format!("The requirement checklist did not finish: {e:#}")],
         });
         Ok(out)

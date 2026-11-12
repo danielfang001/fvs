@@ -558,6 +558,22 @@ pub async fn add_finding(pool: &Pool, run_id: &str, pr_run_id: i64, spec: &str, 
     Ok(())
 }
 
+/// One example of an admitted spec. `trace` keeps the whole example as the
+/// examples program printed it (its note and run included).
+pub async fn add_example(pool: &Pool, run_id: &str, pr_run_id: i64, d: &crate::results::ExampleDump) -> Result<()> {
+    let id = node_id(pool, run_id, &format!("Graph.Specs.{}", d.spec)).await?;
+    sqlx::query("INSERT INTO examples (pr_run_id, spec_id, kind, trace, expected, actual) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(pr_run_id)
+        .bind(id)
+        .bind(if d.good { "good" } else { "bad" })
+        .bind(serde_json::to_string(d)?)
+        .bind(d.good)
+        .bind(d.holds)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// A finding with no node: a draft the PR never admitted (the code has a bug).
 pub async fn add_finding_text(pool: &Pool, pr_run_id: i64, trace: &str) -> Result<()> {
     sqlx::query("INSERT INTO findings (pr_run_id, kind, spec_id, trace) VALUES (?, 'undecided', NULL, ?)")

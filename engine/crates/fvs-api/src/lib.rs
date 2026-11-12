@@ -36,6 +36,9 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> anyhow::Re
 pub struct AppState {
     pub pool: Pool,
     pub run_id: Arc<String>,
+    /// Examples of PRs whose pipeline didn't keep them in the database, read
+    /// once at startup (`fvs_pipeline::examples::dump_copy`).
+    pub examples: Arc<Vec<fvs_store::results::ExampleDump>>,
 }
 
 /// The API under `/api`, and the explorer's built files at `/` when `ui` is given.
@@ -82,7 +85,9 @@ struct GraphQuery {
 }
 
 async fn full(s: &AppState, up_to: Option<u32>) -> Result<GraphFile, ApiError> {
-    export::graph(&s.pool, &s.run_id, up_to).await.map_err(internal)
+    let mut g = export::graph(&s.pool, &s.run_id, up_to).await.map_err(internal)?;
+    export::add_examples(&mut g.graph.nodes, &s.examples);
+    Ok(g)
 }
 
 async fn get_graph(State(s): State<AppState>, Query(q): Query<GraphQuery>) -> Result<Json<GraphFile>, ApiError> {
@@ -152,7 +157,7 @@ mod tests {
         fvs_store::example::build(&pool, &list).await.unwrap();
         std::fs::create_dir(d.path().join("ui")).unwrap();
         std::fs::write(d.path().join("ui/index.html"), "<p>explorer</p>").unwrap();
-        let state = AppState { pool, run_id: Arc::new(fvs_store::example::RUN.into()) };
+        let state = AppState { pool, run_id: Arc::new(fvs_store::example::RUN.into()), examples: Default::default() };
         let ui = d.path().join("ui");
         (d, app(state, Some(&ui)))
     }

@@ -16,7 +16,7 @@
 //! has no blocked observation).
 
 use crate::graph::{Check, Kind, Status};
-use crate::results::{self, CheckResult, Config};
+use crate::results::{self, CheckResult, Config, ExampleDump, ExampleRun};
 use crate::Pool;
 use anyhow::Result;
 use serde::Serialize;
@@ -208,6 +208,22 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
          FROM nodes n WHERE n.run_id = ? ORDER BY n.id",
     )
     .bind(run_id).fetch_all(pool).await?;
+    // PR runs where gate layer 3 ran to the end. Its specs with no intent
+    // finding get `INTENT_OK` here: runs from before the pipeline wrote that
+    // check only have the layer 3 row. A row that says an agent "did not
+    // finish" means the check never ran on the PR's specs.
+    let intent_ran: HashSet<i64> = sqlx::query(
+        "SELECT g.pr_run_id, g.details FROM gate_log g JOIN pr_runs p ON p.id = g.pr_run_id WHERE p.run_id = ? AND g.layer = 3",
+    )
+    .bind(run_id).fetch_all(pool).await?
+    .iter()
+    .filter(|r| {
+        let d: Option<String> = r.get("details");
+        let reason = d.and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok()).and_then(|v| v["reason"].as_str().map(String::from)).unwrap_or_default();
+        !(reason.starts_with("The back-translation did not finish") || reason.starts_with("The requirement checklist did not finish"))
+    })
+    .map(|r| r.get("pr_run_id"))
+    .collect();
     let mut key_of: HashMap<i64, String> = HashMap::new();
     let mut nodes = vec![];
     for r in &rows {
@@ -221,6 +237,10 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
         let id: i64 = r.get("id");
         let key: String = r.get("key");
         let mut checks: Vec<Check> = serde_json::from_str(&r.get::<String, _>("checks"))?;
+        let ran = r.get::<Option<i64>, _>("pr_run_id").is_some_and(|p| intent_ran.contains(&p));
+        if kind == Kind::Spec && ran && !checks.iter().any(|c| c.text.starts_with("Intent check: ")) {
+            checks.push(Check { kind: "ok".into(), text: results::INTENT_OK.into() });
+        }
         if let Some(by) = r.get::<Option<String>, _>("replaced_by") {
             checks.push(Check { kind: "info".into(), text: format!("Superseded by {by}.") });
         }
@@ -264,6 +284,14 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
             }
         }
     }
+
+    // Each example, for runs whose pipeline kept them (see `add_examples`).
+    let dumps: Vec<ExampleDump> = sqlx::query_scalar::<_, String>(
+        "SELECT e.trace FROM examples e JOIN pr_runs p ON p.id = e.pr_run_id WHERE p.run_id = ? AND p.variant = 'correct' ORDER BY e.id",
+    )
+    .bind(run_id).fetch_all(pool).await?
+    .iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
+    add_examples(&mut nodes, &dumps);
 
     // Edges between served nodes
     let mut edges = vec![];
@@ -384,6 +412,42 @@ pub async fn graph(pool: &Pool, run_id: &str, up_to: Option<u32>) -> Result<Grap
     })
 }
 
+/// Give each spec's `examples` result its list of examples, from `dumps`
+/// (the examples program's output; see `fvs_pipeline::examples`). A spec
+/// whose list is already there keeps it.
+pub fn add_examples(nodes: &mut [Node], dumps: &[ExampleDump]) {
+    let model_of: HashMap<Option<u32>, String> =
+        nodes.iter().filter(|n| n.kind == Kind::Model).map(|n| (n.added_in_pr, n.id.clone())).collect();
+    for n in nodes.iter_mut().filter(|n| n.kind == Kind::Spec) {
+        let mine: Vec<&ExampleDump> = dumps.iter().filter(|d| Some(d.pr) == n.added_in_pr && n.id == format!("Graph.Specs.{}", d.spec)).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        for res in n.results.iter_mut() {
+            if let CheckResult::Examples { examples: list @ None, .. } = res {
+                *list = Some(mine.iter().map(|d| {
+                    let mut e = d.served();
+                    if let ExampleRun::Model { model, .. } = &mut e.run {
+                        *model = model_of.get(&Some(d.pr)).cloned();
+                    }
+                    e
+                }).collect());
+            }
+        }
+    }
+}
+
+/// Admitted PRs of `run` (correct code) with new specs whose examples the
+/// pipeline did not keep: every such PR of a run made before it did.
+pub async fn prs_without_examples(pool: &Pool, run_id: &str) -> Result<Vec<u32>> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.pr FROM pr_runs p WHERE p.run_id = ? AND p.variant = 'correct' AND p.status = 'admitted'
+         AND EXISTS (SELECT 1 FROM nodes n WHERE n.pr_run_id = p.id AND n.kind = 'spec')
+         AND NOT EXISTS (SELECT 1 FROM examples e WHERE e.pr_run_id = p.id) ORDER BY p.pr",
+    )
+    .bind(run_id).fetch_all(pool).await?)
+}
+
 /// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`, without a date library.
 fn now_rfc3339() -> String {
     let s = crate::iso(std::time::SystemTime::now());
@@ -406,4 +470,64 @@ pub(crate) fn iso_ms(t: std::time::SystemTime) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{y:04}-{m:02}-{dd:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, d.subsec_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::*;
+    use serde_json::json;
+
+    /// Specs a, b, c of PR 1, d of PR 2. Layer 3 ran on PR 1 and flagged b;
+    /// on PR 2 its checklist agent failed. The pipeline kept a's examples.
+    #[tokio::test]
+    async fn intent_and_examples() {
+        let d = tempfile::tempdir().unwrap();
+        let pool = crate::open(&d.path().join("fvs.db")).await.unwrap();
+        add_run(&pool, "r", "full", 0, "x", "{}").await.unwrap();
+        let mk = |pr: u32| NewPr { pr, tag: format!("pr-0{pr}"), base_tag: None, variant: "correct".into(), kind: "feature".into(), title: "t".into(), description: "d".into() };
+        let (p1, p2) = (add_pr(&pool, "r", &mk(1)).await.unwrap(), add_pr(&pool, "r", &mk(2)).await.unwrap());
+        for (pr, prid) in [(1, p1), (2, p2)] {
+            let mut m = NewNode::new(&format!("Graph.V{pr}.model"), Kind::Model, "x");
+            (m.introduced_pr, m.pr_run_id, m.status) = (Some(pr), Some(prid), Status::Proved);
+            add_node(&pool, "r", &m).await.unwrap();
+        }
+        for (name, pr, prid, extra) in [("a", 1, p1, None), ("b", 1, p1, Some("Intent check: b: its doc and its Lean disagree: x")), ("c", 1, p1, Some(results::INTENT_OK)), ("d", 2, p2, None)] {
+            let mut s = NewNode::new(&format!("Graph.Specs.{name}"), Kind::Spec, "x");
+            (s.introduced_pr, s.pr_run_id, s.status, s.level) = (Some(pr), Some(prid), Status::Proved, Some("external".into()));
+            s.checks = vec![Check { kind: "ok".into(), text: "2 examples behave as expected.".into() }];
+            if let Some(t) = extra {
+                s.checks.push(Check { kind: if t == results::INTENT_OK { "ok" } else { "failed" }.into(), text: t.into() });
+            }
+            add_node(&pool, "r", &s).await.unwrap();
+        }
+        add_gate_log(&pool, p1, None, 3, true, "flag", &json!({ "reason": "b: its doc and its Lean disagree: x" })).await.unwrap();
+        add_gate_log(&pool, p2, None, 3, true, "flag", &json!({ "reason": "The requirement checklist did not finish: no file" })).await.unwrap();
+        let out = r#"example {"pr": 1, "spec": "a", "good": true, "note": "in order", "holds": true, "run": {"config": "{ tasks := 2 }", "steps": ["Graph.V1.Step.submit"]}}
+example {"pr": 1, "spec": "a", "good": false, "note": "out of order", "holds": false, "run": {"events": ["Fvs.Ev.ext (Toolq.Ext.created [])", "Fvs.Ev.ext (Toolq.Ext.started 2)"], "complete": false}}"#;
+        for e in results::example_dumps(out) {
+            add_example(&pool, "r", p1, &e).await.unwrap();
+        }
+
+        let g = graph(&pool, "r", None).await.unwrap().graph;
+        let node = |name: &str| g.nodes.iter().find(|n| n.id == format!("Graph.Specs.{name}")).unwrap();
+        let intent = |name: &str| -> Vec<serde_json::Value> {
+            node(name).results.iter().filter(|r| matches!(r, CheckResult::Intent { .. })).map(|r| serde_json::to_value(r).unwrap()).collect()
+        };
+        assert_eq!(intent("a"), [json!({"check": "intent", "ok": true, "reason": ""})]);
+        assert_eq!(intent("b"), [json!({"check": "intent", "ok": false, "reason": "b: its doc and its Lean disagree: x"})]);
+        // A run that already wrote the check doesn't get a second one.
+        assert_eq!(intent("c").len(), 1);
+        assert!(intent("d").is_empty());
+
+        let ex = serde_json::to_value(node("a").results.iter().find(|r| matches!(r, CheckResult::Examples { .. })).unwrap()).unwrap();
+        assert_eq!(ex, json!({"check": "examples", "passed": 2, "failed": 0, "examples": [
+            {"good": true, "note": "in order", "passed": true, "run": {"model": "Graph.V1.model", "config": {"tasks": 2}, "steps": ["Graph.V1.Step.submit"]}},
+            {"good": false, "note": "out of order", "passed": true, "run": {"events": ["created []", "started 2"], "complete": false}},
+        ]}));
+        // b's examples weren't kept, so it has no list. The CLI reads a PR from
+        // the graph repo only when none of its examples were kept (and PR 2 is not admitted).
+        assert!(serde_json::to_value(node("b").results.iter().find(|r| matches!(r, CheckResult::Examples { .. })).unwrap()).unwrap().get("examples").is_none());
+        assert_eq!(prs_without_examples(&pool, "r").await.unwrap(), Vec::<u32>::new());
+    }
 }

@@ -6,7 +6,7 @@
 
 use crate::graph::Check;
 use serde::ser::{SerializeMap, Serializer};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bounded checks: every run up to `DEPTH` steps, at most `BUDGET` run
@@ -16,6 +16,10 @@ pub const BUDGET: u64 = 300_000;
 
 /// The proof check's axioms when the sentence only says "Lean's standard axioms".
 pub const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+
+/// The check a spec gets when gate layer 3 (back-translation and checklist)
+/// ran on it and found nothing.
+pub const INTENT_OK: &str = "Intent check: nothing found.";
 
 /// A config's fields in the order the model declares them.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -49,7 +53,13 @@ pub struct Config {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(tag = "check", rename_all = "snake_case")]
 pub enum CheckResult {
-    Examples { passed: u32, failed: u32 },
+    Examples {
+        passed: u32,
+        failed: u32,
+        /// Each example, when the export could read them (see `Example`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        examples: Option<Vec<Example>>,
+    },
     Bounded {
         /// The model the search ran on (filled in by the export).
         model: Option<String>,
@@ -122,7 +132,7 @@ pub fn result(c: &Check) -> Option<CheckResult> {
     }
     if let Some(n) = t.strip_suffix(" examples behave as expected.") {
         return Some(match n.parse() {
-            Ok(n) if c.kind == "ok" => CheckResult::Examples { passed: n, failed: 0 },
+            Ok(n) if c.kind == "ok" => CheckResult::Examples { passed: n, failed: 0, examples: None },
             _ => other(),
         });
     }
@@ -168,6 +178,9 @@ pub fn result(c: &Check) -> Option<CheckResult> {
     {
         return Some(CheckResult::Describes { files: files.split(", ").map(String::from).collect(), commit: commit.to_string() });
     }
+    if t == INTENT_OK && c.kind == "ok" {
+        return Some(CheckResult::Intent { ok: true, reason: String::new() });
+    }
     if let Some(r) = t.strip_prefix("Intent check: ") {
         return Some(CheckResult::Intent { ok: c.kind != "failed", reason: r.to_string() });
     }
@@ -187,6 +200,142 @@ pub fn result(c: &Check) -> Option<CheckResult> {
         }
     }
     Some(other())
+}
+
+/// One example as the engine's Lean program prints it (and as the
+/// `examples` table keeps it, in `trace`): Lean's `repr` of the run, not yet
+/// made readable.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct ExampleDump {
+    pub pr: u32,
+    pub spec: String,
+    pub good: bool,
+    pub note: String,
+    /// Whether the spec held on the run; null when the model can't take the
+    /// run's steps or no draft has the example's spec name.
+    pub holds: Option<bool>,
+    pub run: DumpRun,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum DumpRun {
+    /// `config` is the config's `repr`, each step a step's `repr`.
+    Model { config: String, steps: Vec<String> },
+    /// Each event's `repr`, like `Fvs.Ev.ext (Toolq.Ext.accepted 1)`.
+    Trace { events: Vec<String>, complete: bool },
+}
+
+/// One example of a spec, as served.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Example {
+    /// True when the spec must hold on the run, false when it must reject it.
+    pub good: bool,
+    pub note: String,
+    /// The spec did what `good` asks.
+    pub passed: bool,
+    pub run: ExampleRun,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum ExampleRun {
+    Model {
+        /// The model the steps run on (filled in by the export).
+        model: Option<String>,
+        config: Inputs,
+        /// Model steps, written like a bounded config's `counterexample`.
+        steps: Vec<String>,
+    },
+    Trace {
+        /// Events as an examples file writes them: `accepted 1`, `callEnded 1 1 .ok`.
+        events: Vec<String>,
+        complete: bool,
+    },
+}
+
+/// The `example {json}` lines of the examples program's output.
+pub fn example_dumps(out: &str) -> Vec<ExampleDump> {
+    out.lines().filter_map(|l| l.strip_prefix("example ")).filter_map(|j| serde_json::from_str(j).ok()).collect()
+}
+
+impl ExampleDump {
+    pub fn served(&self) -> Example {
+        let run = match &self.run {
+            DumpRun::Model { config, steps } => {
+                let inner = config.trim().strip_prefix('{').and_then(|x| x.strip_suffix('}'));
+                let config = match inner {
+                    Some(f) => fields(f),
+                    None => Inputs(vec![("config".into(), value(config.trim()))]),
+                };
+                ExampleRun::Model { model: None, config, steps: steps.clone() }
+            }
+            DumpRun::Trace { events, complete } => ExampleRun::Trace { events: events.iter().map(|e| event_text(e)).collect(), complete: *complete },
+        };
+        Example { good: self.good, note: self.note.clone(), passed: self.holds == Some(self.good), run }
+    }
+}
+
+/// An event's `repr` as an examples file writes it, without the `ext`/`impl`
+/// wrapper and the namespaces: `Fvs.Ev.ext (Toolq.Ext.callEnded 1 1 (Toolq.Ret.ok))`
+/// is `callEnded 1 1 .ok`.
+pub fn event_text(repr: &str) -> String {
+    let mut s = repr.trim();
+    for w in ["Fvs.Ev.ext ", "Fvs.Ev.impl "] {
+        if let Some(x) = s.strip_prefix(w) {
+            s = x.trim();
+            if s.starts_with('(') && s.ends_with(')') && split_top(&s[1..s.len() - 1]).len() == 1 {
+                s = &s[1..s.len() - 1];
+            }
+        }
+    }
+    // `A.B.c` becomes `.c`.
+    let mut out = String::new();
+    let cs: Vec<char> = s.chars().collect();
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '.';
+    let mut i = 0;
+    while i < cs.len() {
+        let start_of_word = i == 0 || !ident(cs[i - 1]);
+        if start_of_word && cs[i].is_uppercase() {
+            let mut j = i;
+            while j < cs.len() && ident(cs[j]) {
+                j += 1;
+            }
+            let word: String = cs[i..j].iter().collect();
+            let parts: Vec<&str> = word.split('.').collect();
+            let qualified = parts.len() >= 2
+                && parts[..parts.len() - 1].iter().all(|p| p.starts_with(|c: char| c.is_uppercase()))
+                && parts[parts.len() - 1].starts_with(|c: char| c.is_lowercase() || c == '_');
+            if qualified {
+                out.push('.');
+                out.push_str(parts[parts.len() - 1]);
+            } else {
+                out.push_str(&word);
+            }
+            i = j;
+        } else {
+            out.push(cs[i]);
+            i += 1;
+        }
+    }
+    // The event's own name has no dot, and `(.ok)` is `.ok`.
+    let out = out.strip_prefix('.').unwrap_or(&out).to_string();
+    let mut tidy = String::new();
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find("(.") {
+        let after = &rest[i + 1..];
+        let end = after.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'' || c == '.')).unwrap_or(after.len());
+        if after[end..].starts_with(')') && end > 1 {
+            tidy.push_str(&rest[..i]);
+            tidy.push_str(&after[..end]);
+            rest = &after[end + 1..];
+        } else {
+            tidy.push_str(&rest[..i + 2]);
+            rest = &rest[i + 2..];
+        }
+    }
+    tidy.push_str(rest);
+    tidy
 }
 
 /// Every bounded-check config in `s`. Each looks like
@@ -369,6 +518,7 @@ mod tests {
     #[test]
     fn sentences() {
         assert_eq!(one("ok", "10 examples behave as expected."), json!({"check": "examples", "passed": 10, "failed": 0}));
+        assert_eq!(one("ok", INTENT_OK), json!({"check": "intent", "ok": true, "reason": ""}));
         assert_eq!(
             one("ok", "Proved; depends only on Lean's standard axioms."),
             json!({"check": "proof", "axioms": ["propext", "Classical.choice", "Quot.sound"]})
@@ -410,6 +560,48 @@ mod tests {
         assert_eq!(one("info", "Something new."), json!({"check": "other", "kind": "info", "text": "Something new."}));
         assert!(result(&check("pending", "Waiting for a person's audit.")).is_none());
         assert!(result(&check("info", "Written modeling assumption. Not proven.")).is_none());
+    }
+
+    #[test]
+    fn events() {
+        assert_eq!(event_text("Fvs.Ev.ext (Toolq.Ext.created [])"), "created []");
+        assert_eq!(event_text("Fvs.Ev.ext (Toolq.Ext.submitCalled 1 [])"), "submitCalled 1 []");
+        assert_eq!(event_text("Fvs.Ev.ext (Toolq.Ext.accepted 1)"), "accepted 1");
+        assert_eq!(event_text("Fvs.Ev.ext (Toolq.Ext.callEnded 1 1 (Toolq.Ret.ok))"), "callEnded 1 1 .ok");
+        assert_eq!(event_text("Fvs.Ev.ext (Toolq.Ext.resolved 2 (Toolq.Outcome.value 1))"), "resolved 2 (.value 1)");
+        assert_eq!(
+            event_text("Fvs.Ev.ext (Toolq.Ext.created [Toolq.Setting.workers 2, Toolq.Setting.batchSize 2])"),
+            "created [.workers 2, .batchSize 2]"
+        );
+        assert_eq!(event_text("Fvs.Ev.impl (Toolq.Impl.taken 3 1)"), "taken 3 1");
+        assert_eq!(event_text("Fvs.Ev.ext (Toolq.Ext.shutdownCalled 1 false)"), "shutdownCalled 1 false");
+        assert_eq!(event_text("Fvs.Ev.ext (Toolq.Ext.groupResolved 1 [(1, 1), (2, 1)])"), "groupResolved 1 [(1, 1), (2, 1)]");
+        assert_eq!(event_text("Fvs.Ev.ext (Toolq.Ext.submitCalled 1 [Toolq.Opt.priority (-1)])"), "submitCalled 1 [.priority (-1)]");
+    }
+
+    #[test]
+    fn example_lines() {
+        let out = r#"some Lean noise
+example {"pr": 1, "spec": "s", "good": true, "note": "in order", "holds": true, "run": {"config": "{ tasks := 2, shutdowns := [true], cancel := false }", "steps": ["Graph.V1.Step.submit", "Graph.V1.Step.enqueue 1"]}}
+example {"pr": 1, "spec": "s", "good": false, "note": "out of order", "holds": true, "run": {"events": ["Fvs.Ev.ext (Toolq.Ext.created [])", "Fvs.Ev.ext (Toolq.Ext.started 2)"], "complete": false}}
+example {"pr": 1, "spec": "s", "good": true, "note": "stuck", "holds": null, "run": {"config": "{ tasks := 1 }", "steps": []}}
+example not json
+"#;
+        let d = example_dumps(out);
+        assert_eq!(d.len(), 3);
+        assert_eq!(
+            serde_json::to_value(d[0].served()).unwrap(),
+            json!({"good": true, "note": "in order", "passed": true, "run": {"model": null, "config": {"tasks": 2, "shutdowns": [true], "cancel": false}, "steps": ["Graph.V1.Step.submit", "Graph.V1.Step.enqueue 1"]}})
+        );
+        // A bad example the spec accepts did not pass.
+        assert_eq!(
+            serde_json::to_value(d[1].served()).unwrap(),
+            json!({"good": false, "note": "out of order", "passed": false, "run": {"events": ["created []", "started 2"], "complete": false}})
+        );
+        assert!(!d[2].served().passed);
+        // The dump survives a round trip through the `examples` table.
+        let back: ExampleDump = serde_json::from_str(&serde_json::to_string(&d[1]).unwrap()).unwrap();
+        assert_eq!(back, d[1]);
     }
 
     #[test]

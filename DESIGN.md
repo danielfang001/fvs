@@ -382,14 +382,14 @@ Each result has a `check` name and that check's fields:
 
 | `check` | fields | from the sentence |
 |---|---|---|
-| `examples` | `passed`, `failed` (always 0: a failing example stops admission) | "4 examples behave as expected." |
+| `examples` | `passed`, `failed` (always 0: a failing example stops admission), `examples` (each example; see "Examples" below; left out when the export couldn't read them) | "4 examples behave as expected." |
 | `bounded` | `model` (the model of the PR that added the spec), `depth` (14), `limit` (300,000 run prefixes per config), `configs` | "Bounded check only, not proved: ..." |
 | `proof` | `axioms`; `theorem` when the sentence names it | "'Graph.Proofs.x_V1' depends on axioms: [...]". "Proved; depends only on Lean's standard axioms." gives `propext`, `Classical.choice`, `Quot.sound` and no theorem. |
 | `covers` | `requirements` (`R2`), `hazards` (`loss`, without `hazard:`) | "Covers R2, hazard:loss." |
 | `well_formed` | `proved`, `theorem` (or null), `configs` (the small-run WF checks, left out when none) | "Every run is well-formed (Graph.Proofs.wf_V1).", "Well-formed on small runs only; ...", and every "WF holds on bounded runs: ..." line. A model gets one `well_formed` result. |
 | `type_checks` | none | "type-checks" |
 | `describes` | `files`, `commit` | "Describes a.py at pr01. Not proven to match the code." |
-| `intent` | `ok` (false when the check's kind is `failed`), `reason` | "Intent check: ..." |
+| `intent` | `ok` (false when the check's kind is `failed`), `reason` ("" when ok) | "Intent check: ..." for each problem found; "Intent check: nothing found." when gate layer 3 ran on the spec and found nothing. A spec layer 3 never ran on has no `intent` result (see "Intent" below). |
 | `back_translation` | `text` (prose) | "Back-translation (...): ..." |
 | `counterexample` | `kernelChecked`, `theorem` (a proof of the negation) or null, `configs` | a rejected spec's "kernel-checked ..." or "NOT kernel-confirmed ..." check |
 | `superseded` | `by` (node id) | added by the export for a replaced spec |
@@ -397,6 +397,57 @@ Each result has a `check` name and that check's fields:
 
 "Waiting for a person's audit." and "Written modeling assumption. Not
 proven." give no result: the node's status and kind already say it.
+
+**Intent.** Gate layer 3 (back-translation, then the checklist agent) runs
+on every new spec of a PR that gets past layers 1 and 2, whether or not the
+layer is switched on (switched off, its flags only don't raise the review
+level). A spec gets `{"ok": false}` for each problem the checklist names
+for it, and `{"ok": true, "reason": ""}` when it names none. The pipeline
+writes "Intent check: nothing found." for the second case. Runs made before
+that (like `full-5`) only have the PR's layer 3 row in `gate_log`, so the
+export adds the same check there: to every spec of a PR whose layer 3 row
+exists and doesn't say "The back-translation did not finish" or "The
+requirement checklist did not finish", and that has no intent check yet.
+A spec gets no `intent` result when its PR has no layer 3 row (runs from
+before layer 3, like `full-0` to `full-3`, and PRs 1 to 3 and 8 of `full-4`)
+or when one of the two agents failed.
+
+**Examples.** Each item of `examples` is
+`{ good, note, passed, run }`:
+- `good`: true when the spec must hold on the run, false when it must reject it.
+- `note`: the example's note from `Graph/Examples/PR<k>.lean`.
+- `passed`: the spec held on a good run, or rejected a bad one.
+- `run`: a model run `{ model, config, steps }` (the model's node id, the
+  config by field name like a bounded config's `inputs`, and the steps
+  written like a bounded config's `counterexample`), or a hand-written event
+  list `{ events, complete }`. An event is written the way an examples file
+  writes it, without the `ext`/`impl` wrapper or namespaces:
+  `callEnded 1 1 .ok`, `resolved 2 (.value 1)`. `taken`, `released` and
+  `requeued` are internal events (`impl`); the rest are caller-visible.
+
+Examples files often write `C` for `E (.created [])` (or `created [.workers 2]`
+with settings). It is the `created` event: the queue's constructor call
+with its settings, which every model emits first (`initObs`). The export
+keeps it as `created [...]`, because it is part of the run the spec was
+checked on. A well-formed run starts with exactly one `created`
+(`Toolq/WF.lean`), and some specs read their limits from its settings (for
+example the batch size), so a list without it would not show what the spec
+saw.
+
+Where the list comes from: a small Lean program
+(`fvs-pipeline/src/examples.rs`) evaluates `Graph.PR<k>.examples` and prints
+each example with Lean's own `repr` of its run and whether the spec held.
+The examples files build their runs with helper functions (`three 2 ++
+[...]`), so reading the Lean source would mean writing a Lean interpreter;
+evaluating them is the only reliable way. The pipeline runs the program at
+admission, where the graph repo is freshly built, and keeps each line in
+the `examples` table (`trace` holds the whole line, note included; `kind`,
+`expected` and `actual` are filled too). For runs made before that,
+`fvs export` and `fvs serve` run the same program once on a copy of the
+run's graph repo (about 10 seconds for `full-5`): the repo's own build is
+stale for older PRs, so the copy is rebuilt first, and the run's repo and
+database are never written. Both ways go through the same program and the
+same code that makes it readable (`results::ExampleDump::served`).
 
 A config is `{ inputs, counterexample, states, complete }`. `inputs` is the
 model's `Config` by field name, in declared order; field names differ per

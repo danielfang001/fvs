@@ -321,7 +321,9 @@ async fn main() -> Result<()> {
         }
         Cmd::Export { eval, run, up_to, out } => {
             let pool = fvs_store::open(&paths.db(&eval)).await?;
-            let g = fvs_store::export::graph(&pool, &run, up_to).await?;
+            let mut g = fvs_store::export::graph(&pool, &run, up_to).await?;
+            let examples = old_examples(&paths, &pool, &eval, &run).await;
+            fvs_store::export::add_examples(&mut g.graph.nodes, &examples);
             std::fs::write(&out, serde_json::to_string_pretty(&g)?)?;
             println!("{}", out.display());
         }
@@ -335,7 +337,8 @@ async fn main() -> Result<()> {
                 bail!("eval '{eval}' has no run '{run}'");
             }
             let ui = if api_only { None } else { Some(explorer_dist(&paths, ui)?) };
-            let app = fvs_api::app(fvs_api::AppState { pool, run_id: std::sync::Arc::new(run) }, ui.as_deref());
+            let examples = std::sync::Arc::new(old_examples(&paths, &pool, &eval, &run).await);
+            let app = fvs_api::app(fvs_api::AppState { pool, run_id: std::sync::Arc::new(run), examples }, ui.as_deref());
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
                 .await
                 .with_context(|| format!("port {port} is taken; pass --port"))?;
@@ -447,6 +450,36 @@ fn duration(secs: f64) -> String {
         (0, 0, x) => format!("{x}s"),
         (0, m, x) => format!("{m}m {x:02}s"),
         (h, m, x) => format!("{h}h {m:02}m {x:02}s"),
+    }
+}
+
+/// The examples of a run's admitted PRs that the pipeline didn't keep (runs
+/// made before it did), read from a copy of the run's graph repo. Takes a
+/// few seconds per run; on failure the export just has no example lists.
+async fn old_examples(paths: &Paths, pool: &fvs_store::Pool, eval: &str, run: &str) -> Vec<fvs_store::results::ExampleDump> {
+    let prs = match fvs_store::export::prs_without_examples(pool, run).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("warning: no example lists: {e:#}");
+            return vec![];
+        }
+    };
+    let graph = paths.run_dir(eval, run).join("graph");
+    if prs.is_empty() || !graph.is_dir() {
+        return vec![];
+    }
+    let p = paths.clone();
+    let res = tokio::task::spawn_blocking(move || fvs_pipeline::examples::dump_copy(&p, &graph, &prs)).await;
+    match res {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => {
+            eprintln!("warning: no example lists: {e:#}");
+            vec![]
+        }
+        Err(e) => {
+            eprintln!("warning: no example lists: {e}");
+            vec![]
+        }
     }
 }
 

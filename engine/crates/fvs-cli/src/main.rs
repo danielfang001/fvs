@@ -144,6 +144,9 @@ enum Cmd {
         /// Reuse the agent calls, and the proofs seed, of this run of the
         /// same eval (the graph without the gate replays the full engine's).
         #[arg(long)] replay_from: Option<String>,
+        /// With `--condition specs_from_scratch`, when starting the run: switch
+        /// the gate on (specs from scratch with the gate).
+        #[arg(long)] gate: bool,
     },
     /// The property-test baseline on PR `pr`: an agent writes Hypothesis
     /// tests from the ticket and the code, adding to the suite of PR `pr - 1`.
@@ -427,8 +430,8 @@ async fn main() -> Result<()> {
             fork(&paths, &eval, &run, after, &to).await?;
             println!("{}", paths.eval_dir(&to).display());
         }
-        Cmd::EvalMutant { eval, run, pr, variant, model, condition, replay_from } => {
-            eval_mutant(&paths, &eval, &run, pr, &variant, &model, condition, replay_from.as_deref()).await?
+        Cmd::EvalMutant { eval, run, pr, variant, model, condition, replay_from, gate } => {
+            eval_mutant(&paths, &eval, &run, pr, &variant, &model, condition, replay_from.as_deref(), gate).await?
         }
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");
@@ -781,16 +784,22 @@ async fn eval_tests(paths: &Paths, eval: &str, run: &str, pr: u32, times: u32) -
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, model: &str, condition: Option<String>, replay_from: Option<&str>) -> Result<()> {
+async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, model: &str, condition: Option<String>, replay_from: Option<&str>, gate: bool) -> Result<()> {
     use fvs_eval::answer_key::{self, Verdict};
     let bench = Bench::new(&paths.bench());
     let main = fvs_store::open(&paths.db(eval)).await?;
     if !fvs_store::graph::run_exists(&main, run).await? {
         let Some(c) = &condition else { bail!("eval '{eval}' has no run '{run}'; pass --condition to start one") };
-        fvs_store::graph::add_run(&main, run, c, 0, "", &serde_json::json!({ "model": model }).to_string()).await?;
+        anyhow::ensure!(!gate || c == "specs_from_scratch", "--gate goes with --condition specs_from_scratch");
+        let mut config = serde_json::json!({ "model": model });
+        if gate {
+            config["gate"] = true.into();
+        }
+        fvs_store::graph::add_run(&main, run, c, 0, "", &config.to_string()).await?;
     }
     let cond = fvs_store::eval::run_condition(&main, run).await?;
-    let (scratch, gate_on) = (cond == "specs_from_scratch", cond == "full");
+    let gated_scratch = fvs_store::eval::run_config(&main, run).await?["gate"] == true;
+    let (scratch, gate_on) = (cond == "specs_from_scratch", cond == "full" || gated_scratch);
     let label = match Variant::parse(variant) {
         Variant::Correct => None,
         Variant::BugFirstCommit => bench.truth(pr)?.bug_pair.map(|b| b.guarantee),
@@ -855,7 +864,13 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
             outcome = "review_rejected";
         }
     }
-    let caught = if gate_on { matches!(outcome, "blocked" | "bug_found" | "review_rejected") } else { !rejecting.is_empty() };
+    // Scored the same way in every condition. `stopped`: the PR did not get in
+    // (blocked, by a layer or by the checks every proposal must pass; a bug
+    // found; or rejected at review). `caught`: an alarm was raised, i.e.
+    // stopped, or some layer would reject (computed even when switched off).
+    let stopped = matches!(outcome, "blocked" | "bug_found" | "review_rejected");
+    let caught = stopped || !rejecting.is_empty();
+    details["stopped"] = stopped.into();
     // Did the engine's model of this code keep the bug? Check the guarantee's
     // reference spec on it (from the graph if admitted, else the workspace).
     let model_dir = if admitted { paths.run_dir(&to, run).join("graph") } else { paths.work_dir(&to, run)?.join(format!("pr{pr:02}")) };

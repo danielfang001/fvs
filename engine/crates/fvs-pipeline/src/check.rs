@@ -147,6 +147,16 @@ impl Pkg<'_> {
         std::fs::create_dir_all(&dir)?;
         let f = dir.join(format!("{name}.lean"));
         std::fs::write(&f, src)?;
+        // `lake env lean` doesn't build what the file imports. An agent's own
+        // `lake build` usually has, but not when its answer came from the
+        // cache, so build the graph modules first.
+        let mods: Vec<&str> = src.lines().filter_map(|l| l.strip_prefix("import ")).map(str::trim).filter(|m| m.starts_with("Graph")).collect();
+        if !mods.is_empty() {
+            let (ok, text) = self.lean(&format!("lake build {}", mods.join(" ")), Duration::from_secs(900))?;
+            if !ok {
+                return Ok((false, text));
+            }
+        }
         // `lean` runs from inside the package directory.
         self.lean(&format!("lake env lean '.fvs/{name}.lean'"), timeout)
     }

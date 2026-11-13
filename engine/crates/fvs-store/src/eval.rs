@@ -130,6 +130,12 @@ pub async fn run_condition(pool: &Pool, run: &str) -> Result<String> {
     Ok(sqlx::query_scalar("SELECT condition FROM runs WHERE id = ?").bind(run).fetch_one(pool).await?)
 }
 
+/// A run's config JSON (model, and `gate: true` for specs from scratch with the gate on).
+pub async fn run_config(pool: &Pool, run: &str) -> Result<serde_json::Value> {
+    let c: Option<String> = sqlx::query_scalar("SELECT config FROM runs WHERE id = ?").bind(run).fetch_one(pool).await?;
+    Ok(c.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default())
+}
+
 /// The latest PR run of `run` for PR `pr`: (id, status).
 pub async fn latest_pr_run(pool: &Pool, run: &str, pr: u32) -> Result<Option<(i64, String)>> {
     Ok(sqlx::query_as("SELECT id, status FROM pr_runs WHERE run_id = ? AND pr = ? ORDER BY id DESC LIMIT 1").bind(run).bind(pr).fetch_optional(pool).await?)

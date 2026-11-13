@@ -185,6 +185,21 @@ enum Cmd {
         /// Only these runs (comma-separated); all by default.
         #[arg(long, value_delimiter = ',')] runs: Vec<String>,
     },
+    /// A naive baseline on one variant of PR `pr`: one agent reads the
+    /// tickets, the code and the diff (and in `lean` mode has the Lean
+    /// library) and decides stop or merge. Scored in `naive_results`.
+    Naive {
+        #[arg(long)] eval: String,
+        #[arg(long)] run: String,
+        #[arg(long)] pr: u32,
+        /// `correct`, `bug-first-commit`, or a mutant id like `m04-1`.
+        #[arg(long)] variant: String,
+        /// `review` or `lean`.
+        #[arg(long)] mode: String,
+        #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+        /// Defaults to 5 for review, 15 for lean.
+        #[arg(long)] max_usd: Option<f64>,
+    },
     /// One agent call in a workspace folder (through the cache).
     Agent {
         #[arg(long)] workspace: PathBuf,
@@ -252,6 +267,8 @@ async fn main() -> Result<()> {
                 resume: None,
                 add_dirs: vec![],
                 allowed_commands: allow,
+                denied_commands: vec![],
+                sandbox: None,
                 env: vec![],
                 max_usd,
                 timeout: Duration::from_secs(600),
@@ -433,6 +450,7 @@ async fn main() -> Result<()> {
         Cmd::EvalMutant { eval, run, pr, variant, model, condition, replay_from, gate } => {
             eval_mutant(&paths, &eval, &run, pr, &variant, &model, condition, replay_from.as_deref(), gate).await?
         }
+        Cmd::Naive { eval, run, pr, variant, mode, model, max_usd } => naive(&paths, &eval, &run, pr, &variant, &mode, &model, max_usd).await?,
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");
             let missing = fvs_eval::reference::missing(&pool(&paths, pkg, "import Reference".into()))?;
@@ -610,6 +628,8 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
         let mut req = fvs_llm::AgentReq {
             workspace: dir.clone(), prompt: ablation::prompt(pr, op), model: model.into(), resume: None, add_dirs: vec![],
             allowed_commands: vec![], env: vec![], max_usd: 3.0, timeout: Duration::from_secs(1800), repeat: 0,
+            denied_commands: vec![],
+            sandbox: None,
             log_path: logs.join("rewrite-0.jsonl"), key_alias: None,
         };
         // Up to 2 rounds fixing what the proposal's own checks reject.
@@ -905,6 +925,62 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
     Ok(())
 }
 
+/// A naive baseline on one variant: the agent decides, the harness scores.
+#[allow(clippy::too_many_arguments)]
+async fn naive(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, mode: &str, model: &str, max_usd: Option<f64>) -> Result<()> {
+    use fvs_pipeline::naive::{self, Mode, NaiveCfg};
+    let mode = Mode::parse(mode)?;
+    let bench = Bench::new(&paths.bench());
+    let pool = fvs_store::open(&paths.db(eval)).await?;
+    // Which guarantee the variant breaks, as eval_mutant reads it.
+    let label = match Variant::parse(variant) {
+        Variant::Correct => None,
+        Variant::BugFirstCommit => bench.truth(pr)?.bug_pair.map(|b| b.guarantee),
+        Variant::Mutant(id) => bench.mutant(pr, &id)?.guarantee,
+    };
+    let guarantee = label.map(|l| Bench::resolve_label(&bench.ledger()?, &l, pr)).transpose()?;
+    let cfg = NaiveCfg {
+        paths, eval, run, pr,
+        variant: Variant::parse(variant),
+        mode,
+        model: model.into(),
+        max_usd: max_usd.unwrap_or(if mode == Mode::Lean { 15.0 } else { 5.0 }),
+        timeout: Duration::from_secs(3600),
+    };
+    let t0 = std::time::Instant::now();
+    let out = naive::run(&cfg, &bench, &fvs_llm::Runner::new(paths.llm_cache()))?;
+    let v = &out.verdict;
+    let details = serde_json::json!({
+        "reply": out.agent.result_text,
+        "ok": out.agent.ok,
+        "cache_hit": out.agent.cache_hit,
+        "turns": out.agent.num_turns,
+        "session_id": out.agent.session_id,
+        "workspace": out.ws.display().to_string(),
+        "log": out.log.display().to_string(),
+        "total_seconds": t0.elapsed().as_secs_f64(),
+        "model": model,
+        "max_usd": cfg.max_usd,
+        "lean": out.lean,
+    });
+    // The call's own cost and time, also when it came from the cache.
+    let (usd, seconds) = (out.agent.cost.usd, out.agent.cost.wall_seconds);
+    fvs_store::eval::add_naive_result(&pool, &fvs_store::eval::NaiveResult {
+        run, mode: mode.as_str(), pr, variant, guarantee: guarantee.as_deref(), decision: &v.decision, reason: &v.reason, usd, seconds, details,
+    })
+    .await?;
+    println!(
+        "PR {pr} {variant} (breaks {}) [{}]: {}, ${usd:.2}, {}{}: {}",
+        guarantee.as_deref().unwrap_or("nothing"), mode.as_str(), v.decision, duration(seconds),
+        if out.agent.cache_hit { " (cached)" } else { "" },
+        v.reason.chars().take(150).collect::<String>()
+    );
+    if let Some(l) = &out.lean {
+        println!("  Lean: files {}, builds {}, {} theorems, sorry {}", l["files"], l["builds_ok"], l["theorems"].as_array().map_or(0, |t| t.len()), l["any_sorry"]);
+    }
+    Ok(())
+}
+
 /// The simulated reviewer on PR `pr`'s waiting items. Returns (approved, rejected).
 /// Returns how many items were approved and rejected, and what was rejected:
 /// a node's key, or a question's subject.
@@ -984,6 +1060,8 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
         resume: None,
         add_dirs: vec![],
         allowed_commands: vec![],
+        denied_commands: vec![],
+        sandbox: None,
         env: vec![],
         max_usd: 2.0,
         timeout: Duration::from_secs(1800),

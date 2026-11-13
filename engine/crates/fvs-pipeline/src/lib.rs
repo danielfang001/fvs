@@ -21,6 +21,7 @@ pub mod examples;
 pub mod gate;
 pub mod intent;
 pub mod live;
+pub mod naive;
 pub mod prompts;
 pub mod workspace;
 
@@ -318,6 +319,8 @@ impl Engine<'_> {
                 resume: session.clone(),
                 add_dirs: vec![],
                 allowed_commands: vec![check_cmd.clone()],
+                denied_commands: vec![],
+                sandbox: None,
                 env: vec![
                     ("FVS_ROOT".into(), self.paths.root.display().to_string()),
                     ("FVS_WS".into(), ws.dir.display().to_string()),
@@ -847,6 +850,8 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
             resume: None,
             add_dirs: vec![],
             allowed_commands: vec![],
+            denied_commands: vec![],
+            sandbox: None,
             env: vec![],
             max_usd: self.cfg.max_usd_per_call,
             timeout: self.cfg.call_timeout,

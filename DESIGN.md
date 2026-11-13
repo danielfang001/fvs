@@ -851,6 +851,25 @@ still promises.
   as caught what any layer rejected; the gate log keeps that even for a
   layer switched off.
 
+**Naive baselines** (`fvs naive --pr k --variant m0k-1 --mode review|lean`).
+One agent call per variant decides whether the PR should be merged or
+stopped, with none of the engine: no pipeline, checks, graph or gate. In
+`review` mode it gets the tickets of PRs 1 to k, the variant's code at PR k
+and the PR's diff, and may run any command except git, including Python with
+pytest and Hypothesis ($5 budget). In `lean` mode it also gets what the
+engine's agents get for Lean, with an empty graph and no locked specs: the
+Fvs library, the vocabulary, CONVENTIONS.md, Mailbox.lean and a lakefile, and
+runs Lean only through `engine/bin/fvs-lean` (6 GB cap; $15 budget). It never
+sees the ledger, the mutants or other variants: the session runs under
+`sandbox-exec`, unable to read the fvs checkout or other agents' folders, and
+its folder name doesn't name the variant. It writes `verdict.json` (stop or
+merge, and why); a missing or unreadable verdict counts as merge. Scoring:
+the variant's guarantee is read from the ledger as in `eval-mutant`, and
+`stopped` is a stop decision; a stop on a harmful variant is a catch, on
+correct or harmless code a false alarm. For `lean`, the .lean files, whether
+they build and which theorems use `sorry` are recorded, not scored. Results
+go to `naive_results`.
+
 **Gate ablation** (`fvs ablate --pr k --operator weaken [--gate-off 3]`).
 Replay PR k in a fork from the cache, and just before admission let an
 eval-side agent rewrite the accepted proposal with one operator from
@@ -862,7 +881,8 @@ review level, and the simulated reviewer's verdict.
 **Report** (`fvs report --eval m2 [--runs full-4]`). One table per metric:
 bug catching per PR and per guarantee, silent weakenings, the ablation by
 operator and layer plus how the legitimate changes (PRs 3, 6, 8) were routed,
-and cost and reuse per PR. `report.md`, and `report.html` with the chart.
+cost and reuse per PR, and the naive baselines' stop rates and cost.
+`report.md`, and `report.html` with the chart.
 Graph hit rate is facts reused (locked specs that still hold, assumptions
 used) divided by facts needed (those plus the PR's new specs).
 

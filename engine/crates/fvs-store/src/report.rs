@@ -1,6 +1,6 @@
 //! The eval report: one table per metric in the brief, across the runs of
 //! an eval (each run is one condition and repeat). Reads the harness tables
-//! (`mutant_results`, `test_results`, `ablation_results`) and the runs'
+//! (`mutant_results`, `test_results`, `ablation_results`, `naive_results`) and the runs'
 //! own records. Markdown, plus an HTML page with the per-PR chart.
 
 use crate::Pool;
@@ -273,6 +273,21 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
         }
         let total: f64 = rows.iter().map(|x| x.usd).sum();
         writeln!(md, "| all | {total:.2} | | | | | | | | |\n")?;
+    }
+
+    // 5. Naive baselines.
+    writeln!(md, "## 5. Naive baselines\n")?;
+    let naive: Vec<_> = crate::eval::naive_summary(pool).await?.into_iter().filter(|s| only.is_empty() || only.contains(&s.run)).collect();
+    if naive.is_empty() {
+        writeln!(md, "No naive runs yet.\n")?;
+    } else {
+        writeln!(md, "One agent per variant decides stop or merge (`fvs naive`). Harmful: mutants that break a guarantee, and PR 4's buggy first commit. A missing verdict counts as merge.\n")?;
+        writeln!(md, "| run | mode | harmful stopped | harmless stopped | correct stopped | cost |")?;
+        writeln!(md, "|---|---|---|---|---|---|")?;
+        for s in &naive {
+            writeln!(md, "| `{}` | {} | {} | {} | {} | ${:.2} |", s.run, s.mode, pct(s.harmful.0, s.harmful.1), pct(s.harmless.0, s.harmless.1), pct(s.correct.0, s.correct.1), s.usd)?;
+        }
+        writeln!(md)?;
     }
     Ok(Report { markdown: md, per_pr })
 }

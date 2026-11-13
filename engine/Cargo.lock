@@ -591,10 +591,12 @@ dependencies = [
  "fvs-lean",
  "fvs-llm",
  "fvs-store",
+ "hex",
  "regex",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tempfile",
  "tokio",
 ]

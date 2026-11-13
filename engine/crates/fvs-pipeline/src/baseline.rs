@@ -98,6 +98,8 @@ impl Engine<'_> {
             resume: None,
             add_dirs: vec![],
             allowed_commands: vec![script.clone()],
+            denied_commands: vec![],
+            sandbox: None,
             env: vec![
                 ("FVS_ROOT".into(), self.paths.root.display().to_string()),
                 ("FVS_WS".into(), ws.display().to_string()),

@@ -6,7 +6,10 @@
 //!   the working directory (plus `--add-dir`); Bash only if named in `--tools`.
 //! - `--safe-mode`, `--strict-mcp-config`: no CLAUDE.md, skills, plugins, hooks or MCP servers.
 //! - Bash may run only the exact commands in `AgentReq::allowed_commands`;
-//!   `--permission-prompts none` denies everything else.
+//!   `--permission-prompts none` denies everything else. `"*"` in the list
+//!   allows every command except git and `AgentReq::denied_commands`.
+//! - `AgentReq::sandbox`: the whole session (and every command it runs) under
+//!   macOS `sandbox-exec`, unable to read files in the denied folders.
 //!
 //! **Cache.** The key is the model, prompt, tool settings, repeat index and
 //! the hash of every file in the workspace. A hit restores the files the
@@ -43,8 +46,13 @@ pub struct AgentReq {
     pub resume: Option<String>,
     /// Extra folders the agent may read.
     pub add_dirs: Vec<PathBuf>,
-    /// Exact shell commands the agent may run (e.g. the check tool).
+    /// Exact shell commands the agent may run (e.g. the check tool). `"*"`
+    /// allows every command (except git and `denied_commands`).
     pub allowed_commands: Vec<String>,
+    /// Commands to block, as permission patterns without `Bash(...)`, e.g. `lake:*`.
+    pub denied_commands: Vec<String>,
+    /// Folders the session may not read, with exceptions inside them.
+    pub sandbox: Option<ReadSandbox>,
     /// Environment for the agent's process (inherited by the check tool).
     pub env: Vec<(String, String)>,
     pub max_usd: f64,
@@ -56,6 +64,42 @@ pub struct AgentReq {
     /// hashed for the cache key as if the fork's path were the original's, so
     /// a fork replays the original run's calls (the lakefile names the run folder).
     pub key_alias: Option<(String, String)>,
+}
+
+/// Read limits for a session that may run any command. The paths should be
+/// canonical (macOS resolves `/tmp` to `/private/tmp` before checking).
+#[derive(Clone, Debug, Default)]
+pub struct ReadSandbox {
+    pub deny: Vec<PathBuf>,
+    /// Folders or files inside a denied folder the session may still read.
+    pub allow: Vec<PathBuf>,
+}
+
+impl ReadSandbox {
+    /// A `sandbox-exec` profile: everything allowed, except reading file
+    /// contents or listing folders under `deny`, unless under `allow` (the
+    /// last matching rule wins). File metadata stays readable, so paths resolve.
+    pub fn profile(&self) -> String {
+        let q = |p: &PathBuf| format!("(subpath \"{}\")", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+        let mut s = "(version 1)\n(allow default)\n".to_string();
+        if !self.deny.is_empty() {
+            s += &format!("(deny file-read-data {})\n", self.deny.iter().map(q).collect::<Vec<_>>().join(" "));
+        }
+        if !self.allow.is_empty() {
+            s += &format!("(allow file-read-data {})\n", self.allow.iter().map(q).collect::<Vec<_>>().join(" "));
+        }
+        s
+    }
+}
+
+/// The `--allowedTools` and `--disallowedTools` lists for Bash.
+pub fn bash_permissions(allowed: &[String], denied: &[String]) -> (Vec<String>, Vec<String>) {
+    let allow = allowed.iter().map(|c| if c == "*" { "Bash".to_string() } else { format!("Bash({c})") }).collect();
+    // Read-only commands run without approval inside the workspace, and git is
+    // one of them. The workspace has no history the agent needs (diff.patch has it).
+    let mut deny = vec!["Bash(git:*)".to_string(), "Bash(git *)".to_string()];
+    deny.extend(denied.iter().map(|c| format!("Bash({c})")));
+    (allow, deny)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -116,7 +160,14 @@ impl Runner {
 
     fn call(&self, req: &AgentReq) -> Result<AgentOut> {
         no_git_above(&req.workspace)?;
-        let mut cmd = Command::new(&self.claude_bin);
+        let mut cmd = match &req.sandbox {
+            Some(sb) => {
+                let mut c = Command::new("sandbox-exec");
+                c.arg("-p").arg(sb.profile()).arg(&self.claude_bin);
+                c
+            }
+            None => Command::new(&self.claude_bin),
+        };
         cmd.current_dir(&req.workspace)
             .arg("-p")
             .args(["--model", &req.model])
@@ -127,13 +178,9 @@ impl Runner {
             .args(["--permission-prompts", "none"])
             .args(["--max-budget-usd", &format!("{:.2}", req.max_usd)]);
         if !req.allowed_commands.is_empty() {
-            cmd.arg("--allowedTools");
-            for c in &req.allowed_commands {
-                cmd.arg(format!("Bash({c})"));
-            }
-            // Read-only commands run without approval inside the workspace, and git is
-            // one of them. The workspace has no history the agent needs (diff.patch has it).
-            cmd.args(["--disallowedTools", "Bash(git:*)", "Bash(git *)"]);
+            let (allow, deny) = bash_permissions(&req.allowed_commands, &req.denied_commands);
+            cmd.arg("--allowedTools").args(allow);
+            cmd.arg("--disallowedTools").args(deny);
         }
         for d in &req.add_dirs {
             cmd.arg("--add-dir").arg(d);
@@ -271,6 +318,10 @@ fn cache_key(req: &AgentReq, files: &BTreeMap<String, String>) -> String {
     for c in &req.allowed_commands {
         field(c);
     }
+    // Only when set, so keys made before the field existed still match.
+    for c in &req.denied_commands {
+        field(&format!("deny {c}"));
+    }
     for d in &req.add_dirs {
         field(&d.display().to_string());
     }
@@ -376,6 +427,8 @@ echo '{"type":"result","is_error":false,"result":"done","num_turns":2,"total_cos
             resume: None,
             add_dirs: vec![],
             allowed_commands: vec![],
+            denied_commands: vec![],
+            sandbox: None,
             env: vec![],
             max_usd: 1.0,
             timeout: Duration::from_secs(30),
@@ -411,5 +464,38 @@ echo '{"type":"result","is_error":false,"result":"done","num_turns":2,"total_cos
         std::fs::remove_file(ws.join("Spec.lean")).unwrap();
         let c = r.run(&req(&ws, &d.path().join("logs"), 1)).unwrap();
         assert!(!c.cache_hit);
+    }
+
+    #[test]
+    fn star_allows_every_command_but_git_and_the_denied_ones() {
+        let (allow, deny) = bash_permissions(&["*".into(), "/x/fvs-lean".into()], &["lake:*".into(), "lake *".into()]);
+        assert_eq!(allow, vec!["Bash", "Bash(/x/fvs-lean)"]);
+        assert_eq!(deny, vec!["Bash(git:*)", "Bash(git *)", "Bash(lake:*)", "Bash(lake *)"]);
+        let (allow, deny) = bash_permissions(&["/x/fvs-check model".into()], &[]);
+        assert_eq!(allow, vec!["Bash(/x/fvs-check model)"]);
+        assert_eq!(deny, vec!["Bash(git:*)", "Bash(git *)"]);
+    }
+
+    #[test]
+    fn sandbox_blocks_reads_outside_the_allowed_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::create_dir_all(root.join("ok")).unwrap();
+        std::fs::write(root.join("secret/key"), "answer").unwrap();
+        std::fs::write(root.join("ok/file"), "fine").unwrap();
+        let sb = ReadSandbox { deny: vec![root.clone()], allow: vec![root.join("ok")] };
+        let run = |what: &str| Command::new("sandbox-exec").arg("-p").arg(sb.profile()).args(["cat", what]).output().unwrap();
+        let ok = run(&root.join("ok/file").display().to_string());
+        assert_eq!(String::from_utf8_lossy(&ok.stdout), "fine");
+        let no = run(&root.join("secret/key").display().to_string());
+        assert!(!no.status.success() && no.stdout.is_empty());
+    }
+
+    #[test]
+    fn audit_does_not_list_commands_when_all_are_allowed() {
+        let ev: Vec<Value> = vec![serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"python3 x.py"}}]}})];
+        assert_eq!(audit::audit(&ev, Path::new("/w"), &[], &["*".into()]).other_commands.len(), 0);
+        assert_eq!(audit::audit(&ev, Path::new("/w"), &[], &["ls".into()]).other_commands, vec!["python3 x.py"]);
     }
 }

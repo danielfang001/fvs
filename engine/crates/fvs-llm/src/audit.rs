@@ -55,7 +55,7 @@ pub fn audit(events: &[Value], workspace: &Path, add_dirs: &[PathBuf], allowed: 
             let input = item.get("input").cloned().unwrap_or(Value::Null);
             if name == "Bash" {
                 let cmd = input.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string();
-                if !allowed.iter().any(|x| x == &cmd) {
+                if !allowed.iter().any(|x| x == &cmd || x == "*") {
                     a.other_commands.push(cmd);
                 }
                 continue;

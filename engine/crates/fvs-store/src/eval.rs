@@ -232,3 +232,88 @@ pub async fn admission_fails(pool: &Pool, run: &str, pr: u32) -> Result<Vec<Stri
     Ok(v["fails"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
 }
 
+
+/// One naive-baseline decision (see `migrations/0011_naive_results.sql`).
+pub struct NaiveResult<'a> {
+    pub run: &'a str,
+    pub mode: &'a str,
+    pub pr: u32,
+    pub variant: &'a str,
+    pub guarantee: Option<&'a str>,
+    pub decision: &'a str,
+    pub reason: &'a str,
+    pub usd: f64,
+    pub seconds: f64,
+    pub details: serde_json::Value,
+}
+
+pub async fn add_naive_result(pool: &Pool, r: &NaiveResult<'_>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO naive_results (run_id, mode, pr, variant, guarantee, decision, reason, stopped, usd, seconds, details)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(r.run).bind(r.mode).bind(r.pr).bind(r.variant).bind(r.guarantee).bind(r.decision).bind(r.reason)
+    .bind(r.decision == "stop").bind(r.usd).bind(r.seconds).bind(r.details.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Per (run, mode): the latest decision on each (PR, variant).
+pub struct NaiveSummary {
+    pub run: String,
+    pub mode: String,
+    pub harmful: (usize, usize),
+    pub harmless: (usize, usize),
+    pub correct: (usize, usize),
+    pub usd: f64,
+}
+
+pub async fn naive_summary(pool: &Pool) -> Result<Vec<NaiveSummary>> {
+    let rows: Vec<(String, String, String, Option<String>, bool, f64)> = sqlx::query_as(
+        "SELECT run_id, mode, variant, guarantee, stopped, COALESCE(usd, 0.0) FROM naive_results
+         WHERE id IN (SELECT MAX(id) FROM naive_results GROUP BY run_id, mode, pr, variant) ORDER BY run_id, mode",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<NaiveSummary> = vec![];
+    for (run, mode, variant, guarantee, stopped, usd) in rows {
+        if out.last().is_none_or(|s| s.run != run || s.mode != mode) {
+            out.push(NaiveSummary { run: run.clone(), mode: mode.clone(), harmful: (0, 0), harmless: (0, 0), correct: (0, 0), usd: 0.0 });
+        }
+        let s = out.last_mut().unwrap();
+        s.usd += usd;
+        // The buggy first commit of PR 4 breaks a guarantee, so it counts as harmful.
+        let bucket = match (variant.as_str(), guarantee.is_some()) {
+            ("correct", _) => &mut s.correct,
+            (_, true) => &mut s.harmful,
+            (_, false) => &mut s.harmless,
+        };
+        bucket.1 += 1;
+        if stopped {
+            bucket.0 += 1;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod naive_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn summarizes_the_latest_decision_per_variant() {
+        let d = tempfile::tempdir().unwrap();
+        let pool = crate::open(&d.path().join("fvs.db")).await.unwrap();
+        let add = |variant: &'static str, g: Option<&'static str>, decision: &'static str| NaiveResult {
+            run: "naive-review-0", mode: "review", pr: 2, variant, guarantee: g, decision, reason: "r", usd: 1.0, seconds: 1.0, details: serde_json::json!({}),
+        };
+        for r in [add("m02-1", Some("G2"), "merge"), add("m02-1", Some("G2"), "stop"), add("m02-2", None, "stop"), add("correct", None, "none")] {
+            add_naive_result(&pool, &r).await.unwrap();
+        }
+        let s = naive_summary(&pool).await.unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].harmful, s[0].harmless, s[0].correct), ((1, 1), (1, 1), (0, 1)));
+        assert_eq!(s[0].usd, 3.0);
+    }
+}

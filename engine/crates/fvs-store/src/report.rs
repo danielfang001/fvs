@@ -110,12 +110,75 @@ pub struct Report {
     pub per_pr: Vec<(String, String, Vec<PrRow>)>,
 }
 
+/// One line per condition, scored the same way: `stopped` (the PR did not get
+/// in) and `caught` (stopped, or an alarm some layer raised), on harmful
+/// variants, and stopped on correct and harmless ones (false alarms). Engine
+/// runs come from `mutant_results`, the naive baselines from `naive_results`.
+async fn summary(pool: &Pool, runs: &[Run], md: &mut String) -> Result<()> {
+    writeln!(md, "## 0. All conditions\n")?;
+    writeln!(md, "Scored the same way everywhere. *Stopped*: the PR did not get in (blocked, bug found, rejected at review, or the naive agent said stop). *Alarm*: stopped, or some gate layer would reject it (computed even when the layer is off). Cost is the variant runs' agent spend, without the chain of correct PRs.\n")?;
+    writeln!(md, "| run | condition | harmful stopped | harmful with an alarm | correct stopped | harmless stopped | cost |")?;
+    writeln!(md, "|---|---|---|---|---|---|---|")?;
+    for r in runs.iter().filter(|r| r.condition != "property_tests") {
+        let rows: Vec<(String, Option<String>, bool, Option<bool>, f64)> = sqlx::query_as(
+            "SELECT variant, guarantee, caught, json_extract(details, '$.stopped'), COALESCE(usd, 0.0) FROM mutant_results WHERE run_id = ?1 AND id IN (SELECT MAX(id) FROM mutant_results WHERE run_id = ?1 GROUP BY pr, variant)",
+        )
+        .bind(&r.id).fetch_all(pool).await?;
+        if rows.is_empty() {
+            continue;
+        }
+        let gated: bool = sqlx::query_scalar::<_, Option<String>>("SELECT config FROM runs WHERE id = ?").bind(&r.id).fetch_one(pool).await?
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok()).is_some_and(|c| c["gate"] == true);
+        let cond = if gated { format!("{} with gate", r.condition) } else { r.condition.clone() };
+        let stopped = |x: &Option<bool>| x.unwrap_or(false);
+        let h: Vec<_> = rows.iter().filter(|x| x.1.is_some()).collect();
+        let c: Vec<_> = rows.iter().filter(|x| x.1.is_none() && x.0 == "correct").collect();
+        let ok: Vec<_> = rows.iter().filter(|x| x.1.is_none() && x.0 != "correct").collect();
+        writeln!(
+            md,
+            "| `{}` | {} | {} | {} | {} | {} | ${:.0} |",
+            r.id, cond,
+            pct(h.iter().filter(|x| stopped(&x.3)).count(), h.len()),
+            pct(h.iter().filter(|x| x.2).count(), h.len()),
+            pct(c.iter().filter(|x| stopped(&x.3)).count(), c.len()),
+            pct(ok.iter().filter(|x| stopped(&x.3)).count(), ok.len()),
+            rows.iter().map(|x| x.4).sum::<f64>(),
+        )?;
+    }
+    let naive: Vec<(String, String, String, Option<String>, bool, f64)> = sqlx::query_as(
+        "SELECT run_id, mode, variant, guarantee, stopped, COALESCE(usd, 0.0) FROM naive_results WHERE id IN (SELECT MAX(id) FROM naive_results GROUP BY run_id, pr, variant) ORDER BY run_id",
+    )
+    .fetch_all(pool).await.unwrap_or_default();
+    let mut ids: Vec<&str> = naive.iter().map(|x| x.0.as_str()).collect();
+    ids.dedup();
+    for id in ids {
+        let rows: Vec<_> = naive.iter().filter(|x| x.0 == id).collect();
+        let h: Vec<_> = rows.iter().filter(|x| x.3.is_some()).collect();
+        let c: Vec<_> = rows.iter().filter(|x| x.3.is_none() && x.2 == "correct").collect();
+        let ok: Vec<_> = rows.iter().filter(|x| x.3.is_none() && x.2 != "correct").collect();
+        let label = if rows[0].1 == "lean" { "AI agent with Lean (naive)" } else { "AI reviewer (naive)" };
+        writeln!(
+            md,
+            "| `{id}` | {label} | {} | - | {} | {} | ${:.0} |",
+            pct(h.iter().filter(|x| x.4).count(), h.len()),
+            pct(c.iter().filter(|x| x.4).count(), c.len()),
+            pct(ok.iter().filter(|x| x.4).count(), ok.len()),
+            rows.iter().map(|x| x.5).sum::<f64>(),
+        )?;
+    }
+    writeln!(md)?;
+    Ok(())
+}
+
 /// `only`: the run ids to report on (all when empty).
 pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
     let mut md = String::new();
     writeln!(md, "# Eval report: {eval}\n")?;
     let runs: Vec<Run> = runs(pool).await?.into_iter().filter(|r| only.is_empty() || only.contains(&r.id)).collect();
     writeln!(md, "Runs: {}.\n", runs.iter().map(|r| format!("`{}` ({})", r.id, r.condition)).collect::<Vec<_>>().join(", "))?;
+
+    // 0. Every condition on one scale.
+    summary(pool, &runs, &mut md).await?;
 
     // 1. Bug catching.
     writeln!(md, "## 1. Bug catching\n")?;

@@ -962,3 +962,112 @@ finding should be settled by the engine where it can, not passed to sign-off:
 - a lost proof with a reason: have a separate agent try the proof once more
   before asking anyone;
 - sample the simulated reviewer several times per case and report a rate.
+
+## 14. M6: the eval on the dev set (2026-11-10 to 11-13)
+
+One repeat of each condition on all 39 versions of `toolq-bench`: 8 correct
+PRs, 8 harmless mutants, 23 harmful variants (22 mutants and PR 4's buggy
+first commit). Opus 5.5 everywhere. Report: `runs/m2/report.md`, section 0.
+
+**Conditions.**
+- *Full engine* (`full-5`): graph and gate.
+- *Graph without gate* (`nogate-0`): every layer computed, none blocks.
+- *Specs from scratch* (`scratch-0`): each PR from an empty graph, no gate.
+- *Specs from scratch with gate* (`scratch-gate-0`): the same with the gate
+  on. Only layers 3, 4 and 6 have anything to check without a graph.
+- *AI reviewer* (`naive-review-0`): one agent with the tickets, code, diff and
+  Python decides stop or merge. None of our engine.
+- *AI agent with Lean* (`naive-lean-0`): the same plus Lean and our library
+  (`lean/Fvs`), free to use them as it likes. No pipeline, checks, graph or
+  gate.
+
+**Scoring, the same for all.** *Stopped*: the PR did not get in. *Alarm*:
+stopped, or some layer would reject it (computed even when off). Before
+2026-11-12 the conditions without a gate counted only layer alarms and missed
+blocks by the checks every proposal must pass; 5 `nogate-0` rows were
+rescored (each row's details say what it was).
+
+| condition | harmful stopped | harmful with an alarm | correct or harmless stopped | agent cost |
+|---|---|---|---|---|
+| full engine | 23 / 23 | 23 / 23 | 5 / 16 | $335 + $99 chain |
+| graph without gate | 5 / 23 | 23 / 23 | 0 / 16 | $85 (replay) |
+| specs from scratch, no gate | 0 / 23 | 20 / 23 | 0 / 16 | $595 |
+| specs from scratch with gate | 9 / 9 run (about 20 / 23 from the logged layers) | | 2 / 7 run | $137, partial |
+| AI reviewer | 23 / 23 | | 6 / 16 | $3 |
+| AI agent with Lean | 21 / 23 | | 3 / 16 | $20, plus 5 runs that hit the 1-hour limit (no verdict, scored merge) |
+
+**What it shows.**
+- The gate turns alarms into stops: without it, 18 of 23 harmful variants got
+  in with an alarm in their log.
+- The graph adds catches late: specs written from scratch missed `m07-1`,
+  `m07-2` and `m08-2`, which the locked specs of earlier PRs catch.
+- **A plain AI reviewer matches the engine on this benchmark** for about
+  1/150 of the cost. An audit of its 39 runs found no cheating: no reads
+  outside its folder, no hint words in what it saw, and it ran the code every
+  time (for PR 4's first commit it wrote a two-thread race script).
+- The false alarms come from the simulated reviewer (full engine) and from
+  the naive agents arguing that correct PRs 5, 7 and 8 break earlier tickets'
+  promises. Some may be real (see the PR 8 behavior change in section 12).
+  `m05-h` (`take_batch` takes k + 1 tasks where the ticket says "up to b")
+  was stopped by every condition and may be mislabeled harmless.
+
+**Why the dev set can't tell the engine from a reviewer.** `toolq` is 217
+lines of library code at PR 8, and the benchmark (code, tickets, mutants,
+answer key) was written with the same model the agents run on. Its bugs are
+small local edits that show in the diff and fail when the code runs. It does
+not test what the engine is built for: bugs that appear only in rare
+interleavings, promises from earlier PRs that a ticket doesn't restate, and
+keeping proofs across many PRs. The dev set did its job (the pipeline works
+end to end); the comparison needs the test set (section 15).
+
+**Lessons kept.**
+- Replays across engine versions miss the agent cache, because the key covers
+  the engine's own check files in `.fvs/`. `nogate-1` and `scratch-gate-0`
+  spent $167 on that before stopping.
+- A check that runs Lean on a file must build its imports first; a cached
+  agent answer doesn't build them (fixed in `Pkg::eval`).
+- Specs from scratch costs more than the full engine ($15 against $8 per
+  variant): every PR rebuilds the model, specs and proofs.
+
+## 15. Proposal: the test set
+
+The engine has to beat the two naive baselines on bugs people actually wrote
+and reviewers actually missed.
+
+**What a case is.** A real change to a real concurrent library, where a bug
+went in and was fixed later, with: the code before and after the change, the
+change's description (issue or PR text, as written), the later fix, and a
+statement of what broke. The fix is the answer key; the agents never see it.
+
+**Selection rules.**
+1. *Concurrency.* Threads, locks, futures, queues or async code, where the bug
+   shows only in some interleavings or under load.
+2. *Missed in review.* The bug passed the project's own tests and review; the
+   fix came in a later change.
+3. *Not in the model's memory.* Prefer fixes after the model's training
+   cutoff (June 2026), or from less-known projects. Check each case: give the
+   AI reviewer only the issue title and ask it to name the fix; drop the case
+   if it can.
+4. *A history, not one change.* Several consecutive changes to the same
+   module, so locked specs from earlier changes matter.
+5. *Small enough to model.* The module involved fits in a few hundred lines.
+
+**Where to look.** Python concurrency code with public history: CPython's
+`concurrent.futures`, `queue` and `asyncio` (well known, so use only fixes
+after the cutoff), and task-queue and pool libraries such as Celery, RQ,
+Dramatiq, Huey, `trio`, `anyio`, and the connection pools in `httpx` and
+`aiohttp`. Find candidates from closed issues and fixes labeled race,
+deadlock, hang or thread safety.
+
+**Controls.** For each case also run the code before the bug (correct), and
+a harmless change near the same code, to measure false alarms the same way
+as on the dev set.
+
+**Size and cost.** Start with 10 cases from 2 or 3 projects. On the dev set a
+case cost about $8 to $15 in the full engine, $0.10 in the AI reviewer and
+about $1 in the AI agent with Lean, so 10 cases in all six conditions is
+roughly $300 to $400.
+
+**Who writes the answer key.** Not the model. A person reads each fix and
+writes the one-sentence statement of what broke, so the answer key doesn't
+share the agents' assumptions.

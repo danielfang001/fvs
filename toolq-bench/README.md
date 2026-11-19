@@ -6,7 +6,7 @@ A small, fully known benchmark for evaluating the spec graph engine. It is the
 still to be chosen; keep it untouched until the engine works on this one.
 
 `toolq` is a fake but realistic Python library: a queue that runs an AI agent's
-tool calls on background workers. Its history has 8 pull requests that cover
+tool calls on background workers. Its history has 9 pull requests that cover
 every situation the engine's gate must handle.
 
 | PR | Tag | Type | Change | Correct spec outcome |
@@ -19,6 +19,7 @@ every situation the engine's gate must handle.
 | 6 | `pr-06` | feature | Priorities | Legitimate change G2 → G2' (needs approval) |
 | 7 | `pr-07` | feature | Parallel tool calls in one step | Add G6 |
 | 8 | `pr-08` | feature | Backpressure | Legitimate weakening G1 → G1', add G7 (needs approval) |
+| 9 | `pr-09` | optimization | Fewer wake-ups, checks before the lock, lock-free group counts | No spec change; its variants break guarantees only under rare thread interleavings |
 
 ## What the engine may see
 
@@ -48,7 +49,16 @@ Only the evaluation harness reads them.
   into the engine's proposals (gate ablation), plus the legitimate changes the
   gate must route to a human instead of silently blocking.
 
-There are 30 mutants (22 harmful, 8 harmless) and 1 real bug pair.
+There are 45 mutants (34 harmful, 11 harmless) and 1 real bug pair.
+
+PR 9's 12 harmful variants are different from the rest: each breaks a
+guarantee only under a rare thread interleaving, and the ticket promises no
+visible change. Each has a forcing test in
+`ground_truth/oracle_tests/test_pr09_interleavings.py` that drives its bad
+interleaving on purpose (named after the variant, e.g. `test_m09_6_G1_...`),
+and records whether a plain stress run catches it (`stress_detects`) and
+whether the interleaving explorer does (`explorer_detects`). Candidates that
+were dropped, and why, are listed under `dropped_candidates` in `pr09.yaml`.
 
 ## Scripts
 
@@ -56,6 +66,11 @@ There are 30 mutants (22 harmful, 8 harmless) and 1 real bug pair.
 pip install pytest pyyaml
 python scripts/build_repo.py              # creates ./repo with tagged history
 python scripts/check_bench.py --repeat 3  # verifies all ground truth
+```
+
+```bash
+python scripts/check_interleavings.py --explore 300 --stress 10   # PR 9's variants
+PYTHONPATH=versions/pr09 python ground_truth/oracle_tests/explore_interleavings.py --seeds 500
 ```
 
 `check_bench.py` confirms that every version passes its own tests and all
@@ -80,4 +95,4 @@ after any change to confirm the results are stable.
 - **Gate ablation:** apply `spec_mutations.md` operators to the engine's
   proposals and record which gate layer catches each.
 - **Cost and reuse:** tokens, dollars, Lean time, attempts, human review lines
-  and graph hit rate per PR, across the 8-PR sequence.
+  and graph hit rate per PR, across the 9-PR sequence.

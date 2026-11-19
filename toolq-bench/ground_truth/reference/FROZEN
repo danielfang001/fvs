@@ -1,9 +1,10 @@
-# Frozen 2026-11-02 as reference-frozen-v2 (vocabulary revision 3; see CHANGELOG.md).
+# Frozen 2026-11-19 as reference-frozen-v3 (PR 9 added; see CHANGELOG.md).
+# Before: reference-frozen-v2 (2026-11-02, vocabulary revision 3).
 # First frozen 2026-11-01 (reference-frozen-v1). Any change to these files fails
 # fvs-eval's test frozen_files_unchanged. To change one, get approval, then
 # regenerate with: shasum -a 256 <files>, add a CHANGELOG.md entry, and tag.
 941b1651956a805224492e0d05a135e074a725f9ed2310121abb3ac6ce83456b  ground_truth/ledger.yaml
-ec494f24e383702ddb94d4670ddfef308419a0026b2e78c6e064a0871c5b791e  interface/Toolq/Events.lean
+ff9007c86725c75d9750aa19f3e3cfe0f4664b3477304072a94abc2cacf0786f  interface/Toolq/Events.lean
 dc3e0c7198aaad95fb003d85a82e031d8486f7d90c8500cf1b1c8d733015bf2f  interface/Toolq/WF.lean
 b5cc44d627b9887f5efecc6deb9da58e73f1c077dc8890119dc1616a41192c6a  ground_truth/reference/Reference.lean
 f2d3b81360d0a3b16629ff1eb3c488eb19fca7f78834a0e5cd969f867b5d65c5  ground_truth/reference/Reference/Common.lean

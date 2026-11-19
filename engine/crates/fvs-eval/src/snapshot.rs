@@ -21,7 +21,7 @@ use std::process::Command;
 
 /// Tags in history order, from `scripts/build_repo.py`.
 pub const TAGS: &[&str] = &[
-    "pr-01", "pr-02", "pr-03", "pr-04-first-commit", "pr-04", "pr-05", "pr-06", "pr-07", "pr-08",
+    "pr-01", "pr-02", "pr-03", "pr-04-first-commit", "pr-04", "pr-05", "pr-06", "pr-07", "pr-08", "pr-09",
 ];
 
 pub fn pr_tag(pr: u32) -> String {
@@ -30,8 +30,8 @@ pub fn pr_tag(pr: u32) -> String {
 
 /// The tag a PR run checks out, and the tag of the PR before it.
 pub fn tags_for(pr: u32, variant: &Variant) -> Result<(String, Option<String>)> {
-    if pr == 0 || pr > 8 {
-        bail!("toolq has PRs 1 to 8");
+    if pr == 0 || pr > crate::LAST_PR {
+        bail!("toolq has PRs 1 to {}", crate::LAST_PR);
     }
     let target = match variant {
         Variant::BugFirstCommit if pr == 4 => "pr-04-first-commit".to_string(),
@@ -42,9 +42,12 @@ pub fn tags_for(pr: u32, variant: &Variant) -> Result<(String, Option<String>)> 
     Ok((target, base))
 }
 
-/// Build the full toolq repo once (from `versions/`) and reuse it.
+/// Build the full toolq repo once (from `versions/`) and reuse it. A cache
+/// built before the last PR was added lacks its tag, so it is rebuilt
+/// (build_repo.py is deterministic: earlier commits keep their hashes).
 pub fn ensure_full_repo(bench: &Bench, cache: &Path) -> Result<()> {
-    if cache.join(".git").is_dir() {
+    let last = TAGS[TAGS.len() - 1];
+    if cache.join(".git").is_dir() && git_out(cache, &["rev-parse", "-q", "--verify", &format!("refs/tags/{last}")]).is_ok() {
         return Ok(());
     }
     let status = Command::new("python3")

@@ -8,6 +8,9 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+/// The last toolq PR (`fvs_eval::LAST_PR`; this crate doesn't depend on fvs-eval).
+const LAST_PR: i64 = 9;
+
 #[derive(Clone, Debug)]
 struct Run {
     id: String,
@@ -195,7 +198,7 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
         writeln!(md, "|---|---|---|---|---|---|")?;
         let (mut th, mut tn, mut fh, mut fn_) = (0, 0, 0, 0);
         let mut covered_before: BTreeMap<String, bool> = BTreeMap::new();
-        for pr in 1..=8i64 {
+        for pr in 1..=LAST_PR {
             let here: Vec<&Cell> = cs.iter().filter(|c| c.pr == pr).collect();
             let harmful: Vec<&&Cell> = here.iter().filter(|c| c.guarantee.is_some() && c.variant.starts_with('m')).collect();
             let harmless: Vec<&&Cell> = here.iter().filter(|c| c.guarantee.is_none() && c.variant.starts_with('m')).collect();
@@ -359,7 +362,7 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
 /// catch rate and cost per PR for each run.
 pub fn html(r: &Report, eval: &str) -> String {
     let (w, h, pad) = (640.0, 220.0, 40.0);
-    let px = |pr: i64| pad + (pr as f64 - 1.0) * (w - 2.0 * pad) / 7.0;
+    let px = |pr: i64| pad + (pr as f64 - 1.0) * (w - 2.0 * pad) / (LAST_PR - 1) as f64;
     let max_usd = r.per_pr.iter().flat_map(|(_, _, rows)| rows.iter().map(|x| x.usd)).fold(1.0, f64::max);
     let colors = ["#2b6cb0", "#c05621", "#2f855a", "#6b46c1", "#b83280", "#4a5568"];
     let mut rate = String::new();
@@ -378,7 +381,7 @@ pub fn html(r: &Report, eval: &str) -> String {
     let axes = |title: &str, top: &str| {
         let mut s = format!(r#"<text x="{pad}" y="16" font-size="13">{title}</text><text x="4" y="{}" font-size="11">{top}</text><text x="4" y="{}" font-size="11">0</text>"#, pad + 4.0, h - pad);
         s.push_str(&format!(r##"<line x1="{pad}" y1="{}" x2="{}" y2="{}" stroke="#999"/>"##, h - pad, w - pad, h - pad));
-        for pr in 1..=8 {
+        for pr in 1..=LAST_PR {
             s.push_str(&format!(r#"<text x="{:.1}" y="{}" font-size="11" text-anchor="middle">PR {pr}</text>"#, px(pr), h - pad + 16.0));
         }
         s

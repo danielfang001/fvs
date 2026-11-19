@@ -284,9 +284,13 @@ layer).
 ### Answer key revisions
 
 `ground_truth/reference/CHANGELOG.md` lists every change to the frozen files,
-with its freeze tag. Current: `reference-frozen-v2` (2026-11-02), vocabulary
-revision 3. It fixed gaps 1 to 3 (`taken` follows the task a worker will run,
-`Why.other`, shutdown call ids) and relabelled m06-3 from G2 to G1.
+with its freeze tag. Current: `reference-frozen-v3` (2026-11-19). It added
+PR 9 (an optimization whose variants break guarantees only under rare thread
+interleavings) and one `@since 9` comment line in `Events.lean`; the ledger
+and reference specs are unchanged. Before it, `reference-frozen-v2`
+(2026-11-02, vocabulary revision 3) fixed gaps 1 to 3 (`taken` follows the
+task a worker will run, `Why.other`, shutdown call ids) and relabelled m06-3
+from G2 to G1.
 
 ### Ledger (corrected 2026-11-01)
 

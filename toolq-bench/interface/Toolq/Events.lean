@@ -68,6 +68,7 @@ events in code order. "PR k on" means from PR k until a later line says otherwis
   - PR 1: `submit`'s `with self._cond`.
   - PR 2 on: `TaskBuffer.put`.
   - PR 8 on: `TaskBuffer.put_many`.  -- @since 8
+  - PR 9 on: `put_many` may also refuse before taking the lock; then the read that decides the refusal emits `rejected`.  -- @since 9
   - One event per task, so a group of k calls emits k of them.  -- @since 7
   - `rejected t other` when `submit` raises an exception that no other `Why` names
     (for example a `TypeError`), in the region where it raises.

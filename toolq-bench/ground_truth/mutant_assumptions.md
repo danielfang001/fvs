@@ -46,6 +46,24 @@ mutated behavior depends on.
 | m08-2 | G7 | a group that doesn't fit is partly pushed before `QueueFull` | Lock.atomic | yes | G7 (a call of the rejected group starts), G7-int |
 | m08-3 | G1 → G1' | a retry goes through `put_many` and is refused (full, or shut down); the worker dies and the task is lost | Thread.exception | yes | G1' (an accepted task rejected), G7-int |
 | m08-h | none | message text | none | yes | none |
+| m09-1 | G7-int | two submits pass the check before the lock, the check under the lock is gone, both are accepted past max_pending | Attribute.atomic (lock-free reads), Lock.atomic | yes | G7-int |
+| m09-2 | G1 → G1' | a submit passes the closed check before the lock; shutdown runs and the workers exit; the submit is accepted after `shutdownCalled` and never resolves | Attribute.atomic, Lock.atomic, Thread.join | yes | G1' (accepted after shutdown; complete run) |
+| m09-3 | G7-int | as m09-1, through a waiting count read once before the lock | Attribute.atomic, Lock.atomic | yes | G7-int |
+| m09-4 | G1 → G1' | as m09-2, through a closed flag read once before the lock | Attribute.atomic, Lock.atomic | yes | G1' |
+| m09-5 | G1 → G1' | the early exit reads "heap empty", then a task is accepted and shutdown starts, then it reads "closed": the worker exits, the task is never taken | Attribute.atomic (two reads in one condition) | yes | G1' (complete run) |
+| m09-6 | G1 → G1' | close reads the idle count before its lock region; a worker that falls asleep in between is never woken, `shutdownReturned` never comes | Attribute.atomic, Condition.wait, Thread.join | yes | G1' (complete run) |
+| m09-7 | G1 → G1' | close sets the flag outside the lock; a worker's early exit sees closed and empty while a put is mid-region; the task is pushed after the last worker left | Attribute.atomic, Lock.atomic | yes | G1' (complete run) |
+| m09-8 | G6 | the last call is decided before the slot write; the last call copies a list with an empty slot | Count.atomic, Attribute.atomic, Future.callbacks | yes | G6 |
+| m09-9 | G6 | the list is copied before counting; the last call resolves with a stale copy | Count.atomic, Attribute.atomic, Future.callbacks | yes | G6 |
+| m09-10 | G6 | two failures both see `future.done()` false and both try to fail the group | Future.atomic, Future.callbacks | yes | G6 (clause 1) |
+| m09-11 | G6 | as m09-10, through a flag checked then set | Attribute.atomic, Future.callbacks | yes | G6 (clause 1) |
+| m09-12 | G6 | `+=` on a plain counter loses an update; the group never resolves | Attribute.atomic (`+=` is two steps) | yes | G6 (complete run) |
+| m09-h1..h3 | none | wake-up bookkeeping that can only wake too many, or wakes within the same lock region | Condition.wait | yes | none |
+
+PR 9's dropped candidates d09-11 and d09-12 (sequence numbers taken before
+the lock) violate G2' and G2'-int as written, because those specs order
+tasks by their `accepted` / `requeued` events, which come from the lock
+region. No caller can see that moment, so they are not labelled as bugs.
 
 ## Gap 1: m03-1 and `taken` (fixed in revision 3, 2026-11-02)
 

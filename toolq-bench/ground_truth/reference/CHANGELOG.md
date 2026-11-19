@@ -4,6 +4,37 @@ Changes to the frozen answer key: the vocabulary (`interface/Toolq/Events.lean`)
 `WF`, the ledger, the reference specs and mutant labels. Each needs approval, a
 new freeze tag and an entry here.
 
+## reference-frozen-v3 (2026-11-19): PR 9 added
+
+PR 9 (`pr-09`, optimization: fewer wake-ups, checks before the buffer lock,
+lock-free group counts) was added to make variants that break a guarantee
+only under rare thread interleavings. On PRs 1 to 8 a plain AI reviewer
+stops every harmful variant, because those bugs show up when the code runs.
+
+- **Ledger, reference specs, `WF.lean`: unchanged.** PR 9 adds no guarantee;
+  in force at PR 9: G1', G2', G3, G4, G5, G6, G7 (and G2'-int, G7-int).
+- **`Events.lean`: one comment line, `-- @since 9`.** PR 9's `put_many` can
+  refuse before it takes the lock; the line says the read that decides the
+  refusal emits `rejected`. No new event or constructor. Only the PR 9 copy
+  shows it.
+- **New labels.** `prs/pr09.yaml`: 12 harmful variants (5 G1, 5 G6, 2 G7-int;
+  the two are labelled `G7-int` because they accept past max_pending, which
+  the external G7 text doesn't forbid), 3 harmless, and 13 dropped
+  candidates with reasons. Each harmful variant has a forcing test in
+  `oracle_tests/test_pr09_interleavings.py`.
+- **Why the hash of `FROZEN` changes:** answer-key checks (`fvs
+  answer-key-check`) made before this freeze no longer count, so PRs 1 to 8
+  need them again. Their reference specs did not change, so the results
+  should be the same.
+
+**Found while doing this, not fixed (needs approval):** G7's reference spec
+counts "not yet started" tasks, but a retried task waiting in the queue has
+already started, and PR 8's `put_many` counts it as waiting. So correct PR 8
+or PR 9 code can raise QueueFull while fewer than max_pending not-started
+tasks wait (max_pending=1, a retry waiting, then a submit), which the spec
+reads as a violation. The ledger text ("accepted tasks not yet started")
+and ticket #8 ("calls already waiting") disagree on this case.
+
 ## reference-frozen-v2 (2026-11-02): vocabulary revision 3
 
 All three gaps were found by checking the mutants against the frozen files

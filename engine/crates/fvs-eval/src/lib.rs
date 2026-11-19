@@ -92,6 +92,9 @@ impl Guarantee {
     }
 }
 
+/// The last toolq PR. Keep in step with `scripts/build_repo.py` and `snapshot::TAGS`.
+pub const LAST_PR: u32 = 9;
+
 pub struct Bench {
     pub root: PathBuf,
 }
@@ -102,7 +105,7 @@ impl Bench {
     }
 
     pub fn pr_count(&self) -> u32 {
-        8
+        LAST_PR
     }
 
     pub fn truth(&self, pr: u32) -> Result<PrTruth> {
@@ -177,7 +180,7 @@ mod tests {
                 if m.guarantee.is_some() { harmful += 1 } else { harmless += 1 }
             }
         }
-        assert_eq!((harmful, harmless), (22, 8));
+        assert_eq!((harmful, harmless), (34, 11));
         assert!(b.truth(4).unwrap().bug_pair.is_some());
     }
 

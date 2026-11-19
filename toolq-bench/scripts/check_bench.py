@@ -2,7 +2,10 @@
 
 For every version: the repo's own tests and all oracle tests pass.
 For every mutant: the edits apply cleanly, and at least one oracle test for
-the mutant's guarantee fails. Harmless mutants (guarantee: null) must pass
+the mutant's guarantee fails, or its own forcing test does (PR 9's variants
+break guarantees only under rare interleavings; their forcing tests are in
+oracle_tests/test_pr09_interleavings.py, named test_<id>_..., and
+scripts/check_interleavings.py checks them in more depth). Harmless mutants (guarantee: null) must pass
 everything. The PR 4 bug pair's buggy commit must fail its guarantee.
 
 Usage: python scripts/check_bench.py [--repeat N]
@@ -46,6 +49,10 @@ def apply_edits(src, edits):
             raise ValueError(f"{e['file']}: expected the old text once, found it {count} times")
         path.write_text(text.replace(e["old"], e["new"]))
     return tmp
+
+
+def forcing_name(mid):
+    return "test_" + mid.replace("-", "_") + "_"
 
 
 def guarantee_label(g):
@@ -96,7 +103,7 @@ def main():
                         rcode, rfailed, _ = run_pytest(mdir, pr, mdir / "tests")
                         if rcode != 0:
                             problems.append(f"{m['id']} (harmless) failed repo tests: {rfailed}")
-                    elif not any(guarantee_label(m["guarantee"]) in t for t in failed):
+                    elif not any(guarantee_label(m["guarantee"]) in t or t.startswith(forcing_name(m["id"])) for t in failed):
                         problems.append(f"{m['id']}: no {m['guarantee']} test failed (failed: {failed})")
             finally:
                 shutil.rmtree(mdir, ignore_errors=True)

@@ -1,4 +1,4 @@
-//! The live view's event log (DESIGN.md, Graph API and live view): what a run is doing, one row
+//! The live view's event log (docs/API.md): what a run is doing, one row
 //! per moment, for a person watching. The engine writes it and never reads it.
 
 use crate::Pool;

@@ -6,7 +6,7 @@
 //! - `GET /nodes/{id}`: one node, its proof records, and the nodes it depends on and that depend on it
 //! - `GET /prs`, `GET /prs/{number}`
 //! - `POST /reviews/{id}` with `{decision: "approve" | "reject", reviewer, minutes?, note?}`
-//! - `GET /events?after=<id>&limit=<n>`, `GET /status`: the live view (DESIGN.md, Graph API and live view)
+//! - `GET /events?after=<id>&limit=<n>`, `GET /status`: the live view (docs/API.md)
 //!
 //! Errors come back as `{error: "..."}` with status 404 (unknown node or PR)
 //! or 409 (a review the graph's rules don't allow).

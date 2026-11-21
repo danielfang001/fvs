@@ -1,4 +1,4 @@
-//! Events for the live view (DESIGN.md section 10). Agent steps come from the
+//! Events for the live view (DESIGN.md, Graph API and live view). Agent steps come from the
 //! session's stream log, followed while the call runs.
 
 use fvs_store::{events, Pool};

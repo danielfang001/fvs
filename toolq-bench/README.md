@@ -1,13 +1,13 @@
 # toolq-bench
 
-A small, fully known benchmark for evaluating the spec graph engine. It is the
-**dev set**: use it to build and debug the engine. A real-world **test set**
-(for example the history of `ThreadPoolExecutor` in the CPython repository) is
-still to be chosen; keep it untouched until the engine works on this one.
+A small benchmark with a known answer key, for evaluating the spec graph
+engine. It is the **dev set**, for building and debugging the engine. The
+real-world **test set** is still to be chosen (proposal in `DESIGN.md`,
+section 10).
 
-`toolq` is a fake but realistic Python library: a queue that runs an AI agent's
-tool calls on background workers. Its history has 9 pull requests that cover
-every situation the engine's gate must handle.
+`toolq` is a made-up Python library: a queue that runs an AI agent's tool
+calls on background workers. Its history has 9 pull requests covering every
+case the engine's gate must handle.
 
 | PR | Tag | Type | Change | Correct spec outcome |
 |---|---|---|---|---|
@@ -30,8 +30,8 @@ every situation the engine's gate must handle.
 | `versions/` | No (source for `repo/`) | A snapshot of the code at each PR |
 | `ground_truth/` | **Never** | Guarantee ledger, expected spec outcome per PR, mutants, oracle tests, spec mutation operators |
 
-The engine and both baselines must never read `ground_truth/` or `versions/`.
-Only the evaluation harness reads them.
+Only the evaluation harness reads `ground_truth/` and `versions/`; the engine
+and the baselines never do.
 
 ## Ground truth
 
@@ -73,14 +73,14 @@ python scripts/check_interleavings.py --explore 300 --stress 10   # PR 9's varia
 PYTHONPATH=versions/pr09 python ground_truth/oracle_tests/explore_interleavings.py --seeds 500
 ```
 
-`check_bench.py` confirms that every version passes its own tests and all
-oracle tests, every harmful mutant fails at least one test for its guarantee,
-every harmless mutant passes everything, and the buggy PR 4 commit fails G5.
+`check_bench.py` confirms that every version passes its own tests and the
+oracle tests, every harmful mutant fails a test for its guarantee, every
+harmless mutant passes everything, and the buggy PR 4 commit fails G5.
 
-Two mutants are races. To make them reproducible, `m03-1` includes a 1 ms
-pause between peeking at and removing a task (as a log call there would), and
-the G5 oracle test slows down the first retry hand-off. Run with `--repeat`
-after any change to confirm the results are stable.
+Two mutants are races. To make them reproducible, `m03-1` pauses 1 ms between
+peeking at and removing a task (as a log call there would), and the G5 oracle
+test slows down the first retry hand-off. Run with `--repeat` after any change
+to confirm the results are stable.
 
 ## How the eval uses this
 

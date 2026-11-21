@@ -11,4 +11,4 @@ if [ $# -eq 1 ]; then set -- sh -c "$1"; fi
 for a in "$@"; do
   cmd="$cmd '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
 done
-exec python3 "$FVS_ROOT/tools/memcap.py" --gb 6 --timeout 1800 -- "$cmd 2>&1"
+exec python3 "$FVS_ROOT/tools/memcap.py" --gb 4 --timeout 1800 -- "$cmd 2>&1"

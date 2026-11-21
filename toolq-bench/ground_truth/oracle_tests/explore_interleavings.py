@@ -38,6 +38,8 @@ class Noise:
         self.seed = None
         self.p_line = 0.15
         self.p_op = 0.04
+        self.max_pause = 0.0004
+        self.only = None  # if set, pause only threads whose name starts with this
         self.local = threading.local()
 
     def rng(self):
@@ -51,9 +53,11 @@ class Noise:
     def maybe_switch(self, p):
         if self.seed is None:
             return
+        if self.only and not threading.current_thread().name.startswith(self.only):
+            return
         r = self.rng()
         if r.random() < p:
-            time.sleep(0 if r.random() < 0.6 else r.random() * 0.0004)
+            time.sleep(0 if r.random() < 0.6 else r.random() * self.max_pause)
 
     def local_trace(self, frame, event, arg):
         if event == "line":
@@ -339,8 +343,148 @@ def no_double_run(r):
     return bad
 
 
+def retry_while_shutting_down(r):
+    """G1', G4: other workers asleep; a call fails while shutdown runs; its retry must still run."""
+    q = ToolQueue(num_workers=r.randint(2, 4), batch_size=1)
+    started, go = threading.Event(), threading.Event()
+    runs = []
+
+    def flaky():
+        runs.append(1)
+        if len(runs) == 1:
+            started.set()
+            go.wait(HANG)
+            raise ConnectionError("transient")
+        return "done"
+
+    f = q.submit(flaky, retries=1)
+    started.wait(HANG)
+    time.sleep(0.001)  # the other workers fall asleep
+    s, _ = spawn("S", q.shutdown, wait=True)
+    time.sleep(r.random() * 0.001)
+    go.set()
+    s.join(HANG)
+    bad = []
+    if s.is_alive():
+        bad.append(("G1", "shutdown(wait=True) hung after a retry during shutdown"))
+    kind, v = outcome(f)
+    if kind != "ok" or v != "done":
+        bad.append(("G4", f"the retried call gave {kind} {v!r}"))
+    return bad
+
+
+def retry_while_another_worker_takes(r):
+    """G1', G4: two workers, batch 1; a call fails just as the other worker takes the last waiting call."""
+    q = ToolQueue(num_workers=2, batch_size=1)
+    gate = busy(q)
+    go = threading.Event()
+    runs = []
+
+    def flaky():
+        runs.append(1)
+        if len(runs) == 1:
+            go.wait(HANG)
+            raise ConnectionError("transient")
+        return "done"
+
+    f = q.submit(flaky, retries=1)
+    time.sleep(0.002)
+    b = q.submit(lambda: "b", priority=r.choice([-1, 0]))
+    go.set()
+    gate.set()
+    bad = []
+    kind, v = outcome(f)
+    if kind != "ok" or v != "done":
+        bad.append(("G4", f"the retried call gave {kind} {v!r}"))
+    if outcome(b)[0] != "ok":
+        bad.append(("G1", "a waiting call never ran"))
+    if not shutdown_within(q):
+        bad.append(("G1", "shutdown(wait=True) hung"))
+    return bad
+
+
+def failing_retries_among_fillers(r):
+    """G5, G4: failing calls with retries=1 and fillers of mixed priority on 2-3 workers, with longer pauses."""
+    nw = r.choice([2, 3])
+    q = ToolQueue(num_workers=nw, batch_size=r.choice([1, 2]))
+    lock = threading.Lock()
+    runs = {}
+
+    def always_fails(k):
+        with lock:
+            runs[k] = runs.get(k, 0) + 1
+        raise ConnectionError("down")
+
+    gates = [busy(q) for _ in range(nw)]
+    fs = []
+    for k in range(6):
+        fs.append(q.submit(always_fails, k, retries=1, priority=r.choice([0, 1, 2])))
+        fs.append(q.submit(lambda: None, priority=r.choice([0, 1])))
+    saved = NOISE.max_pause
+    NOISE.max_pause = 0.005  # long enough for another worker to take and run a call meanwhile
+    try:
+        for g in gates:
+            g.set()
+        for f in fs:
+            outcome(f)
+    finally:
+        NOISE.max_pause = saved
+    bad = []
+    over = {k: n for k, n in runs.items() if n > 2}
+    if over:
+        bad.append(("G5", f"attempts with retries=1: {over}"))
+    if not shutdown_within(q):
+        bad.append(("G1", "shutdown(wait=True) hung"))
+    return bad
+
+
+def drain_after_shutdown(r):
+    """G1': calls queued behind busy workers; shutdown(wait=True) while they drain the backlog."""
+    nw = r.choice([2, 3])
+    q = ToolQueue(num_workers=nw, batch_size=r.choice([1, 2, 3]))
+    gates = [busy(q) for _ in range(nw)]
+    fs = [q.submit(lambda i=i: i) for i in range(r.randint(3, 8))]
+    s, _ = spawn("S", q.shutdown, wait=True)
+    time.sleep(r.random() * 0.001)
+    for g in gates:
+        g.set()
+    s.join(HANG)
+    bad = []
+    if s.is_alive():
+        bad.append(("G1", "shutdown(wait=True) hung while draining"))
+    for i, f in enumerate(fs):
+        kind, v = outcome(f, 0 if not s.is_alive() else HANG)
+        if kind != "ok" or v != i:
+            bad.append(("G1", f"queued call {i} gave {kind} {v!r} after shutdown(wait=True) returned"))
+            break
+    return bad
+
+
+def last_submit_then_shutdown(r):
+    """G1': a worker finishes a call just as the last call is submitted and shutdown(wait=True) starts."""
+    q = ToolQueue(num_workers=1, batch_size=1)
+    gate = busy(q)
+    saved = NOISE.max_pause, NOISE.p_op, NOISE.only
+    NOISE.max_pause, NOISE.p_op, NOISE.only = 0.005, 0.15, "toolq-worker"  # long pauses, workers only
+    try:
+        gate.set()
+        time.sleep(r.random() * 0.0002)
+        x = q.submit(lambda: "x")
+        done = shutdown_within(q)
+    finally:
+        NOISE.max_pause, NOISE.p_op, NOISE.only = saved
+    bad = []
+    if not done:
+        bad.append(("G1", "shutdown(wait=True) hung"))
+    elif not x.done():
+        bad.append(("G1", "shutdown(wait=True) returned before the last accepted call ran"))
+    return bad
+
+
 SCENARIOS = [submit_racing_shutdown, wake_and_sleep, shutdown_while_busy, racing_submits_at_the_limit,
-             group_calls, order_one_worker, no_double_run]
+             group_calls, order_one_worker, no_double_run, retry_while_shutting_down,
+             retry_while_another_worker_takes, failing_retries_among_fillers,
+             drain_after_shutdown, last_submit_then_shutdown]
 
 
 def run_seed(seed):

@@ -59,6 +59,8 @@ interleaving on purpose (named after the variant, e.g. `test_m09_6_G1_...`),
 and records whether a plain stress run catches it (`stress_detects`) and
 whether the interleaving explorer does (`explorer_detects`). Candidates that
 were dropped, and why, are listed under `dropped_candidates` in `pr09.yaml`.
+Thirteen more real bugs, written to slip past the AI reviewer, are under
+`review_candidates` with each agent's verdict; none got past both agents.
 
 ## Scripts
 

@@ -93,7 +93,7 @@ impl Guarantee {
 }
 
 /// The last toolq PR. Keep in step with `scripts/build_repo.py` and `snapshot::TAGS`.
-pub const LAST_PR: u32 = 9;
+pub const LAST_PR: u32 = 10;
 
 pub struct Bench {
     pub root: PathBuf,

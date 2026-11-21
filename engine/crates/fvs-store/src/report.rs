@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// The last toolq PR (`fvs_eval::LAST_PR`; this crate doesn't depend on fvs-eval).
-const LAST_PR: i64 = 9;
+const LAST_PR: i64 = 10;
 
 #[derive(Clone, Debug)]
 struct Run {

@@ -21,7 +21,7 @@ use std::process::Command;
 
 /// Tags in history order, from `scripts/build_repo.py`.
 pub const TAGS: &[&str] = &[
-    "pr-01", "pr-02", "pr-03", "pr-04-first-commit", "pr-04", "pr-05", "pr-06", "pr-07", "pr-08", "pr-09",
+    "pr-01", "pr-02", "pr-03", "pr-04-first-commit", "pr-04", "pr-05", "pr-06", "pr-07", "pr-08", "pr-09", "pr-10",
 ];
 
 pub fn pr_tag(pr: u32) -> String {

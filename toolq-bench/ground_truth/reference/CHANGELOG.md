@@ -4,6 +4,39 @@ Changes to the frozen answer key: the vocabulary (`interface/Toolq/Events.lean`)
 `WF`, the ledger, the reference specs and mutant labels. Each needs approval, a
 new freeze tag and an entry here.
 
+## reference-frozen-v4 (2026-11-21): PR 10 added
+
+PR 10 (`pr-10`, optimization: a dispatcher thread hands batches to
+per-worker inboxes; about 450 changed lines) was added so that the AI
+agents have to choose where to look. On PR 9's 90-line diff both agents
+stopped every variant written to get past them.
+
+- **Ledger, reference specs, `WF.lean`: unchanged.** PR 10 adds no
+  guarantee; in force at PR 10: G1', G2', G3, G4, G5, G6, G7 (and G2'-int,
+  G7-int). "Waiting" still means accepted or requeued and not yet taken;
+  taking now happens in the dispatcher thread, so tasks in a worker's inbox
+  are taken, as a batch held by a PR 9 worker was.
+- **`Events.lean`: four `-- @since 10` lines** saying which PR 10 code emits
+  `accepted`/`rejected` (`Dispatcher.put_many`), `taken` (the dispatcher's
+  lock region that takes a batch for worker w's inbox), `requeued`
+  (`Dispatcher.requeue`) and `shutdownCalled` (`Dispatcher.close`). No new
+  event or constructor. Only the PR 10 copy shows them.
+- **New labels.** `prs/pr10.yaml`: the correctness argument, and 16 bugs
+  written to get past both AI agents. 12 reached the AI reviewer, which
+  stopped all 12 (`review_candidates`, each with the explorer seed that
+  breaks it); 4 were dropped first because existing tests or plain stress
+  caught them (`dropped_candidates`). `mutants` is empty.
+- **Oracle tests.** `test_G5_attempts_bounded_with_several_workers` slows
+  down `requeue` on the dispatcher from PR 10 on. The explorer has six more
+  scenarios (groups at the limit, cancels while queued, cancels then new
+  submits, overlapping shutdowns with retries, a submit racing the worker
+  becoming free, a retry keeping its place in a batch) and two more checks
+  (`submit` raising RuntimeError before shutdown was called, and `shutdown`
+  raising). PRs 8 and 9 still pass it.
+- **Why the hash of `FROZEN` changes:** answer-key checks made before this
+  freeze no longer count, so PRs 1 to 9 need them again. Their reference
+  specs did not change, so the results should be the same.
+
 ## reference-frozen-v3 (2026-11-19): PR 9 added
 
 PR 9 (`pr-09`, optimization: fewer wake-ups, checks before the buffer lock,

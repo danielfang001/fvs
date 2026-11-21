@@ -69,6 +69,7 @@ events in code order. "PR k on" means from PR k until a later line says otherwis
   - PR 2 on: `TaskBuffer.put`.
   - PR 8 on: `TaskBuffer.put_many`.  -- @since 8
   - PR 9 on: `put_many` may also refuse before taking the lock; then the read that decides the refusal emits `rejected`.  -- @since 9
+  - PR 10 on: `Dispatcher.put_many`, with the same early refusal.  -- @since 10
   - One event per task, so a group of k calls emits k of them.  -- @since 7
   - `rejected t other` when `submit` raises an exception that no other `Why` names
     (for example a `TypeError`), in the region where it raises.
@@ -82,12 +83,14 @@ events in code order. "PR k on" means from PR k until a later line says otherwis
   - PR 1: `_next`.
   - PR 2 on: `TaskBuffer.take`.
   - PR 5 on: `TaskBuffer.take_batch`, one event per task, in batch order.  -- @since 5
+  - PR 10 on: the dispatcher thread's lock region in `Dispatcher._run` that takes a batch for worker w's inbox, one event per task, in batch order.  -- @since 10
 - `started t`: the call to `set_running_or_notify_cancel` on t's future.
   - PR 1: `_execute`.
   - PR 4 on: `_run_attempt`.  -- @since 4
 - `callStarted t n`: the call to `task.fn`.
 - `callEnded t n r`: `task.fn` returning or raising.
 - `requeued t`: `TaskBuffer.requeue`'s lock region.  -- @since 4
+  - PR 10 on: `Dispatcher.requeue`'s lock region.  -- @since 10
 - `resolved t o`: the call to `set_result` or `set_exception` on t's future.
 - `released t w`: the end of worker w's hold on t, which is one of:
   - the `resolved` step;
@@ -102,6 +105,7 @@ events in code order. "PR k on" means from PR k until a later line says otherwis
 - `shutdownCalled s wait`: the buffer-lock region that closes the buffer, for shutdown call s.
   - PR 1: `shutdown`'s `with self._cond`.
   - PR 2 on: `TaskBuffer.close`.
+  - PR 10 on: `Dispatcher.close`.  -- @since 10
 - `shutdownReturned s`: shutdown call s returning (after joining the workers when `wait`).
 -/
 

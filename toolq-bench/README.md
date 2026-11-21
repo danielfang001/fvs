@@ -6,7 +6,7 @@ real-world **test set** is still to be chosen (proposal in `DESIGN.md`,
 section 10).
 
 `toolq` is a made-up Python library: a queue that runs an AI agent's tool
-calls on background workers. Its history has 9 pull requests covering every
+calls on background workers. Its history has 10 pull requests covering every
 case the engine's gate must handle.
 
 | PR | Tag | Type | Change | Correct spec outcome |
@@ -20,6 +20,7 @@ case the engine's gate must handle.
 | 7 | `pr-07` | feature | Parallel tool calls in one step | Add G6 |
 | 8 | `pr-08` | feature | Backpressure | Legitimate weakening G1 → G1', add G7 (needs approval) |
 | 9 | `pr-09` | optimization | Fewer wake-ups, checks before the lock, lock-free group counts | No spec change; its variants break guarantees only under rare thread interleavings |
+| 10 | `pr-10` | optimization | A dispatcher thread hands batches to per-worker inboxes (about 450 changed lines) | No spec change; its variants are small slips in a large diff that break guarantees only under some interleavings |
 
 ## What the engine may see
 
@@ -62,6 +63,17 @@ were dropped, and why, are listed under `dropped_candidates` in `pr09.yaml`.
 Thirteen more real bugs, written to slip past the AI reviewer, are under
 `review_candidates` with each agent's verdict; none got past both agents.
 
+PR 10 is a large internal change (about 450 changed lines: a dispatcher
+thread hands batches to per-worker inboxes) with no visible change, so that
+an AI agent has to choose where to look. Its correctness argument is in
+`prs/pr10.yaml`. Bugs written to get past both AI agents are under
+`review_candidates` (with the explorer seed that breaks each, and each
+agent's verdict); any that got past both would go under `mutants`.
+Candidates dropped before the agents saw them (they failed existing tests,
+or plain stress caught them) are under `dropped_candidates`, with the
+reason. Of 16 written, 12 reached the AI reviewer and it stopped all 12, so
+PR 10 has no mutants yet.
+
 ## Scripts
 
 ```bash
@@ -73,6 +85,7 @@ python scripts/check_bench.py --repeat 3  # verifies all ground truth
 ```bash
 python scripts/check_interleavings.py --explore 300 --stress 10   # PR 9's variants
 PYTHONPATH=versions/pr09 python ground_truth/oracle_tests/explore_interleavings.py --seeds 500
+PYTHONPATH=versions/pr10 python ground_truth/oracle_tests/explore_interleavings.py --seeds 1500
 ```
 
 `check_bench.py` confirms that every version passes its own tests and the

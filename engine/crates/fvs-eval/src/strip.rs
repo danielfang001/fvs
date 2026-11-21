@@ -55,6 +55,7 @@ mod tests {
         (6, &["priorit", "heap"]),
         (7, &["group", "callback"]),
         (8, &["queuefull", "max_pending", "maxpending", "put_many", "why.full", "| full"]),
+        (10, &["dispatcher", "inbox"]),
     ];
 
     /// Every interface file, stripped for each PR, mentions no feature of a later PR

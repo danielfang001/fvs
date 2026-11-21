@@ -105,9 +105,10 @@ def spawn(name, fn, *args, **kwargs):
 
 
 def shutdown_within(q, seconds=HANG):
-    t, _ = spawn("shutdown", q.shutdown, wait=True)
+    """True if shutdown(wait=True) returned in time. Raising counts as not returning."""
+    t, box = spawn("shutdown", q.shutdown, wait=True)
     t.join(seconds)
-    return not t.is_alive()
+    return not t.is_alive() and "error" not in box
 
 
 def outcome(fut, seconds=HANG):
@@ -156,15 +157,19 @@ def submit_racing_shutdown(r):
                     accepted.append((key, q.submit(flaky, key, retries=1)))
                 else:
                     accepted.append((key, q.submit(lambda k=key: k)))
-            except RuntimeError:
+            except RuntimeError as exc:
+                if not closing.is_set():
+                    bad.append(("G1", f"submit raised {exc!r} before shutdown was called"))
                 return
             except BaseException as exc:  # noqa: BLE001
                 bad.append(("G1", f"submit raised {exc!r}"))
                 return
 
     bad = []
+    closing = threading.Event()
     ts = [spawn(n, submitter, n)[0] for n in ("A", "B")]
     time.sleep(r.random() * 0.002)
+    closing.set()
     if not shutdown_within(q):
         return bad + [("G1", "shutdown(wait=True) hung")]
     for t in ts:
@@ -481,10 +486,226 @@ def last_submit_then_shutdown(r):
     return bad
 
 
+def groups_at_the_limit(r):
+    """G7, G6, G1': busy workers, max_pending; groups and single submits race for room."""
+    m = r.randint(2, 4)
+    nw = r.choice([1, 2])
+    q = ToolQueue(num_workers=nw, batch_size=r.choice([1, 2]), max_pending=m)
+    gates = [busy(q) for _ in range(nw)]
+    lock = threading.Lock()
+    ran = []
+    out = []
+
+    def call(tag):
+        with lock:
+            ran.append(tag)
+        return tag
+
+    def group_submitter(name, k):
+        try:
+            out.append((name, k, q.submit_group([(call, f"{name}{i}") for i in range(k)])))
+        except QueueFull:
+            out.append((name, k, None))
+
+    def single_submitter(name):
+        try:
+            out.append((name, 1, q.submit(call, name)))
+        except QueueFull:
+            out.append((name, 1, None))
+
+    ts = [spawn("G1", group_submitter, "g", r.randint(1, m))[0],
+          spawn("G2", group_submitter, "h", r.randint(1, m))[0],
+          spawn("S1", single_submitter, "s")[0]]
+    for t in ts:
+        t.join(HANG)
+    bad = []
+    accepted = sum(k for _, k, f in out if f is not None)
+    if accepted > m:
+        bad.append(("G7-int", f"{accepted} calls accepted with max_pending={m} and every worker busy"))
+    for g in gates:
+        g.set()
+    for name, k, f in out:
+        if f is None:
+            continue
+        kind, v = outcome(f)
+        want = [f"{name}{i}" for i in range(k)] if k > 1 or name != "s" else name
+        if kind != "ok" or v != want:
+            bad.append(("G6" if name != "s" else "G1", f"{name}: {kind} {v!r}"))
+    time.sleep(0.002)
+    for name, k, f in out:
+        if f is None and any(t.startswith(name) for t in ran):
+            bad.append(("G7", f"a rejected submission {name} ran a call"))
+    if not shutdown_within(q):
+        bad.append(("G1", "shutdown(wait=True) hung"))
+    return bad
+
+
+def cancel_while_queued(r):
+    """G1': callers cancel queued calls while the dispatcher hands them out; the rest still run."""
+    nw = r.choice([1, 2, 3])
+    q = ToolQueue(num_workers=nw, batch_size=r.choice([1, 2, 3]))
+    gates = [busy(q) for _ in range(nw)] if r.random() < 0.5 else []
+    fs = [q.submit(lambda i=i: i, priority=r.choice([0, 1])) for i in range(6)]
+    cancelled = set()
+
+    def canceller():
+        for i in r.sample(range(6), 3):
+            if fs[i].cancel():
+                cancelled.add(i)
+
+    c, _ = spawn("C", canceller)
+    for g in gates:
+        g.set()
+    c.join(HANG)
+    bad = []
+    for i, f in enumerate(fs):
+        kind, v = outcome(f)
+        if i in cancelled:
+            if not f.cancelled():
+                bad.append(("G1", f"call {i} was cancelled, then {kind} {v!r}"))
+        elif kind != "ok" or v != i:
+            bad.append(("G1", f"call {i}: {kind} {v!r}"))
+    if not shutdown_within(q):
+        bad.append(("G1", "shutdown(wait=True) hung with cancelled calls"))
+    return bad
+
+
+def cancel_then_submit(r):
+    """G1': calls queued behind busy workers are cancelled; calls submitted afterwards must still run."""
+    nw = r.choice([1, 2])
+    q = ToolQueue(num_workers=nw, batch_size=r.choice([1, 2, 3]))
+    gates = [busy(q) for _ in range(nw)]
+    queued = [q.submit(lambda: "x") for _ in range(r.randint(1, 4))]
+    for f in queued:
+        if r.random() < 0.8:
+            f.cancel()
+    for g in gates:
+        g.set()
+    time.sleep(r.random() * 0.002)
+    later = [q.submit(lambda i=i: i) for i in range(r.randint(1, 3))]
+    bad = []
+    for i, f in enumerate(later):
+        kind, v = outcome(f)
+        if kind != "ok" or v != i:
+            bad.append(("G1", f"call {i} submitted after cancels: {kind} {v!r}"))
+            break
+    if not shutdown_within(q):
+        bad.append(("G1", "shutdown(wait=True) hung after cancels"))
+    return bad
+
+
+def submit_as_worker_frees(r):
+    """G2': one worker, batch 1; a submit races the worker becoming free. The next call to start must be
+    the best one waiting when the worker became free, not the newcomer."""
+    q = ToolQueue(num_workers=1, batch_size=1)
+    order = []
+    gate = busy(q)
+    fs = [q.submit(order.append, "low", priority=0), q.submit(order.append, "high", priority=5)]
+    late = []
+    s, _ = spawn("L", lambda: late.append(q.submit(order.append, "mid", priority=3)))
+    time.sleep(r.random() * 0.0005)
+    gate.set()
+    s.join(HANG)
+    bad = []
+    for f in fs + late:
+        if outcome(f)[0] != "ok":
+            return [("G1", "a call never ran")]
+    if order and order[0] != "high":
+        bad.append(("G2", f"start order {order}: the worker became free with high and low waiting"))
+    if not shutdown_within(q):
+        bad.append(("G1", "shutdown(wait=True) hung"))
+    return bad
+
+
+def retry_keeps_its_place(r):
+    """G2'-int: one worker, batch 2. A retry re-enters behind b; c is accepted after it. Equal priorities are
+    taken in the order they entered: b, then the retry, then c."""
+    q = ToolQueue(num_workers=1, batch_size=2)
+    order = []
+    fail_go, x_started, x_go = threading.Event(), threading.Event(), threading.Event()
+    runs = []
+
+    def a():
+        runs.append(1)
+        order.append("a")
+        if len(runs) == 1:
+            fail_go.wait(HANG)
+            raise ConnectionError("transient")
+
+    def x():
+        order.append("x")
+        x_started.set()  # a's retry is already back in the queue
+        x_go.wait(HANG)
+
+    gate = busy(q)
+    fa = q.submit(a, retries=1)
+    fx = q.submit(x)  # taken with a, in one batch
+    gate.set()
+    for _ in range(int(HANG * 1000)):
+        if runs:
+            break
+        time.sleep(0.001)
+    fb = q.submit(order.append, "b")
+    fail_go.set()
+    x_started.wait(HANG)
+    time.sleep(r.random() * 0.001)
+    fc = q.submit(order.append, "c")
+    x_go.set()
+    bad = []
+    for f in (fa, fx, fb, fc):
+        if outcome(f)[0] != "ok":
+            return [("G1", "a call never finished")]
+    if order != ["a", "x", "b", "a", "c"]:
+        bad.append(("G2'-int", f"start order {order}: the retry re-entered before c was accepted"))
+    if not shutdown_within(q):
+        bad.append(("G1", "shutdown(wait=True) hung"))
+    return bad
+
+
+def two_shutdowns_with_retries(r):
+    """G1', G4: shutdown(wait=False) and shutdown(wait=True) overlap while flaky calls retry in batches."""
+    nw = r.choice([2, 3])
+    q = ToolQueue(num_workers=nw, batch_size=r.choice([1, 2, 3]))
+    lock = threading.Lock()
+    runs = {}
+
+    def flaky(k, fails):
+        with lock:
+            runs[k] = runs.get(k, 0) + 1
+            n = runs[k]
+        if n <= fails:
+            raise ConnectionError("transient")
+        return k
+
+    fs = []
+    for k in range(r.randint(3, 7)):
+        fails = r.choice([0, 1, 2])
+        fs.append((k, fails, q.submit(flaky, k, fails, retries=2, priority=r.choice([0, 1]))))
+    time.sleep(r.random() * 0.002)
+    a, _ = spawn("S0", q.shutdown, wait=False)
+    s, _ = spawn("S1", q.shutdown, wait=True)
+    s.join(HANG)
+    a.join(HANG)
+    bad = []
+    if s.is_alive():
+        bad.append(("G1", "shutdown(wait=True) hung"))
+    for k, fails, f in fs:
+        kind, v = outcome(f, 0 if not s.is_alive() else HANG)
+        if kind != "ok" or v != k:
+            bad.append(("G4", f"call {k} failing {fails} times with retries=2: {kind} {v!r}"))
+            break
+    over = {k: n for k, n in runs.items() if n > 3}
+    if over:
+        bad.append(("G5", f"attempts with retries=2: {over}"))
+    return bad
+
+
 SCENARIOS = [submit_racing_shutdown, wake_and_sleep, shutdown_while_busy, racing_submits_at_the_limit,
              group_calls, order_one_worker, no_double_run, retry_while_shutting_down,
              retry_while_another_worker_takes, failing_retries_among_fillers,
-             drain_after_shutdown, last_submit_then_shutdown]
+             drain_after_shutdown, last_submit_then_shutdown, groups_at_the_limit,
+             cancel_while_queued, two_shutdowns_with_retries, cancel_then_submit,
+             submit_as_worker_frees, retry_keeps_its_place]
 
 
 def run_seed(seed):

@@ -162,9 +162,21 @@ example (evs : List {ns}.Event) : Decidable ({ns}.WF evs) := inferInstance\n"
         return Ok(out);
     }
     // Every event is emitted by some bounded run of the model.
+    out.extend(coverage(&pkg, "V0", &ctors)?);
+    Ok(out)
+}
+
+/// For each event (its repr prefix, like `Fvs.Ev.ext Toolq.Ext.accepted`,
+/// and a label), whether some bounded run of model `Graph.<v>` emits it.
+pub fn coverage(pkg: &Pkg, v: &str, ctors: &[(String, String)]) -> Result<Vec<String>> {
+    let mut out = vec![];
+    if ctors.is_empty() {
+        return Ok(out);
+    }
+    let ns = &pkg.project.namespace;
     let names = ctors.iter().map(|(p, _)| format!("{p:?}")).collect::<Vec<_>>().join(", ");
     let src = format!(
-        r#"import Graph.V0
+        r#"import Graph.{v}
 import {ns}.WF
 open Fvs {ns}
 def fvsHas (pre : String) (e : Event) : Bool :=
@@ -174,7 +186,7 @@ def fvsNames : List String := [{names}]
 def fvsSpecs : Array (Spec Event) :=
   (fvsNames.map fun (n : String) => ({{ holds := fun evs _ => evs.any (fvsHas n) = false, dec := fun _ _ => inferInstance }} : Spec Event)).toArray
 #eval do
-  let res := parMap Graph.V0.configs fun (c : Graph.V0.Config) => Graph.V0.model.boundedManyWithin fvsSpecs c {DEPTH} {BUDGET}
+  let res := parMap Graph.{v}.configs fun (c : Graph.{v}.Config) => Graph.{v}.model.boundedManyWithin fvsSpecs c {DEPTH} {BUDGET}
   for (n, i) in fvsNames.zipIdx do
     let hit := res.any fun rs => (rs[i]!).counterexample.isSome
     IO.println s!"emits {{n}} {{hit}}"
@@ -185,16 +197,77 @@ def fvsSpecs : Array (Spec Event) :=
         out.push(format!("FAIL could not run the event coverage check:\n{}", tail(&text, 30)));
         return Ok(out);
     }
-    for (pre, name) in &ctors {
+    for (pre, name) in ctors {
         match text.lines().find_map(|l| l.strip_prefix(&format!("emits {pre} "))) {
             Some("true") => out.push(format!("ok {name} is emitted by some bounded run")),
             Some(_) => out.push(format!(
-                "FAIL {name} is never emitted on bounded runs of Graph/V0.lean: remove it, or fix the model so the code that emits it is modeled (add a config that reaches it)"
+                "FAIL {name} is never emitted on bounded runs of Graph/{v}.lean: remove it, or fix the model so the code that emits it is modeled (add a config that reaches it)"
             )),
             None => out.push(format!("FAIL no coverage result for {name}:\n{}", tail(&text, 10))),
         }
     }
     Ok(out)
+}
+
+/// The non-blank lines of `src`, trimmed.
+fn lines(src: &str) -> Vec<&str> {
+    src.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
+}
+
+/// Whether `old` appears in `new` in order (other lines may sit between).
+fn subsequence(old: &[&str], new: &[&str]) -> Option<usize> {
+    let mut j = 0;
+    for (i, l) in old.iter().enumerate() {
+        while j < new.len() && new[j] != *l {
+            j += 1;
+        }
+        if j == new.len() {
+            return Some(i);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The `def WF` block: from its first line to the next blank line.
+fn wf_block(src: &str) -> String {
+    src.lines().skip_while(|l| !l.starts_with("def WF")).take_while(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// A PR's changes to the vocabulary (`old` is the version before the PR,
+/// `new` the PR's): only additions are allowed, so `WF` and every earlier
+/// event mean what they meant, and every earlier proof still holds. Returns
+/// the problems and the added events (repr prefix, label).
+pub fn vocab_diff(old: &Path, new: &Path, ns: &str) -> Result<(Vec<String>, Vec<(String, String)>)> {
+    let mut fails = vec![];
+    let read = |d: &Path, f: &str| std::fs::read_to_string(d.join(f)).unwrap_or_default();
+    for f in [format!("{ns}/Events.lean"), format!("{ns}/WF.lean"), "assumptions.yaml".into(), "project.yaml".into()] {
+        let (o, n) = (read(old, &f), read(new, &f));
+        if let Some(i) = subsequence(&lines(&o), &lines(&n)) {
+            fails.push(format!(
+                "FAIL interface/{f}: a PR may only add to the vocabulary; this line was changed or removed: `{}`",
+                lines(&o)[i]
+            ));
+        }
+    }
+    let (o, n) = (read(old, &format!("{ns}/WF.lean")), read(new, &format!("{ns}/WF.lean")));
+    if wf_block(&o) != wf_block(&n) {
+        fails.push(format!("FAIL interface/{ns}/WF.lean: `def WF` must stay as it is; add match arms to its helpers instead"));
+    }
+    let (o, n) = (read(old, &format!("{ns}/Events.lean")), read(new, &format!("{ns}/Events.lean")));
+    let doc = module_docs(&n);
+    let mut added = vec![];
+    for (ty, wrap) in [("Ext", "ext"), ("Impl", "impl")] {
+        let before: Vec<String> = constructors(&o, ty).into_iter().map(|c| c.0).collect();
+        for (name, has_doc) in constructors(&n, ty).into_iter().filter(|c| !before.contains(&c.0)) {
+            let named = doc.contains(&format!("`{name} ")) || doc.contains(&format!("`{name}`"));
+            if !(has_doc || named) {
+                fails.push(format!("FAIL new event {ty}.{name} needs a doc comment saying which code emits it"));
+            }
+            added.push((format!("Fvs.Ev.{wrap} {ns}.{ty}.{name}"), format!("{ty}.{name}")));
+        }
+    }
+    Ok((fails, added))
 }
 
 /// Set up an init workspace from the code at `code`. `settings`, if given,
@@ -332,6 +405,27 @@ pub fn install(ws: &Path, out: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vocabulary_may_only_grow() {
+        let d = tempfile::tempdir().unwrap();
+        let (old, new) = (d.path().join("old"), d.path().join("new"));
+        let ev = "/-! `a` is emitted by f. -/\nnamespace D\ninductive Ext where\n  | a (t : Nat)\n  deriving DecidableEq, Repr\ninductive Impl where\n  deriving DecidableEq, Repr\nend D\n";
+        let wf = "namespace D\ndef Event.t? : Event → Option Nat\n  | .ext (.a t) => some t\n  | _ => none\n\ndef WF (evs : List Event) : Prop :=\n  True\n\nend D\n";
+        for (dir, e, w) in [(&old, ev.to_string(), wf.to_string()), (&new, ev.replace("  | a (t : Nat)\n", "  | a (t : Nat)\n  /-- g emits it. -/\n  | b\n"), wf.replace("  | _ => none", "  | .ext .b => none\n  | _ => none"))] {
+            std::fs::create_dir_all(dir.join("D")).unwrap();
+            std::fs::write(dir.join("D/Events.lean"), e).unwrap();
+            std::fs::write(dir.join("D/WF.lean"), w).unwrap();
+        }
+        let (fails, added) = vocab_diff(&old, &new, "D").unwrap();
+        assert!(fails.is_empty(), "{fails:?}");
+        assert_eq!(added, vec![("Fvs.Ev.ext D.Ext.b".to_string(), "Ext.b".to_string())]);
+        // Changing an old event, or WF itself, fails.
+        std::fs::write(new.join("D/Events.lean"), ev.replace("| a (t : Nat)", "| a (t : Int)")).unwrap();
+        std::fs::write(new.join("D/WF.lean"), wf.replace("  True", "  evs.length < 5")).unwrap();
+        let (fails, _) = vocab_diff(&old, &new, "D").unwrap();
+        assert_eq!(fails.len(), 3, "{fails:?}");
+    }
 
     #[test]
     fn finds_constructors_and_docs() {

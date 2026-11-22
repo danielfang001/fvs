@@ -4,6 +4,7 @@
 //! ws/ticket.md        this PR's ticket
 //! ws/diff.patch       changes since the previous PR's tag
 //! ws/code/            the repo at this PR's tag (no git history)
+//! ws/interface/       (vocabulary: grows) the vocabulary, which this PR may add to
 //! ws/ref/             read-only copies to read: the Fvs library, the vocabulary,
 //!                     assumptions.yaml, CONVENTIONS.md, Mailbox.lean, and
 //!                     locked.json (the locked specs, for the check tool)
@@ -28,6 +29,8 @@ pub struct Workspace {
     pub locked: Vec<crate::check::Locked>,
     /// The project settings, from the snapshot's `interface/project.yaml`.
     pub project: fvs_core::Project,
+    /// The PR may add to the vocabulary, in `ws/interface/`; `ref/` keeps the version before it.
+    pub grows: bool,
 }
 
 fn copy_dir(src: &Path, dst: &Path, filter: &dyn Fn(&Path) -> bool) -> Result<()> {
@@ -56,12 +59,15 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(o.stdout)?)
 }
 
-pub fn prepare(paths: &Paths, vis: &Visible, ws: &Path, pr: u32, tag: &str, base: Option<&str>, locked: &[crate::check::Locked]) -> Result<Workspace> {
+/// `iface` is the vocabulary as it stands before this PR. With `grows`, the
+/// agent gets a writable copy in `interface/` and the package builds against
+/// that copy.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare(paths: &Paths, vis: &Visible, ws: &Path, pr: u32, tag: &str, base: Option<&str>, locked: &[crate::check::Locked], iface: &Path, grows: bool) -> Result<Workspace> {
     if ws.exists() {
         std::fs::remove_dir_all(ws)?;
     }
     std::fs::create_dir_all(ws)?;
-    let snap = vis.snapshot();
     let repo = vis.resolve(Path::new("repo"))?;
 
     // Ticket, diff, code
@@ -85,16 +91,22 @@ pub fn prepare(paths: &Paths, vis: &Visible, ws: &Path, pr: u32, tag: &str, base
     // Read-only references
     let refd = ws.join("ref");
     copy_dir(&paths.lean_lib().join("Fvs"), &refd.join("Fvs"), &|p| p.extension().is_some_and(|x| x == "lean"))?;
-    copy_dir(&snap.join("interface"), &refd, &|_| true)?;
-    let project = fvs_core::Project::read(&snap.join("interface"))?;
+    copy_dir(iface, &refd, &|_| true)?;
+    let project = fvs_core::Project::read(iface)?;
     write_conventions(paths, &refd, &project)?;
     std::fs::copy(paths.lean_lib().join("docs/Mailbox.lean"), refd.join("Mailbox.lean"))?;
     std::fs::write(refd.join("locked.json"), serde_json::to_string_pretty(locked)?)?;
 
     // The graph so far, and a package to build it
     copy_dir(vis.graph(), ws, &|p| p.extension().is_some_and(|x| x == "lean") && p.components().any(|c| c.as_os_str() == "Graph"))?;
-    write_lakefile(ws, paths, &snap.join("interface"), &project)?;
-    Ok(Workspace { dir: ws.to_path_buf(), pr, locked: locked.to_vec(), project })
+    let src = if grows {
+        copy_dir(iface, &ws.join("interface"), &|_| true)?;
+        ws.join("interface")
+    } else {
+        iface.to_path_buf()
+    };
+    write_lakefile(ws, paths, &src, &project)?;
+    Ok(Workspace { dir: ws.to_path_buf(), pr, locked: locked.to_vec(), project, grows })
 }
 
 /// `ref/CONVENTIONS.md`, with `<Ns>` replaced by the project's namespace.
@@ -109,12 +121,15 @@ pub fn write_conventions(paths: &Paths, refd: &Path, project: &fvs_core::Project
 pub fn collect(ws: &Workspace, vis: &Visible) -> Result<Vec<PathBuf>> {
     let mut written = vec![];
     let mut stack = vec![ws.dir.join("Graph")];
+    if ws.grows {
+        stack.push(ws.dir.join("interface"));
+    }
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d)? {
             let p = e?.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "lean") {
+            } else if p.extension().is_some_and(|x| x == "lean" || x == "yaml") {
                 let rel = p.strip_prefix(&ws.dir)?;
                 vis.write(&vis.graph().join(rel), &std::fs::read_to_string(&p)?)?;
                 written.push(rel.to_path_buf());

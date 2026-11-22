@@ -175,6 +175,19 @@ pub struct Ticket {
 }
 
 /// `# #1 Title`, a description, then `- R1. text` lines.
+/// Files under `dir`, recursively.
+fn walk(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let p = e?.path();
+            if p.is_dir() { stack.push(p) } else { out.push(p) }
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse_ticket(text: &str) -> Ticket {
     let mut title = String::new();
     let mut desc = vec![];
@@ -451,8 +464,18 @@ impl Engine<'_> {
             std::fs::write(gdir.join(".gitignore"), ".lake/\n.fvs/\nlake-manifest.json\n")?;
         }
         let project = fvs_core::Project::load(&snap.join("interface"))?;
-        check::write_lakefile(&gdir, self.paths, &snap.join("interface"), &project)?;
         let vis = Visible::new(&snap, &gdir)?;
+        // The vocabulary before this PR: the snapshot's, or (when PRs may add
+        // to it) the graph repo's own copy, started from the snapshot's.
+        let grows = project.vocabulary == fvs_core::Vocabulary::Grows;
+        let iface = if grows { gdir.join("interface") } else { snap.join("interface") };
+        if grows && !iface.join(fvs_core::Project::FILE).is_file() {
+            for f in walk(&snap.join("interface"))? {
+                let rel = f.strip_prefix(&snap)?;
+                vis.write(&gdir.join(rel), &std::fs::read_to_string(&f)?)?;
+            }
+        }
+        check::write_lakefile(&gdir, self.paths, &iface, &project)?;
 
         // 2. Ingest.
         let ticket = parse_ticket(&vis.read_to_string(Path::new(&format!("tickets/pr{pr:02}.md")))?);
@@ -486,7 +509,7 @@ impl Engine<'_> {
 
         // 3. Agent stages.
         let work = self.paths.work_dir(&self.cfg.eval, &self.cfg.run)?.join(format!("pr{pr:02}"));
-        let ws = workspace::prepare(self.paths, &vis, &work, pr, &tag, base.as_deref(), &locked)?;
+        let ws = workspace::prepare(self.paths, &vis, &work, pr, &tag, base.as_deref(), &locked, &iface, grows)?;
         let v = format!("V{pr}");
         // The prompts say `<script> model` etc.; the allowed command is built the same way in `stage`.
         let script = self.paths.root.join("engine/bin/fvs-check").display().to_string();
@@ -613,7 +636,17 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
         self.event(pr, "stage_started", serde_json::json!({ "stage": "admission", "round": 0 })).await;
         workspace::collect(&ws, &vis)?;
         let pkg = Pkg { paths: self.paths, dir: &gdir, pr, locked: &locked, project: &project };
-        let model_report = self.check(&pkg, Kind::Model, pr_run_id, "admission", 0, None, &mut summary).await?;
+        let mut model_report = self.check(&pkg, Kind::Model, pr_run_id, "admission", 0, None, &mut summary).await?;
+        if grows {
+            // Only additions, checked again on the graph repo's copy.
+            let (fails, added) = interface::vocab_diff(&ws.dir.join("ref"), &gdir.join("interface"), &project.namespace)?;
+            model_report.extend(fails);
+            if !added.is_empty() {
+                let names: Vec<&str> = added.iter().map(|a| a.1.as_str()).collect();
+                summary.notes.push(format!("vocabulary: this PR adds {}", names.join(", ")));
+                self.event(pr, "vocabulary_added", serde_json::json!({ "events": names })).await;
+            }
+        }
         let reprove_report = if locked.is_empty() { vec![] } else { self.check(&pkg, Kind::Reprove, pr_run_id, "admission", 0, None, &mut summary).await? };
         let specs_report = self.check(&pkg, Kind::Specs, pr_run_id, "admission", 0, None, &mut summary).await?;
         if !failures(&model_report).is_empty() || !failures(&reprove_report).is_empty() || !blocking(&specs_report).is_empty() {

@@ -5,3 +5,4 @@ about: a small library with a queue that runs tool calls on worker threads
 source:
 - toolq/
 concurrent: true
+vocabulary: fixed

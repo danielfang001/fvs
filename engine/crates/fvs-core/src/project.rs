@@ -30,6 +30,19 @@ pub struct Project {
     /// one part of the state, and prompts ask about interleavings.
     #[serde(default)]
     pub concurrent: bool,
+    /// `grows` (the default): a PR may add events to the vocabulary when its
+    /// code needs them. `fixed`: the bench supplies the vocabulary for every
+    /// PR (toolq reveals it per PR with `-- @since`).
+    #[serde(default)]
+    pub vocabulary: Vocabulary,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vocabulary {
+    #[default]
+    Grows,
+    Fixed,
 }
 
 impl Project {
@@ -114,6 +127,7 @@ mod tests {
             about: "a rate limiter".into(),
             source: vec!["src/limit.rs".into()],
             concurrent: false,
+            vocabulary: Vocabulary::Grows,
         };
         p.save(d.path()).unwrap();
         assert!(Project::load(d.path()).is_err(), "interface files are missing");
@@ -132,5 +146,6 @@ mod tests {
         let p = Project::load(&dir).unwrap();
         assert_eq!(p.namespace, "Toolq");
         assert!(p.concurrent);
+        assert_eq!(p.vocabulary, Vocabulary::Fixed);
     }
 }

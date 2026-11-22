@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub use project::Project;
+pub use project::{Project, Vocabulary};
 pub use visible::Visible;
 
 /// Fixed locations inside the fvs checkout.

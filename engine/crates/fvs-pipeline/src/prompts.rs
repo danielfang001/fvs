@@ -49,7 +49,7 @@ pub fn model(c: &Ctx) -> String {
 Write `Graph/{v}.lean`, namespace `Graph.{v}`: a Lean model of the code in `code/` at this PR, following \
 ref/CONVENTIONS.md (State, Step, `model`, `modelMeta`, `configs`, the observation function between \
 `-- @obs begin` and `-- @obs end`). Model the code as it is, including any bug. {steps}\n\n\
-{later}Run `{check} model` and fix everything it reports as FAIL. When it reports no FAIL, stop and reply with a \
+{later}{vocab}Run `{check} model` and fix everything it reports as FAIL. When it reports no FAIL, stop and reply with a \
 short summary: what the steps are, which assumptions the model relies on, and anything in the code you \
 found suspicious.\n",
         h = header(c),
@@ -60,6 +60,19 @@ another thread can interleave with must be separate steps."
         } else {
             "Each call a caller can make is a step, and so is anything the code does on its own (a timer firing, a \
 retry). Model the paths through each call that callers can tell apart, including error paths."
+        },
+        vocab = if c.project.vocabulary == fvs_core::Vocabulary::Grows {
+            format!(
+                "**The vocabulary.** If this code does something a caller can see (or a safety property needs) that no \
+event in `interface/{ns}/Events.lean` can show, add constructors there, each with a doc comment saying which code \
+emits it, and match arms for them in the helpers of `interface/{ns}/WF.lean` if needed. Only add: never change or \
+remove an existing line, and never change `def WF`; `ref/{ns}/` is the version before this PR. Every event you \
+add must be emitted by some run of your model, and earlier files must still build. Add an event only when a \
+ticket requirement or a hazard needs it.\n\n",
+                ns = c.project.namespace
+            )
+        } else {
+            String::new()
         },
         later = if c.pr > 1 {
             format!(
@@ -340,6 +353,7 @@ mod tests {
             about: "a rate limiter".into(),
             source: vec![],
             concurrent: false,
+            vocabulary: Default::default(),
         };
         let c = Ctx { pr: 1, kind: "initial", requirements: &reqs, locked: &[], check: "/x/fvs-check", proved_before: &[], project: &project };
         assert!(model(&c).contains("`/x/fvs-check model`"));

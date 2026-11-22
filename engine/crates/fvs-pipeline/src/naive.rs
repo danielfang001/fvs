@@ -175,7 +175,7 @@ pub fn prepare(cfg: &NaiveCfg, bench: &Bench) -> Result<(PathBuf, PathBuf)> {
     }
     match cfg.mode {
         Mode::Lean => {
-            workspace::prepare(paths, &vis, &ws, pr, &tag, base.as_deref(), &[])?;
+            workspace::prepare(paths, &vis, &ws, pr, &tag, base.as_deref(), &[], &snap.join("interface"), false)?;
             // tickets/ has it, and there is no check tool to read locked.json.
             std::fs::remove_file(ws.join("ticket.md"))?;
             std::fs::remove_file(ws.join("ref/locked.json"))?;
@@ -396,7 +396,7 @@ mod tests {
         assert!(p.contains("`pr01.md` to `pr03.md`") && p.contains("`/x/fvs-lean lake build Graph.Model`") && p.contains("`{\"decision\": \"stop\" or \"merge\""));
         assert!(p.contains("PR 3 of toolq (Python 3.12)") && p.contains("`ref/Toolq/`"));
         assert!(review_prompt(3, "/py", &toolq).contains("run it with `/py`"));
-        let rust = Project { name: "demo".into(), namespace: "Demo".into(), language: "Rust".into(), about: "a cache".into(), source: vec![], concurrent: false };
+        let rust = Project { name: "demo".into(), namespace: "Demo".into(), language: "Rust".into(), about: "a cache".into(), source: vec![], concurrent: false, vocabulary: Default::default() };
         assert!(!review_prompt(3, "/py", &rust).contains("/py"));
     }
 }

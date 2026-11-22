@@ -262,6 +262,33 @@ pub(crate) fn check_model(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     if !(text.contains("-- @obs begin") && text.contains("-- @obs end")) {
         out.push("FAIL the observation function must sit between `-- @obs begin` and `-- @obs end`".into());
     }
+    // A PR that adds to the vocabulary (workspace `interface/` next to the
+    // version before it in `ref/`): only additions, and earlier files still build.
+    let added = if pkg.dir.join("interface").join(ns).is_dir() && pkg.dir.join("ref").join(ns).is_dir() {
+        let (fails, added) = crate::interface::vocab_diff(&pkg.dir.join("ref"), &pkg.dir.join("interface"), ns)?;
+        let imports = pkg.project.imports();
+        let imports: Vec<&str> = imports.iter().map(String::as_str).collect();
+        for f in ["Events.lean", "WF.lean"] {
+            for problem in hygiene::check_text(&std::fs::read_to_string(pkg.dir.join("interface").join(ns).join(f))?, &imports[..2]) {
+                out.push(format!("FAIL interface/{ns}/{f}: {problem}"));
+            }
+        }
+        if !fails.is_empty() || !failures(out).is_empty() {
+            out.extend(fails);
+            return Ok(());
+        }
+        if !added.is_empty() {
+            let errs = pkg.build("Graph")?;
+            if !errs.is_empty() {
+                out.push("FAIL with the events this PR adds, earlier graph files no longer build:".into());
+                out.extend(errs);
+                return Ok(());
+            }
+        }
+        added
+    } else {
+        vec![]
+    };
     let mut errs = pkg.build(&Pkg::module(&f, pkg.dir))?;
     if errs.is_empty() {
         // The check below imports WF, which the model may not import itself.
@@ -305,6 +332,9 @@ def wfSpec : Spec Event := {{ holds := fun evs _ => WF evs, dec := fun _ _ => in
                 out.push(format!("FAIL a run of the model breaks WF (the event rules in ref/{ns}/WF.lean): {line}"));
             }
         }
+    }
+    if !added.is_empty() && failures(out).is_empty() {
+        out.extend(crate::interface::coverage(pkg, &v, &added)?);
     }
     Ok(())
 }

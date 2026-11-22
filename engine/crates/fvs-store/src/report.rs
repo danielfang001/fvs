@@ -8,8 +8,10 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-/// The last toolq PR (`fvs_eval::LAST_PR`; this crate doesn't depend on fvs-eval).
-const LAST_PR: i64 = 10;
+/// A scored variant other than the correct code and toolq's PR 4 buggy first commit.
+fn is_variant(v: &str) -> bool {
+    v != "correct" && v != "bug-first-commit"
+}
 
 #[derive(Clone, Debug)]
 struct Run {
@@ -109,6 +111,8 @@ fn family(g: &str) -> &str {
 
 pub struct Report {
     pub markdown: String,
+    /// The highest PR any run scored.
+    pub last_pr: i64,
     /// Per run: (run id, condition, rows), for the chart.
     pub per_pr: Vec<(String, String, Vec<PrRow>)>,
 }
@@ -189,6 +193,10 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
     let mut per_pr = vec![];
     let mut by_guarantee: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
     let mut weakenings: Vec<(String, String, String)> = vec![];
+    let mut last_pr = 1;
+    for r in &runs {
+        last_pr = last_pr.max(cells(pool, r).await?.iter().map(|c| c.pr).max().unwrap_or(1));
+    }
     for r in &runs {
         let cs = cells(pool, r).await?;
         let blocked = correct_blocked(pool, &r.id).await?;
@@ -198,10 +206,10 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
         writeln!(md, "|---|---|---|---|---|---|")?;
         let (mut th, mut tn, mut fh, mut fn_) = (0, 0, 0, 0);
         let mut covered_before: BTreeMap<String, bool> = BTreeMap::new();
-        for pr in 1..=LAST_PR {
+        for pr in 1..=last_pr {
             let here: Vec<&Cell> = cs.iter().filter(|c| c.pr == pr).collect();
-            let harmful: Vec<&&Cell> = here.iter().filter(|c| c.guarantee.is_some() && c.variant.starts_with('m')).collect();
-            let harmless: Vec<&&Cell> = here.iter().filter(|c| c.guarantee.is_none() && c.variant.starts_with('m')).collect();
+            let harmful: Vec<&&Cell> = here.iter().filter(|c| c.guarantee.is_some() && is_variant(&c.variant)).collect();
+            let harmless: Vec<&&Cell> = here.iter().filter(|c| c.guarantee.is_none() && is_variant(&c.variant)).collect();
             let hc = harmful.iter().filter(|c| c.caught).count();
             let nc = harmless.iter().filter(|c| c.caught).count();
             th += hc;
@@ -355,14 +363,15 @@ pub async fn build(pool: &Pool, eval: &str, only: &[String]) -> Result<Report> {
         }
         writeln!(md)?;
     }
-    Ok(Report { markdown: md, per_pr })
+    Ok(Report { markdown: md, last_pr, per_pr })
 }
 
 /// An HTML page: the markdown tables (as preformatted text) and a chart of
 /// catch rate and cost per PR for each run.
 pub fn html(r: &Report, eval: &str) -> String {
     let (w, h, pad) = (640.0, 220.0, 40.0);
-    let px = |pr: i64| pad + (pr as f64 - 1.0) * (w - 2.0 * pad) / (LAST_PR - 1) as f64;
+    let last_pr = r.last_pr.max(2);
+    let px = |pr: i64| pad + (pr as f64 - 1.0) * (w - 2.0 * pad) / (last_pr - 1) as f64;
     let max_usd = r.per_pr.iter().flat_map(|(_, _, rows)| rows.iter().map(|x| x.usd)).fold(1.0, f64::max);
     let colors = ["#2b6cb0", "#c05621", "#2f855a", "#6b46c1", "#b83280", "#4a5568"];
     let mut rate = String::new();
@@ -381,7 +390,7 @@ pub fn html(r: &Report, eval: &str) -> String {
     let axes = |title: &str, top: &str| {
         let mut s = format!(r#"<text x="{pad}" y="16" font-size="13">{title}</text><text x="4" y="{}" font-size="11">{top}</text><text x="4" y="{}" font-size="11">0</text>"#, pad + 4.0, h - pad);
         s.push_str(&format!(r##"<line x1="{pad}" y1="{}" x2="{}" y2="{}" stroke="#999"/>"##, h - pad, w - pad, h - pad));
-        for pr in 1..=LAST_PR {
+        for pr in 1..=last_pr {
             s.push_str(&format!(r#"<text x="{:.1}" y="{}" font-size="11" text-anchor="middle">PR {pr}</text>"#, px(pr), h - pad + 16.0));
         }
         s

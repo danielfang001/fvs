@@ -69,7 +69,13 @@ pub fn prepare(bench: &Bench, dir: &Path, pr: u32, ticket: &str, items: &[Item])
         std::fs::remove_dir_all(dir)?;
     }
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join("ledger.md"), ledger_text(&bench.ledger()?, pr))?;
+    // A bench without a guarantee list: the tickets are the only statement of what the code promises.
+    let ledger = if bench.root.join("ground_truth/ledger.yaml").is_file() {
+        ledger_text(&bench.ledger()?, pr)
+    } else {
+        format!("# Guarantees in force after PR {pr}\n\nThis project has no written guarantee list. Treat every behavior the tickets ask for, in this PR and earlier ones it doesn't change, as a guarantee.\n")
+    };
+    std::fs::write(dir.join("ledger.md"), ledger)?;
     std::fs::write(dir.join("ticket.md"), ticket)?;
     std::fs::write(dir.join("items.json"), serde_json::to_string_pretty(items)?)?;
     Ok(())

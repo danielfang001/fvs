@@ -1,0 +1,22 @@
+pr: 2
+tag: pr-02
+title: Separate commands for model output the provider has or has not counted
+type: feature
+upstream: 07b2f714
+in_force: []
+mutants:
+- id: gc-02-1
+  guarantee: real-bug
+  desc: "Model output the provider already counted is added to the local estimate again. Example: the provider reports 100000 tokens, then a 4000-byte reasoning item is pushed with push_model_output; the estimated total becomes 101000 instead of 100000, so auto-compaction and overflow checks fire early."
+  edits:
+  - file: src/actor/mutations.rs
+    old: |2-
+          pub(super) fn push_model_output(&mut self, item: ConversationItem) {
+              self.persist_and_push_message(item);
+          }
+    new: |2-
+          pub(super) fn push_model_output(&mut self, item: ConversationItem) {
+              self.push_message(item);
+          }
+  upstream: {before: 19d42e35, after: 07b2f714}
+  tests: [provider_counted_model_output_persists_without_bumping_estimate]

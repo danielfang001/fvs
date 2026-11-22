@@ -1,0 +1,20 @@
+[package]
+name = "xai-chat-state"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Actor-based chat state management (slice of grok-build's xai-chat-state)"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["sync", "rt", "macros"] }
+tokio-util = "0.7"
+tracing = "0.1"
+xai-grok-sampling-types = { path = "stubs/xai-grok-sampling-types" }
+xai-token-estimation = { path = "stubs/xai-token-estimation" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }
+
+[workspace]
+members = [".", "stubs/xai-grok-sampling-types", "stubs/xai-token-estimation"]

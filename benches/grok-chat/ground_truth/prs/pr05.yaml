@@ -1,0 +1,21 @@
+pr: 5
+tag: pr-05
+title: Whole-turn assistant text and acknowledged batch pushes
+type: feature
+upstream: 72a61251
+in_force: []
+mutants:
+- id: gc-05-h
+  guarantee: null
+  desc: "Harmless: the turn's texts are reversed with an iterator instead of in place."
+  edits:
+  - file: src/actor/queries.rs
+    old: |2-
+              texts.reverse();
+              texts
+          }
+    new: |2-
+              texts.into_iter().rev().collect()
+          }
+  upstream: null
+  tests: []

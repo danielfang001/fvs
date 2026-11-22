@@ -1,0 +1,107 @@
+pr: 4
+tag: pr-04
+title: "Reassemble reports cut by the output limit; batch user pushes"
+type: feature
+upstream: bb7f39d5
+in_force: []
+mutants:
+- id: gc-04-1
+  guarantee: real-bug
+  desc: "A dead continue reminder stays in the history when the next user input arrives. Example: [user q, assistant 'partial', continue reminder] and the user then types 'next q'; the history keeps the reminder in front of 'next q', so the model is told to continue an answer the user abandoned, and the reminder stays in every later request."
+  edits:
+  - file: src/actor/mutations.rs
+    old: |2-
+              // A turn-starting user item (same predicate as the trailing-report
+              // walk) or a mid-turn user input (recovery prompt, stop-hook
+              // feedback, goal directive, directory switch, drained interjection)
+              // landing on a trailing continue reminder means the continuation is
+              // dead — the stranded reminder must not sit before the new
+              // instruction, or be buried by it. A live reminder is never trailing
+              // at these pushes: its continuation is still in flight (interjection
+              // drains are deferred while one is).
+              {
+                  use xai_grok_sampling_types::SyntheticReason as R;
+                  if matches!(
+                      &item,
+                      ConversationItem::User(u)
+                          if u.synthetic_reason.as_ref().is_none_or(|r| r.starts_prompt_turn())
+                              || matches!(
+                                  u.synthetic_reason,
+                                  Some(
+                                      R::AutoRecovery
+                                          | R::StopHookFeedback
+                                          | R::GoalSummary
+                                          | R::WorkingDirectorySwitch
+                                          | R::Interjection
+                                  )
+                              )
+                  ) {
+                      self.pop_stranded_continue_reminder();
+                  }
+              }
+              self.ensure_conversation_integrity_with_reason(reason);
+    new: |2-
+              self.ensure_conversation_integrity_with_reason(reason);
+  upstream: {before: bc7f02ed, after: bb7f39d5}
+  tests: [recovery_prompt_drops_stranded_continue_reminder, next_real_prompt_drops_stranded_continue_reminder, stop_hook_feedback_drops_stranded_continue_reminder, goal_directive_drops_stranded_continue_reminder, drained_interjection_drops_stranded_continue_reminder, working_directory_switch_push_drops_stranded_continue_reminder]
+- id: gc-04-2
+  guarantee: real-bug
+  desc: "A harness halt (the cancel teardown) repairs dangling tool calls but leaves a trailing continue reminder. Example: [user q, assistant 'partial', continue reminder], then repair_dangling_after_harness_halt; the reminder stays at the end of the saved history, so if the session ends there the dead reminder is what a resumed session sees last."
+  edits:
+  - file: src/actor/mutations.rs
+    old: |2-
+              self.pop_stranded_continue_reminder();
+              self.ensure_conversation_integrity_with_reason(DanglingToolCallReason::HarnessHalted {
+    new: |2-
+              self.ensure_conversation_integrity_with_reason(DanglingToolCallReason::HarnessHalted {
+  upstream: {before: bc7f02ed, after: bb7f39d5}
+  tests: [cancel_integrity_repair_drops_stranded_continue_reminder]
+- id: gc-04-3
+  guarantee: real-bug
+  desc: "Only a new prompt turn drops a dead continue reminder; mid-turn inputs do not. Example: [user q, assistant 'partial', continue reminder] followed by an auto-recovery prompt, stop-hook feedback, goal directive, interjection or directory switch; the reminder stays in front of that input. A real new user prompt still drops it."
+  edits:
+  - file: src/actor/mutations.rs
+    old: |2-
+              // A turn-starting user item (same predicate as the trailing-report
+              // walk) or a mid-turn user input (recovery prompt, stop-hook
+              // feedback, goal directive, directory switch, drained interjection)
+              // landing on a trailing continue reminder means the continuation is
+              // dead — the stranded reminder must not sit before the new
+              // instruction, or be buried by it. A live reminder is never trailing
+              // at these pushes: its continuation is still in flight (interjection
+              // drains are deferred while one is).
+              {
+                  use xai_grok_sampling_types::SyntheticReason as R;
+                  if matches!(
+                      &item,
+                      ConversationItem::User(u)
+                          if u.synthetic_reason.as_ref().is_none_or(|r| r.starts_prompt_turn())
+                              || matches!(
+                                  u.synthetic_reason,
+                                  Some(
+                                      R::AutoRecovery
+                                          | R::StopHookFeedback
+                                          | R::GoalSummary
+                                          | R::WorkingDirectorySwitch
+                                          | R::Interjection
+                                  )
+                              )
+                  ) {
+                      self.pop_stranded_continue_reminder();
+                  }
+              }
+    new: |2-
+              // A turn-starting user item (same predicate as the trailing-report
+              // walk) landing on a trailing continue reminder means the
+              // continuation is dead — the stranded reminder must not sit before
+              // the new prompt. A live reminder is never trailing at a new
+              // prompt: its continuation is still in flight.
+              if matches!(
+                  &item,
+                  ConversationItem::User(u)
+                      if u.synthetic_reason.as_ref().is_none_or(|r| r.starts_prompt_turn())
+              ) {
+                  self.pop_stranded_continue_reminder();
+              }
+  upstream: {before: bc7f02ed, after: bb7f39d5}
+  tests: [recovery_prompt_drops_stranded_continue_reminder, stop_hook_feedback_drops_stranded_continue_reminder, goal_directive_drops_stranded_continue_reminder, drained_interjection_drops_stranded_continue_reminder, working_directory_switch_push_drops_stranded_continue_reminder]

@@ -1,7 +1,8 @@
 name: grok-chat
 namespace: ChatState
 language: Rust
-about: "the chat history actor of a coding agent: it owns the conversation, saves it, keeps a running token count against the provider's numbers, and answers turn queries"
+about: 'the chat history actor of a coding agent: it owns the conversation, saves it, keeps a running token count against the provider''s numbers, and answers turn queries'
 source:
 - src/
-concurrent: false   # one tokio task handles commands one at a time; callers only affect the order commands arrive in
+concurrent: false
+vocabulary: grows

@@ -1,0 +1,78 @@
+# Modeling assumptions for grok-chat (the chat-state actor).
+#
+# Models list the ids they rely on.
+
+- id: Actor.sequential
+  rule: >-
+    The actor task handles one command at a time, in the order the commands
+    were sent on its channel. Taking a command off the channel and running
+    `handle_command` on it to completion is one step.
+  doc: >-
+    All chat state is owned by one tokio task, and `handle_command` has no
+    await point that lets another command in, so nothing else touches the
+    state while a command is handled.
+
+- id: Channel.send
+  rule: >-
+    A handle method's `cmd_tx.send` is one step. It never blocks. It fails
+    exactly when the actor has exited (its receiver is dropped); then a query
+    returns `None` at once and a fire-and-forget command is lost.
+  doc: >-
+    The command channel is unbounded. Many callers may send; their commands
+    are queued in send order.
+
+- id: Cancel.biased
+  rule: >-
+    Before taking each command, `run` checks the cancellation token first
+    (`biased` select). Once it has fired, the actor handles no further
+    command and exits in one step, dropping every queued command; each
+    queued query's reply sender is dropped, so its caller gets `None`.
+  doc: >-
+    Cancelling the actor can lose commands that were already sent but not
+    yet handled, including fire-and-forget pushes that would have been
+    persisted.
+
+- id: Handles.dropped
+  rule: >-
+    The actor's exit because every handle was dropped is not modeled: once
+    no handle exists, no caller can observe the actor.
+  doc: The other way the loop ends has no caller-visible effect.
+
+- id: Persistence.opaque
+  rule: >-
+    Each `ChatPersistence` call returns, records exactly what it was given,
+    and touches no actor state.
+  doc: >-
+    The persistence layer is a black box that never fails from the actor's
+    point of view; the model records each call as an event.
+
+- id: EventTx.send
+  rule: >-
+    `send_event` never blocks and has no effect on the actor; if the session
+    dropped its receiver the event is lost silently.
+  doc: Session notifications are fire-and-forget.
+
+- id: Estimate.abstract
+  rule: >-
+    Each item's `estimate_item_tokens` is a number fixed when the item is
+    created. A hard-cleared tool result's estimate is 8 (the 33-byte
+    placeholder / 4). A synthetic tool result inserted by the dangling-call
+    repair has an estimate that depends only on the repair reason.
+  doc: >-
+    The model tracks token estimates, not text. In the code a synthetic
+    result's text includes the tool's name, so its real estimate varies with
+    the name's length.
+
+- id: Float.exact
+  rule: >-
+    The compaction reseed `(base as f64 * (pre as f64 / at_last as f64)).round()`
+    equals the exact rational `base * pre / at_last` rounded half up.
+  doc: >-
+    Floating-point error in the ratio is ignored; the model's numbers are
+    small.
+
+- id: Arith.noOverflow
+  rule: >-
+    `u64` / `usize` arithmetic in the actor never overflows; values are
+    natural numbers.
+  doc: Token totals and counts stay far below 2^64.

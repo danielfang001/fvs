@@ -12,6 +12,9 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(name = "fvs")]
 struct Cli {
+    /// The bench: a name under `benches/`, a path, or `toolq` (the default).
+    #[arg(long, global = true)]
+    bench: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -217,8 +220,13 @@ fn pool(paths: &Paths, package: PathBuf, header: String) -> ReplPool {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if let Some(b) = &cli.bench {
+        // Read by `Paths::bench`; set before any thread or child process starts.
+        std::env::set_var("FVS_BENCH", b);
+    }
     let paths = Paths::discover()?;
-    match Cli::parse().cmd {
+    match cli.cmd {
         Cmd::DbInit { eval } => {
             let p = paths.db(&eval);
             fvs_store::open(&p).await?;
@@ -226,7 +234,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Snapshot { pr, variant, out } => {
             let bench = Bench::new(&paths.bench());
-            let full = paths.runs().join("bench-repo");
+            let full = bench.repo_cache(&paths.runs());
             snapshot::ensure_full_repo(&bench, &full)?;
             snapshot::build(&bench, &full, pr, &Variant::parse(&variant), &out)?;
             println!("{}", out.display());
@@ -279,7 +287,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Check { kind, ws, pr } => {
             let report = fvs_pipeline::check::run(
-                &fvs_pipeline::check::Pkg { paths: &paths, dir: &ws, pr, locked: &fvs_pipeline::check::read_locked(&ws)? },
+                &fvs_pipeline::check::Pkg { paths: &paths, dir: &ws, pr, locked: &fvs_pipeline::check::read_locked(&ws)?, project: &fvs_pipeline::check::read_project(&ws)? },
                 fvs_pipeline::check::Kind::parse(&kind)?,
             )?;
             for l in &report {
@@ -741,7 +749,8 @@ async fn ablate(paths: &Paths, eval: &str, run: &str, pr: u32, op: &str, gate_of
 fn own_checks(paths: &Paths, ws: &std::path::Path, pr: u32) -> Result<Vec<String>> {
     use fvs_pipeline::check::{self, Kind, Pkg};
     let locked = check::read_locked(ws)?;
-    let pkg = Pkg { paths, dir: ws, pr, locked: &locked };
+    let project = check::read_project(ws)?;
+    let pkg = Pkg { paths, dir: ws, pr, locked: &locked, project: &project };
     let mut fails: Vec<String> = vec![];
     if !locked.is_empty() {
         fails.extend(check::failures(&check::run(&pkg, Kind::Reprove)?).into_iter().cloned());
@@ -764,14 +773,14 @@ async fn eval_tests(paths: &Paths, eval: &str, run: &str, pr: u32, times: u32) -
         variants.push(("bug-first-commit".into(), Some(b.guarantee.clone())));
     }
     variants.extend(truth.mutants.iter().map(|m| (m.id.clone(), m.guarantee.clone())));
-    let full = paths.runs().join("bench-repo");
+    let full = bench.repo_cache(&paths.runs());
     snapshot::ensure_full_repo(&bench, &full)?;
     let scratch = paths.work_root()?.join("eval-side").join(eval).join(run).join(format!("pr{pr:02}-tests"));
     for (v, label) in &variants {
         let variant = Variant::parse(v);
         let snap = scratch.join(v);
         snapshot::build(&bench, &full, pr, &variant, &snap)?;
-        let (tag, _) = snapshot::tags_for(pr, &variant)?;
+        let (tag, _) = snapshot::tags_for(&bench, pr, &variant)?;
         let code = scratch.join(format!("{v}-code"));
         let _ = std::fs::remove_dir_all(&code);
         baseline::extract(&snap.join("repo"), &tag, &code)?;
@@ -825,7 +834,7 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
         Variant::BugFirstCommit => bench.truth(pr)?.bug_pair.map(|b| b.guarantee),
         Variant::Mutant(id) => bench.mutant(pr, &id)?.guarantee,
     };
-    let guarantee = label.map(|l| Bench::resolve_label(&bench.ledger()?, &l, pr)).transpose()?;
+    let guarantee = label.map(|l| bench.guarantee(&l, pr)).transpose()?;
     // A fresh fork each time.
     let to = format!("{eval}-forks/{run}/pr{pr:02}-{variant}");
     let _ = std::fs::remove_dir_all(paths.eval_dir(&to));
@@ -938,7 +947,7 @@ async fn naive(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, mod
         Variant::BugFirstCommit => bench.truth(pr)?.bug_pair.map(|b| b.guarantee),
         Variant::Mutant(id) => bench.mutant(pr, &id)?.guarantee,
     };
-    let guarantee = label.map(|l| Bench::resolve_label(&bench.ledger()?, &l, pr)).transpose()?;
+    let guarantee = label.map(|l| bench.guarantee(&l, pr)).transpose()?;
     let cfg = NaiveCfg {
         paths, eval, run, pr,
         variant: Variant::parse(variant),
@@ -1055,7 +1064,7 @@ async fn sim_review(paths: &Paths, eval: &str, run: &str, pr: u32, model: &str) 
     let runner = fvs_llm::Runner::new(paths.llm_cache());
     let req = fvs_llm::AgentReq {
         workspace: dir.clone(),
-        prompt: reviewer::prompt(pr),
+        prompt: reviewer::prompt(pr, &fvs_core::Project::load(&paths.bench().join("interface"))?),
         model: model.into(),
         resume: None,
         add_dirs: vec![],

@@ -1,0 +1,16 @@
+# The PR sequence of the toolq bench. scripts/build_repo.py builds the same
+# repo (kept for toolq so existing commit hashes stay the same).
+name: toolq
+author: toolq dev
+sequence:
+  - {version: pr01, tag: pr-01, message: "#1 Add a task queue for tool calls", date: "2026-01-05T10:00:00"}
+  - {version: pr02, tag: pr-02, message: "#2 Split ToolQueue into task, buffer and queue modules", date: "2026-01-12T10:00:00"}
+  - {version: pr03, tag: pr-03, message: "#3 Run tool calls on a pool of workers", date: "2026-01-20T10:00:00"}
+  - {version: pr04-bug, tag: pr-04-first-commit, message: "#4 Retry failed tool calls", date: "2026-02-02T10:00:00"}
+  - {version: pr04, tag: pr-04, message: "#4 Count the attempt before putting a failed task back (review fix)", date: "2026-02-03T10:00:00"}
+  - {version: pr05, tag: pr-05, message: "#5 Take tasks in batches to cut lock contention", date: "2026-02-16T10:00:00"}
+  - {version: pr06, tag: pr-06, message: "#6 Let urgent tool calls jump the queue", date: "2026-03-02T10:00:00"}
+  - {version: pr07, tag: pr-07, message: "#7 Run several tool calls in parallel for one step", date: "2026-03-16T10:00:00"}
+  - {version: pr08, tag: pr-08, message: "#8 Reject new tool calls when the queue is full", date: "2026-03-30T10:00:00"}
+  - {version: pr09, tag: pr-09, message: "#9 Wake fewer workers and take locks less often", date: "2026-04-13T10:00:00"}
+  - {version: pr10, tag: pr-10, message: "#10 Hand tasks to workers through a dispatcher thread", date: "2026-04-27T10:00:00"}

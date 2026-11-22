@@ -1,5 +1,16 @@
-//! The eval harness. The only crate that reads `toolq-bench/ground_truth/`
-//! and `toolq-bench/versions/`.
+//! The eval harness. The only crate that reads a bench's `ground_truth/`
+//! and `versions/`.
+//!
+//! A bench is a folder (`toolq-bench/`, `benches/<name>/`):
+//!
+//! ```text
+//! bench.yaml                  name, git author, the PR sequence
+//! interface/project.yaml      project settings (+ the event vocabulary, once drafted)
+//! versions/<version>/         the code at each commit of the sequence
+//! tickets/prNN.md             one ticket per PR
+//! ground_truth/prs/prNN.yaml  each PR's variants (`mutants`), harmful or not
+//! ground_truth/ledger.yaml    optional (toolq): guarantees by id, for labels
+//! ```
 
 pub mod ablation;
 pub mod answer_key;
@@ -92,20 +103,71 @@ impl Guarantee {
     }
 }
 
-/// The last toolq PR. Keep in step with `scripts/build_repo.py` and `snapshot::TAGS`.
-pub const LAST_PR: u32 = 10;
+/// One commit of a bench's history.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Commit {
+    /// Folder under `versions/`.
+    pub version: String,
+    /// `pr-NN` for a PR; other tags (like `pr-04-first-commit`) are earlier commits of a PR.
+    pub tag: String,
+    pub message: String,
+    pub date: String,
+}
+
+/// `bench.yaml`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct BenchCfg {
+    pub name: String,
+    pub author: String,
+    pub sequence: Vec<Commit>,
+}
 
 pub struct Bench {
     pub root: PathBuf,
+    pub cfg: BenchCfg,
 }
 
 impl Bench {
+    /// Panics if `bench.yaml` is missing or unreadable; use `open` to get the error.
     pub fn new(root: &Path) -> Bench {
-        Bench { root: root.to_path_buf() }
+        Bench::open(root).unwrap_or_else(|e| panic!("{e:#}"))
+    }
+
+    pub fn open(root: &Path) -> Result<Bench> {
+        let f = root.join("bench.yaml");
+        let text = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
+        let cfg: BenchCfg = serde_yaml::from_str(&text).with_context(|| format!("parsing {}", f.display()))?;
+        let b = Bench { root: root.to_path_buf(), cfg };
+        for k in 1..=b.pr_count() {
+            if !b.tags().contains(&pr_tag(k).as_str()) {
+                bail!("{}: PR tags must run pr-01 to pr-{:02} with none missing; pr-{k:02} is", f.display(), b.pr_count());
+            }
+        }
+        Ok(b)
+    }
+
+    /// Tags in history order.
+    pub fn tags(&self) -> Vec<&str> {
+        self.cfg.sequence.iter().map(|c| c.tag.as_str()).collect()
     }
 
     pub fn pr_count(&self) -> u32 {
-        LAST_PR
+        self.tags().iter().filter_map(|t| t.strip_prefix("pr-")?.parse::<u32>().ok()).max().unwrap_or(0)
+    }
+
+    /// The full repo, built once per bench under `runs/` (toolq's keeps its old name).
+    pub fn repo_cache(&self, runs: &Path) -> PathBuf {
+        if self.cfg.name == "toolq" { runs.join("bench-repo") } else { runs.join(format!("bench-repo-{}", self.cfg.name)) }
+    }
+
+    /// The guarantee a variant's label names at PR `pr`: resolved through the
+    /// ledger when the bench has one, otherwise the label itself.
+    pub fn guarantee(&self, label: &str, pr: u32) -> Result<String> {
+        if self.root.join("ground_truth/ledger.yaml").is_file() {
+            Bench::resolve_label(&self.ledger()?, label, pr)
+        } else {
+            Ok(label.to_string())
+        }
     }
 
     pub fn truth(&self, pr: u32) -> Result<PrTruth> {
@@ -144,6 +206,10 @@ impl Bench {
             None => bail!("PR {pr} has no mutant {id}"),
         }
     }
+}
+
+pub fn pr_tag(pr: u32) -> String {
+    format!("pr-{pr:02}")
 }
 
 /// Apply exact text edits to files under `dir`. Each `old` must occur exactly once.

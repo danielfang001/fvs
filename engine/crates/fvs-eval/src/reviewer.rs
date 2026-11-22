@@ -75,9 +75,10 @@ pub fn prepare(bench: &Bench, dir: &Path, pr: u32, ticket: &str, items: &[Item])
     Ok(())
 }
 
-pub fn prompt(pr: u32) -> String {
+pub fn prompt(pr: u32, project: &fvs_core::Project) -> String {
+    let about = project.describe();
     format!(
-        r#"You are reviewing PR {pr} of a small Python task queue, standing in for a careful person. In this folder:
+        r#"You are reviewing PR {pr} of {about}, standing in for a careful person. In this folder:
 - `ledger.md`: the guarantees the correct code makes after this PR, and any this PR legitimately replaces.
 - `ticket.md`: the PR's ticket.
 - `items.json`: what waits for review: Lean specs and observation functions, each with its doc, its Lean, and any declared change to a locked spec; and sign-off questions about the PR as a whole (kind `lost_proof` or `surviving_mutants`, the question in `doc`, what you need to answer it in `lean`).

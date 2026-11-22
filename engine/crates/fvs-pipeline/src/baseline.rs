@@ -40,10 +40,10 @@ impl Engine<'_> {
         let mut summary = PrSummary::default();
         let rd = self.run_dir();
         let snap = rd.join("snapshot");
-        let full = self.paths.runs().join("bench-repo");
+        let full = bench.repo_cache(&self.paths.runs());
         snapshot::ensure_full_repo(bench, &full)?;
         snapshot::build(bench, &full, pr, &Variant::Correct, &snap)?;
-        let (tag, base) = snapshot::tags_for(pr, &Variant::Correct)?;
+        let (tag, base) = snapshot::tags_for(bench, pr, &Variant::Correct)?;
         if !graph::run_exists(self.pool, &self.cfg.run).await? {
             let config = serde_json::json!({ "model": self.cfg.model, "max_usd_per_call": self.cfg.max_usd_per_call, "condition": "property_tests" });
             let commit = git(&self.paths.root, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();

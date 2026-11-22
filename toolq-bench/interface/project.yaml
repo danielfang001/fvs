@@ -1,0 +1,7 @@
+name: toolq
+namespace: Toolq
+language: Python 3.12
+about: a small library with a queue that runs tool calls on worker threads
+source:
+- toolq/
+concurrent: true

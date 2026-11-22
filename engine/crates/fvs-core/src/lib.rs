@@ -1,11 +1,13 @@
 //! Shared types: project paths, the `Visible` file access type, and costs.
 
+pub mod project;
 pub mod visible;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub use project::Project;
 pub use visible::Visible;
 
 /// Fixed locations inside the fvs checkout.
@@ -41,8 +43,14 @@ impl Paths {
     pub fn repl_bin(&self) -> PathBuf {
         self.root.join(".toolchain/repl/.lake/build/bin/repl")
     }
+    /// The bench to evaluate on: `FVS_BENCH` (a path, or a name under
+    /// `benches/`; the CLI's `--bench` sets it), or `toolq-bench`.
     pub fn bench(&self) -> PathBuf {
-        self.root.join("toolq-bench")
+        match std::env::var("FVS_BENCH") {
+            Ok(b) if b.contains('/') => PathBuf::from(b),
+            Ok(b) if !b.is_empty() && b != "toolq" => self.root.join("benches").join(b),
+            _ => self.root.join("toolq-bench"),
+        }
     }
     pub fn runs(&self) -> PathBuf {
         self.root.join("runs")

@@ -95,9 +95,10 @@ pub fn prepare_translate(ws: &Path, dir: &Path) -> Result<()> {
             std::fs::write(dir.join("specs").join(p.file_name().unwrap()), strip_spec_source(&src))?;
         }
     }
-    for f in ["Toolq/Events.lean", "Toolq/WF.lean", "Fvs/Spec.lean"] {
-        let name = Path::new(f).file_name().unwrap();
-        std::fs::copy(ws.join("ref").join(f), dir.join("ref").join(name)).with_context(|| format!("copying ref/{f}"))?;
+    let ns = crate::check::read_project(ws)?.namespace;
+    for f in [format!("{ns}/Events.lean"), format!("{ns}/WF.lean"), "Fvs/Spec.lean".to_string()] {
+        let name = Path::new(&f).file_name().unwrap();
+        std::fs::copy(ws.join("ref").join(&f), dir.join("ref").join(name)).with_context(|| format!("copying ref/{f}"))?;
     }
     Ok(())
 }

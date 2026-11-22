@@ -64,7 +64,7 @@ mod tests {
     fn interface_reveals_no_later_feature() {
         let dir = fvs_core::Paths::discover().unwrap().bench().join("interface");
         let files = [("Toolq/Events.lean", false), ("Toolq/WF.lean", false), ("assumptions.yaml", true)];
-        for pr in 1..=crate::LAST_PR {
+        for pr in 1..=crate::Bench::new(&fvs_core::Paths::discover().unwrap().bench()).pr_count() {
             for (f, yaml) in files {
                 let src = std::fs::read_to_string(dir.join(f)).unwrap();
                 let text = if yaml { strip_since_yaml(&src, pr) } else { strip_since(&src, pr) }.to_lowercase();

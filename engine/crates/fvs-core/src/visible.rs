@@ -4,14 +4,15 @@
 //!
 //! A snapshot is made by the eval harness and marked with a `.fvs-snapshot`
 //! file. `Visible::new` refuses a directory without that marker, and refuses
-//! any root inside the bench (`toolq-bench/`), so engine code can't be pointed
+//! any root inside a bench (`toolq-bench/`, `benches/`), so engine code can't be pointed
 //! at `ground_truth/` or `versions/` by mistake.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Component, Path, PathBuf};
 
 pub const SNAPSHOT_MARKER: &str = ".fvs-snapshot";
-const BENCH_DIR: &str = "toolq-bench";
+/// Folders that hold benches (and their answer keys).
+const BENCH_DIRS: &[&str] = &["toolq-bench", "benches"];
 
 #[derive(Clone, Debug)]
 pub struct Visible {
@@ -27,7 +28,7 @@ impl Visible {
             bail!("{} is not a snapshot made by the eval harness (no {SNAPSHOT_MARKER})", snapshot.display());
         }
         for root in [&snapshot, &graph] {
-            if root.components().any(|c| c.as_os_str() == BENCH_DIR) {
+            if root.components().any(|c| BENCH_DIRS.iter().any(|b| c.as_os_str() == *b)) {
                 bail!("{} is inside the bench; the engine may not read it directly", root.display());
             }
         }

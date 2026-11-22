@@ -5,13 +5,12 @@
 //! done when its report has no `FAIL`.
 
 use anyhow::{bail, Context, Result};
-use fvs_core::Paths;
+use fvs_core::{Paths, Project};
 use fvs_lean::hygiene;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const IMPORTS: &[&str] = &["Fvs", "Toolq", "Graph"];
 
 /// Bounded checks while drafting: depth and budget (run prefixes) per config.
 pub const DEPTH: u32 = fvs_store::results::DEPTH;
@@ -88,6 +87,7 @@ pub struct Pkg<'a> {
     pub pr: u32,
     /// Locked specs from earlier PRs; empty for PR 1.
     pub locked: &'a [Locked],
+    pub project: &'a Project,
 }
 
 impl Pkg<'_> {
@@ -118,13 +118,7 @@ impl Pkg<'_> {
 
     /// Run a command in the package under the memory cap.
     pub fn lean(&self, cmd: &str, timeout: Duration) -> Result<(bool, String)> {
-        let out = Command::new("python3")
-            .arg(self.paths.memcap())
-            .args(["--gb", "4", "--timeout", &timeout.as_secs().to_string(), "--"])
-            .arg(format!("cd '{}' && {cmd} 2>&1", self.dir.display()))
-            .output()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-        Ok((out.status.success(), text))
+        lean_in(self.paths, self.dir, cmd, timeout)
     }
 
     /// Compile one module; report its errors.
@@ -211,7 +205,8 @@ fn tail(s: &str, n: usize) -> String {
 }
 
 /// Text checks on every Lean file under Graph/.
-fn hygiene_all(dir: &Path) -> Result<Vec<String>> {
+fn hygiene_all(dir: &Path, imports: &[String]) -> Result<Vec<String>> {
+    let imports: Vec<&str> = imports.iter().map(String::as_str).collect();
     let mut out = vec![];
     let mut stack = vec![dir.join("Graph")];
     while let Some(d) = stack.pop() {
@@ -224,7 +219,7 @@ fn hygiene_all(dir: &Path) -> Result<Vec<String>> {
                 stack.push(p);
             } else if p.extension().is_some_and(|x| x == "lean") {
                 let rel = p.strip_prefix(dir)?.display().to_string();
-                for problem in hygiene::check_text(&std::fs::read_to_string(&p)?, IMPORTS) {
+                for problem in hygiene::check_text(&std::fs::read_to_string(&p)?, &imports) {
                     out.push(format!("FAIL {rel}: {problem}"));
                 }
             }
@@ -234,7 +229,7 @@ fn hygiene_all(dir: &Path) -> Result<Vec<String>> {
 }
 
 pub fn run(pkg: &Pkg, kind: Kind) -> Result<Vec<String>> {
-    let mut out = hygiene_all(pkg.dir)?;
+    let mut out = hygiene_all(pkg.dir, &pkg.project.imports())?;
     if !out.is_empty() {
         return Ok(out);
     }
@@ -258,6 +253,7 @@ fn need(p: &Path, out: &mut Vec<String>) -> bool {
 }
 
 fn check_model(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
+    let ns = &pkg.project.namespace;
     let f = pkg.model_file();
     if !need(&f, out) {
         return Ok(());
@@ -269,7 +265,7 @@ fn check_model(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     let mut errs = pkg.build(&Pkg::module(&f, pkg.dir))?;
     if errs.is_empty() {
         // The check below imports WF, which the model may not import itself.
-        errs = pkg.build("Toolq.WF")?;
+        errs = pkg.build(&format!("{ns}.WF"))?;
     }
     if !errs.is_empty() {
         out.extend(errs);
@@ -278,8 +274,8 @@ fn check_model(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     let v = pkg.v();
     let src = format!(
         r#"import Graph.{v}
-import Toolq.WF
-open Fvs Toolq
+import {ns}.WF
+open Fvs {ns}
 def wfSpec : Spec Event := {{ holds := fun evs _ => WF evs, dec := fun _ _ => inferInstance }}
 #eval IO.println ("meta " ++ Graph.{v}.modelMeta.json)
 #eval do
@@ -306,7 +302,7 @@ def wfSpec : Spec Event := {{ holds := fun evs _ => WF evs, dec := fun _ _ => in
             if line.contains("| cex none |") {
                 out.push(format!("ok WF holds on bounded runs: {line}"));
             } else {
-                out.push(format!("FAIL a run of the model breaks WF (the event rules in ref/Toolq/WF.lean): {line}"));
+                out.push(format!("FAIL a run of the model breaks WF (the event rules in ref/{ns}/WF.lean): {line}"));
             }
         }
     }
@@ -314,6 +310,7 @@ def wfSpec : Spec Event := {{ holds := fun evs _ => WF evs, dec := fun _ _ => in
 }
 
 fn check_specs(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
+    let ns = &pkg.project.namespace;
     let (s, e) = (pkg.specs_file(), pkg.examples_file());
     if !(need(&pkg.model_file(), out) & need(&s, out) & need(&e, out)) {
         return Ok(());
@@ -335,20 +332,20 @@ fn check_specs(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     let mutants = pkg.mutants_file().is_file();
     let src = format!(
         r#"import Graph.Examples.{k}
-import Toolq.WF
-open Fvs Toolq
+import {ns}.WF
+open Fvs {ns}
 #eval IO.println ("drafts " ++ jsonList (Graph.{k}.drafts.map Draft.json))
 {later}#eval do
   for l in checkExamples Graph.{v}.model Graph.{k}.drafts Graph.{k}.examples do
     IO.println ("example " ++ l)
-#eval Graph.{k}.drafts.forM fun (d : Draft Toolq.Event) => do
+#eval Graph.{k}.drafts.forM fun (d : Draft {ns}.Event) => do
   let bad := Graph.{k}.examples.filter fun (ex : Example Graph.{v}.model) => ex.spec == d.name && !ex.good
   let wf := bad.filter fun (ex : Example Graph.{v}.model) => match ex.run with
-    | .model c steps => ((Graph.{v}.model.outcome c steps).map fun (p : List Toolq.Event × Bool) => decide (WF p.1)).getD false
+    | .model c steps => ((Graph.{v}.model.outcome c steps).map fun (p : List {ns}.Event × Bool) => decide (WF p.1)).getD false
     | .trace evs _ => decide (WF evs)
   IO.println s!"wfbad {{d.name}} {{wf.length}} of {{bad.length}}"
 #eval do
-  let specs := (Graph.{k}.drafts.map fun (d : Draft Toolq.Event) => d.spec).toArray
+  let specs := (Graph.{k}.drafts.map fun (d : Draft {ns}.Event) => d.spec).toArray
   let res := parMap Graph.{v}.configs fun (c : Graph.{v}.Config) => (c, Graph.{v}.model.boundedManyWithin specs c {DEPTH} {BUDGET})
   for (d, i) in Graph.{k}.drafts.zipIdx do
    for (c, rs) in res do
@@ -390,7 +387,7 @@ open Fvs Toolq
             let (name, counts) = r.split_once(' ').unwrap_or((r, ""));
             if counts.starts_with("0 of") {
                 out.push(format!(
-                    "FAIL {name}: no bad example is a well-formed trace (ref/Toolq/WF.lean). A spec that only rejects traces no run can produce promises nothing; add a well-formed run it rejects."
+                    "FAIL {name}: no bad example is a well-formed trace (ref/{ns}/WF.lean). A spec that only rejects traces no run can produce promises nothing; add a well-formed run it rejects."
                 ));
             } else {
                 out.push(format!("ok {name}: {counts} bad examples are well-formed"));
@@ -429,6 +426,7 @@ open Fvs Toolq
 /// mutant still emits well-formed events (a bug in behavior, not in the event
 /// bookkeeping). Which specs reject them is checked later, with the drafts.
 fn check_mutants(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
+    let ns = &pkg.project.namespace;
     let f = pkg.mutants_file();
     if !(need(&pkg.model_file(), out) & need(&f, out)) {
         return Ok(());
@@ -441,8 +439,8 @@ fn check_mutants(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     let (v, k) = (pkg.v(), pkg.prk());
     let src = format!(
         r#"import Graph.Mutants.{k}
-import Toolq.WF
-open Fvs Toolq
+import {ns}.WF
+open Fvs {ns}
 #eval IO.println ("mutants " ++ jsonList (Graph.{k}.mutants.map Mutant.json))
 #eval do
   let pairs := Graph.{k}.mutants.flatMap fun (m : Mutant Graph.{v}.model) => Graph.{v}.configs.map fun (c : Graph.{v}.Config) => (m, c)
@@ -484,6 +482,7 @@ open Fvs Toolq
 /// Gate layer 4: bounded-check each mutant against this PR's drafts, then the
 /// locked specs, stopping at the first spec that rejects it.
 fn mutant_runs(pkg: &Pkg, skip: &[String], out: &mut Vec<String>) -> Result<()> {
+    let ns = &pkg.project.namespace;
     // Build it here: in the graph repo no mutants check ran first.
     let errs = pkg.build(&Pkg::module(&pkg.mutants_file(), pkg.dir))?;
     if !errs.is_empty() {
@@ -496,19 +495,19 @@ fn mutant_runs(pkg: &Pkg, skip: &[String], out: &mut Vec<String>) -> Result<()> 
         src.push_str(&format!("import Graph.Specs.PR{p:02}\n"));
     }
     let skipped = serde_json::to_string(skip)?.replace(',', ", ");
-    let mut specs = vec![format!("(Graph.{k}.drafts.filter (fun (d : Draft Toolq.Event) => !({skipped} : List String).contains d.name)).map (fun (d : Draft Toolq.Event) => (d.name, d.spec))")];
-    specs.extend(pkg.locked.iter().filter(|l| !skip.contains(&l.name)).map(|l| format!("[(({:?} : String), ({} : Spec Toolq.Event))]", l.name, l.term())));
+    let mut specs = vec![format!("(Graph.{k}.drafts.filter (fun (d : Draft {ns}.Event) => !({skipped} : List String).contains d.name)).map (fun (d : Draft {ns}.Event) => (d.name, d.spec))")];
+    specs.extend(pkg.locked.iter().filter(|l| !skip.contains(&l.name)).map(|l| format!("[(({:?} : String), ({} : Spec {ns}.Event))]", l.name, l.term())));
     src.push_str(&format!(
-        r#"open Fvs Toolq
-def specsToTry : List (String × Spec Toolq.Event) := {list}
+        r#"open Fvs {ns}
+def specsToTry : List (String × Spec {ns}.Event) := {list}
 #eval do
-  let specs := (specsToTry.map fun (p : String × Spec Toolq.Event) => p.2).toArray
+  let specs := (specsToTry.map fun (p : String × Spec {ns}.Event) => p.2).toArray
   let pairs := Graph.{k}.mutants.flatMap fun (m : Mutant Graph.{v}.model) => Graph.{v}.configs.map fun (c : Graph.{v}.Config) => (m, c)
   let res := parMap pairs fun (p : Mutant Graph.{v}.model × Graph.{v}.Config) =>
     (p.1.name, @reprStr Graph.{v}.Config _ p.2, (p.1.model.boundedManyWithin specs p.2 {DEPTH} {MUTANT_BUDGET}).map fun r => r.counterexample.isSome)
   for m in Graph.{k}.mutants do
    let mine := res.filter fun (r : String × String × Array Bool) => r.1 == m.name
-   let hit := specsToTry.zipIdx.findSome? fun (q : (String × Spec Toolq.Event) × Nat) =>
+   let hit := specsToTry.zipIdx.findSome? fun (q : (String × Spec {ns}.Event) × Nat) =>
      mine.findSome? fun (r : String × String × Array Bool) => if r.2.2[q.2]! then some (q.1.1, r.2.1) else none
    match hit with
    | some (name, c) => IO.println s!"mutant {{m.name}} | rejected by {{name}} | {{c}}"
@@ -580,6 +579,7 @@ fn check_proofs(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
 /// proof still gets a bounded check. A run that breaks a locked spec is
 /// reported as `info`: it is the gate's finding, not something to fix here.
 fn check_reprove(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
+    let ns = &pkg.project.namespace;
     if !need(&pkg.model_file(), out) {
         return Ok(());
     }
@@ -618,12 +618,12 @@ fn check_reprove(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     for p in locked_prs(pkg.locked) {
         src.push_str(&format!("import Graph.Specs.PR{p:02}\n"));
     }
-    src.push_str("open Fvs Toolq\n");
-    let list: Vec<String> = pkg.locked.iter().map(|l| format!("(({:?} : String), ({} : Spec Toolq.Event))", l.name, l.term())).collect();
+    src.push_str(&format!("open Fvs {ns}\n"));
+    let list: Vec<String> = pkg.locked.iter().map(|l| format!("(({:?} : String), ({} : Spec {ns}.Event))", l.name, l.term())).collect();
     src.push_str(&format!(
-        r#"def lockedSpecs : List (String × Spec Toolq.Event) := [{list}]
+        r#"def lockedSpecs : List (String × Spec {ns}.Event) := [{list}]
 #eval do
-  let specs := (lockedSpecs.map fun (p : String × Spec Toolq.Event) => p.2).toArray
+  let specs := (lockedSpecs.map fun (p : String × Spec {ns}.Event) => p.2).toArray
   let res := parMap Graph.{v}.configs fun (c : Graph.{v}.Config) => (c, Graph.{v}.model.boundedManyWithin specs c {DEPTH} {BUDGET})
   for (p, i) in lockedSpecs.zipIdx do
    for (c, rs) in res do
@@ -770,10 +770,11 @@ pub fn draft_spec(k: &str, index: usize) -> String {
 /// Check that each theorem named after a spec states exactly that spec (or
 /// its negation): this PR's drafts (when `drafts` is set) and the locked specs.
 /// For a draft that replaces a locked spec, `<new>_strengthens` must state
-/// `Fvs.Implies Toolq.WF new old` and `<new>_weakens` its negation.
+/// `Fvs.Implies <Ns>.WF new old` and `<new>_weakens` its negation.
 /// Reports `ok statement <thm>`, `ok refuted <spec>`, `ok strengthens <new> <old>`
 /// or `ok weakens <new> <old>`.
 fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<String>) -> Result<()> {
+    let ns = &pkg.project.namespace;
     let (v, k) = (pkg.v(), pkg.prk());
     // (spec name, Lean term, the locked spec it replaces)
     let mut targets: Vec<(String, String, Option<String>)> = vec![];
@@ -801,7 +802,7 @@ fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<Str
         targets.push((l.name.clone(), l.term(), None));
     }
     // One `example` per line; Lean keeps going after an error, so the error's line says which one failed.
-    let mut src = format!("import Graph.Proofs.{k}\nimport Toolq.WF\n");
+    let mut src = format!("import Graph.Proofs.{k}\nimport {ns}.WF\n");
     if pkg.pr > 1 {
         src.push_str(&format!("import Graph.V{}\n", pkg.pr - 1));
     }
@@ -831,14 +832,14 @@ fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<Str
         for (suffix, neg, verb) in [("strengthens", "", "strengthens"), ("weakens", "¬ ", "weakens")] {
             let thm = format!("{d}_{suffix}");
             if names.contains(&thm) {
-                add(&mut src, thm.clone(), format!("{verb}|{d}|{old}"), format!("example : {neg}Fvs.Implies Toolq.WF {term} {old_term} := Graph.Proofs.{thm}"));
+                add(&mut src, thm.clone(), format!("{verb}|{d}|{old}"), format!("example : {neg}Fvs.Implies {ns}.WF {term} {old_term} := Graph.Proofs.{thm}"));
             }
         }
     }
     // Facts about the model itself: every run is well-formed, and it behaves like the previous model.
     let wf = format!("wf_{v}");
     if names.contains(&wf) {
-        add(&mut src, wf.clone(), "wf".into(), format!("example : Graph.{v}.model.Satisfies (Fvs.Spec.ofPred Toolq.WF) := Graph.Proofs.{wf}"));
+        add(&mut src, wf.clone(), "wf".into(), format!("example : Graph.{v}.model.Satisfies (Fvs.Spec.ofPred {ns}.WF) := Graph.Proofs.{wf}"));
     }
     let pres = format!("preserves_{v}");
     if pkg.pr > 1 && names.contains(&pres) {
@@ -877,10 +878,10 @@ fn check_statements(pkg: &Pkg, names: &[String], drafts: bool, out: &mut Vec<Str
             let must = match w[0] {
                 "statement" => format!("Graph.{v}.model.Satisfies <the spec of {}>", w[1]),
                 "refuted" => format!("¬ Graph.{v}.model.Satisfies <the spec of {}>", w[1]),
-                "strengthens" => format!("Fvs.Implies Toolq.WF <the spec of {}> <the spec of {}>", w[1], w[2]),
-                "wf" => format!("Graph.{v}.model.Satisfies (Fvs.Spec.ofPred Toolq.WF)"),
+                "strengthens" => format!("Fvs.Implies {ns}.WF <the spec of {}> <the spec of {}>", w[1], w[2]),
+                "wf" => format!("Graph.{v}.model.Satisfies (Fvs.Spec.ofPred {ns}.WF)"),
                 "preserves" => format!("Fvs.Model.RefinesOn Graph.{v}.model Graph.V{}.model Graph.Proofs.{k}.oldSetting", pkg.pr - 1),
-                _ => format!("¬ Fvs.Implies Toolq.WF <the spec of {}> <the spec of {}>", w[1], w[2]),
+                _ => format!("¬ Fvs.Implies {ns}.WF <the spec of {}> <the spec of {}>", w[1], w[2]),
             };
             out.push(format!("FAIL Graph.Proofs.{thm} must state `{must}`, using the exact term in the draft's `spec` field"));
         } else {
@@ -963,9 +964,37 @@ pub fn failures(report: &[String]) -> Vec<&String> {
     report.iter().filter(|l| l.starts_with("FAIL")).collect()
 }
 
+/// Run a command in a Lean package directory under the memory cap.
+pub fn lean_in(paths: &Paths, dir: &Path, cmd: &str, timeout: Duration) -> Result<(bool, String)> {
+    let out = Command::new("python3")
+        .arg(paths.memcap())
+        .args(["--gb", "4", "--timeout", &timeout.as_secs().to_string(), "--"])
+        .arg(format!("cd '{}' && {cmd} 2>&1", dir.display()))
+        .output()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    Ok((out.status.success(), text))
+}
+
+/// The interface namespace a package builds against: the `lean_lib` in its
+/// lakefile other than `Graph` (works for graph repos made before
+/// `project.yaml` existed).
+pub fn namespace_of(dir: &Path) -> Result<String> {
+    let lake = std::fs::read_to_string(dir.join("lakefile.lean")).with_context(|| format!("no lakefile in {}", dir.display()))?;
+    lake.lines()
+        .filter_map(|l| l.strip_prefix("lean_lib ")?.strip_suffix(" where"))
+        .find(|n| *n != "Graph")
+        .map(str::to_string)
+        .with_context(|| format!("{}: no interface lean_lib", dir.display()))
+}
+
+/// The project settings of an agent workspace (`ref/project.yaml`).
+pub fn read_project(ws: &Path) -> Result<Project> {
+    Project::load(&ws.join("ref"))
+}
+
 /// Write the package files that make a directory build against the fvs
 /// library and the snapshot's vocabulary.
-pub fn write_lakefile(dir: &Path, paths: &Paths, interface: &Path) -> Result<()> {
+pub fn write_lakefile(dir: &Path, paths: &Paths, interface: &Path, project: &Project) -> Result<()> {
     std::fs::create_dir_all(dir.join("Graph"))?;
     let lake = format!(
         r#"import Lake
@@ -975,7 +1004,7 @@ package «graph» where
 
 require fvs from "{fvs}"
 
-lean_lib Toolq where
+lean_lib {ns} where
   srcDir := "{interface}"
 
 @[default_target]
@@ -983,6 +1012,7 @@ lean_lib Graph where
   globs := #[.andSubmodules `Graph]
 {exes}"#,
         fvs = paths.lean_lib().display(),
+        ns = project.namespace,
         interface = interface.canonicalize().with_context(|| format!("{}", interface.display()))?.display(),
         exes = NATIVE.iter().map(|n| format!("\nlean_exe fvs{n} where\n  srcDir := \".fvs\"\n  root := `{n}\n")).collect::<String>(),
     );

@@ -301,7 +301,7 @@ impl Engine<'_> {
         let mut prompt = match prompt {
             Some(p) => p,
             None => {
-                let pkg = Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked };
+                let pkg = Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked, project: &ws.project };
                 let report = self.check(&pkg, kind, pr_run_id, name, first_round, None, summary).await?;
                 if blocking_of(&report) == 0 {
                     return Ok(StageOut { report, session, next_round: first_round });
@@ -363,7 +363,7 @@ impl Engine<'_> {
                 summary.notes.push(format!("{name} round {round}: audit {:?}", out.audit));
             }
             let report_path = logs.join(format!("{name}-{round}.report.txt"));
-            let report = self.check(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked }, kind, pr_run_id, name, round, Some(&report_path), summary).await?;
+            let report = self.check(&Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked, project: &ws.project }, kind, pr_run_id, name, round, Some(&report_path), summary).await?;
             std::fs::write(&report_path, report.join("\n"))?;
             session = Some(out.session_id.clone());
             let blocking = blocking_of(&report);
@@ -433,10 +433,10 @@ impl Engine<'_> {
         let (snap, gdir) = (rd.join("snapshot"), rd.join("graph"));
 
         // 1. Harness side: the snapshot.
-        let full = self.paths.runs().join("bench-repo");
+        let full = bench.repo_cache(&self.paths.runs());
         snapshot::ensure_full_repo(bench, &full)?;
         snapshot::build(bench, &full, pr, variant, &snap)?;
-        let (tag, base) = snapshot::tags_for(pr, variant)?;
+        let (tag, base) = snapshot::tags_for(bench, pr, variant)?;
 
         // Run row and graph repo.
         if !graph::run_exists(self.pool, &self.cfg.run).await? {
@@ -449,7 +449,8 @@ impl Engine<'_> {
             git(&gdir, &["init", "-q", "-b", "main"])?;
             std::fs::write(gdir.join(".gitignore"), ".lake/\n.fvs/\nlake-manifest.json\n")?;
         }
-        check::write_lakefile(&gdir, self.paths, &snap.join("interface"))?;
+        let project = fvs_core::Project::load(&snap.join("interface"))?;
+        check::write_lakefile(&gdir, self.paths, &snap.join("interface"), &project)?;
         let vis = Visible::new(&snap, &gdir)?;
 
         // 2. Ingest.
@@ -489,7 +490,7 @@ impl Engine<'_> {
         // The prompts say `<script> model` etc.; the allowed command is built the same way in `stage`.
         let script = self.paths.root.join("engine/bin/fvs-check").display().to_string();
         let proved_before: Vec<String> = locked.iter().filter(|l| l.was_proved).map(|l| l.name.clone()).collect();
-        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked_docs, check: &script, proved_before: &proved_before };
+        let c = prompts::Ctx { pr, kind, requirements: &ticket.requirements, locked: &locked_docs, check: &script, proved_before: &proved_before, project: &ws.project };
         let model = self.stage(&ws, pr_run_id, Kind::Model, Some(prompts::model(&c)), None, 0, &mut summary).await?;
         if !failures(&model.report).is_empty() {
             return self.fail(pr_run_id, &format!("model stage failed: {:?}", failures(&model.report)), summary).await;
@@ -500,7 +501,7 @@ impl Engine<'_> {
         // tells the drafting agent whether anything has to change.
         let mut layer1_text = None;
         if !locked.is_empty() {
-            let pkg = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &ws.locked };
+            let pkg = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &ws.locked, project: &ws.project };
             let seeded = match self.cfg.seed.as_ref().and_then(|x| x.reproofs.as_ref()) {
                 Some(src) => {
                     std::fs::create_dir_all(pkg.proofs_file().parent().unwrap())?;
@@ -540,7 +541,7 @@ impl Engine<'_> {
             }
             layer1_text = Some(layer1_summary(&r.report, &locked, &v));
             // Kept for the variants of this PR (see `Seed`).
-            let f = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked }.proofs_file();
+            let f = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked, project: &project }.proofs_file();
             if f.is_file() {
                 let d = self.run_dir().join("reproofs");
                 std::fs::create_dir_all(&d)?;
@@ -552,7 +553,7 @@ impl Engine<'_> {
         if pr > 1 {
             let m = self.stage(&ws, pr_run_id, Kind::Mutants, Some(prompts::mutants(&c)), None, 0, &mut summary).await?;
             if !failures(&m.report).is_empty() {
-                let f = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked }.mutants_file();
+                let f = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked, project: &project }.mutants_file();
                 let _ = std::fs::remove_file(f);
                 summary.notes.push(format!("mutants stage failed, so this PR has no mutants: {:?}", failures(&m.report)));
             }
@@ -597,7 +598,7 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
         if let Some(rewrite) = self.inject {
             rewrite(&ws.dir)?;
             // Everything after this sees the proposal as rewritten.
-            let wpkg = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked };
+            let wpkg = Pkg { paths: self.paths, dir: &ws.dir, pr, locked: &locked, project: &project };
             specs.report = self.check(&wpkg, Kind::Specs, pr_run_id, "specs", specs.next_round, None, &mut summary).await?;
             summary.drafts = parse_drafts(&specs.report)?.iter().map(|d| d.name.clone()).collect();
         }
@@ -610,7 +611,7 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
         // 4. Into the graph repo; the checks that count.
         self.event(pr, "stage_started", serde_json::json!({ "stage": "admission", "round": 0 })).await;
         workspace::collect(&ws, &vis)?;
-        let pkg = Pkg { paths: self.paths, dir: &gdir, pr, locked: &locked };
+        let pkg = Pkg { paths: self.paths, dir: &gdir, pr, locked: &locked, project: &project };
         let model_report = self.check(&pkg, Kind::Model, pr_run_id, "admission", 0, None, &mut summary).await?;
         let reprove_report = if locked.is_empty() { vec![] } else { self.check(&pkg, Kind::Reprove, pr_run_id, "admission", 0, None, &mut summary).await? };
         let specs_report = self.check(&pkg, Kind::Specs, pr_run_id, "admission", 0, None, &mut summary).await?;
@@ -910,7 +911,7 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
         if !names.is_empty() {
             let dir = base.join("translate");
             intent::prepare_translate(&ws.dir, &dir)?;
-            let res = self.ask(ws.pr, pr_run_id, &dir, "translate", prompts::translate(&names), summary).await;
+            let res = self.ask(ws.pr, pr_run_id, &dir, "translate", prompts::translate(&names, &ws.project), summary).await;
             match res.and_then(|_| intent::read_translations(&dir)) {
                 Ok(t) => out.translations = t,
                 Err(e) => {
@@ -943,7 +944,7 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
         let removals: serde_json::Value = specs_report.iter().find_map(|l| l.strip_prefix("info removals ")).and_then(|x| serde_json::from_str(x).ok()).unwrap_or(serde_json::json!([]));
         let dir = base.join("judge");
         intent::prepare_judge(&dir, &std::fs::read_to_string(ws.dir.join("ticket.md"))?, &jd, &jl, &removals)?;
-        let res = self.ask(ws.pr, pr_run_id, &dir, "checklist", prompts::judge(ws.pr), summary).await;
+        let res = self.ask(ws.pr, pr_run_id, &dir, "checklist", prompts::judge(ws.pr, &ws.project), summary).await;
         out.findings = Some(match res.and_then(|_| intent::read_alignment(&dir)) {
             Ok(a) => {
                 out.checked = true;
@@ -965,7 +966,7 @@ different code, with its own drafts. Where your drafts match, adapt those proofs
         model_at: &mut (Option<String>, u32),
         summary: &mut PrSummary,
     ) -> Result<Recheck> {
-        let wpkg = Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked };
+        let wpkg = Pkg { paths: self.paths, dir: &ws.dir, pr: ws.pr, locked: &ws.locked, project: &ws.project };
         let before = std::fs::read_to_string(wpkg.model_file())?;
         let src = std::fs::read_to_string(wpkg.proofs_file())?;
         let v = wpkg.v();

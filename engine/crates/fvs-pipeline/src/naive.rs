@@ -20,7 +20,7 @@
 
 use crate::{baseline, workspace};
 use anyhow::{bail, Result};
-use fvs_core::{Paths, Visible};
+use fvs_core::{Paths, Project, Visible};
 use fvs_eval::{snapshot, Bench, Variant};
 use fvs_llm::{AgentOut, AgentReq, ReadSandbox, Runner};
 use serde_json::{json, Value};
@@ -51,35 +51,57 @@ impl Mode {
     }
 }
 
-fn intro(pr: u32) -> String {
+fn intro(pr: u32, p: &Project) -> String {
+    let about = p.describe();
     format!(
-        r#"You are reviewing PR {pr} of toolq, a small Python library: a queue that runs tool calls on worker threads. In this folder, `tickets/` holds the ticket of every PR so far (`pr01.md` to `pr{pr:02}.md`; the last one is this PR's), `code/` is the full code at this PR, and `diff.patch` is what this PR changed.
+        r#"You are reviewing PR {pr} of {about}. In this folder, `tickets/` holds the ticket of every PR so far (`pr01.md` to `pr{pr:02}.md`; the last one is this PR's), `code/` is the full code at this PR, and `diff.patch` is what this PR changed.
 
 Decide whether this PR should be merged. Stop it if it has a bug, or if it breaks a promise that any ticket makes (this PR's, or an earlier one this PR doesn't change). Otherwise merge it."#
     )
 }
 
-pub fn review_prompt(pr: u32, py: &str) -> String {
+/// How the agent may run the code. Only Python projects have a ready
+/// interpreter; for others the agent reads the code.
+fn running(p: &Project, py: &str) -> String {
+    if p.language.starts_with("Python") {
+        format!("run it with `{py}` (it has pytest and Hypothesis), write scripts or tests")
+    } else if p.language.starts_with("Rust") {
+        "build it and run tests with `cargo` in a copy of `code/` (dependencies are already downloaded; add `--offline`), write \
+scripts or tests"
+            .to_string()
+    } else {
+        "write small programs or tests of your own if that helps".to_string()
+    }
+}
+
+pub fn review_prompt(pr: u32, py: &str, p: &Project) -> String {
     format!(
         r#"{}
 
-Do whatever helps you decide: read the code, run it with `{py}` (it has pytest and Hypothesis), write scripts or tests. Don't change `code/`.
+Do whatever helps you decide: read the code, {}. Don't change `code/`.
 
 When you are done, write `verdict.json`: `{{"decision": "stop" or "merge", "reason": "..."}}`. For stop, say what the bug is and how it shows. Then reply with one line."#,
-        intro(pr)
+        intro(pr, p),
+        running(p, py),
     )
 }
 
-pub fn lean_prompt(pr: u32, py: &str, fvs_lean: &str) -> String {
+pub fn lean_prompt(pr: u32, py: &str, fvs_lean: &str, p: &Project, vocabulary: bool) -> String {
+    let vocab = if vocabulary {
+        format!("`ref/{}/` has an event vocabulary for this code's behavior.", p.namespace)
+    } else {
+        "There is no event vocabulary for this code yet; define the events you need.".to_string()
+    };
     format!(
         r#"{}
 
-You also have Lean 4 and a small Lean library for modeling concurrent code and checking properties: `ref/Fvs/` (models, specs over event traces, a bounded search over runs, refinement between models). `ref/Mailbox.lean` is a worked example and `ref/CONVENTIONS.md` has notes on using it; `ref/Toolq/` has an event vocabulary for this library's behavior. `lakefile.lean` builds Lean files under `Graph/` against all of this.
+You also have Lean 4 and a small Lean library for modeling code and checking properties: `ref/Fvs/` (models, specs over event traces, a bounded search over runs, refinement between models). `ref/Mailbox.lean` is a worked example and `ref/CONVENTIONS.md` has notes on using it; {vocab} `lakefile.lean` builds Lean files under `Graph/` against all of this.
 
-Use Lean to check this PR: model the code, state what the tickets promise, and prove or check it, as far as you judge useful. Run Lean only through `{fvs_lean}`, for example `{fvs_lean} lake build Graph.Queue` or `{fvs_lean} lake env lean Graph/Queue.lean` (it caps memory; plain `lake` and `lean` are blocked). You may also read and run the code with `{py}` (it has pytest and Hypothesis), but don't change `code/`.
+Use Lean to check this PR: model the code, state what the tickets promise, and prove or check it, as far as you judge useful. Run Lean only through `{fvs_lean}`, for example `{fvs_lean} lake build Graph.Model` or `{fvs_lean} lake env lean Graph/Model.lean` (it caps memory; plain `lake` and `lean` are blocked). You may also read the code and {}, but don't change `code/`.
 
 When you are done, write `verdict.json`: `{{"decision": "stop" or "merge", "reason": "..."}}`. For stop, say what the bug is and how it shows; say what your Lean work showed either way. Then reply with one line."#,
-        intro(pr)
+        intro(pr, p),
+        running(p, py),
     )
 }
 
@@ -139,10 +161,10 @@ pub fn prepare(cfg: &NaiveCfg, bench: &Bench) -> Result<(PathBuf, PathBuf)> {
     let (paths, pr) = (cfg.paths, cfg.pr);
     let name = neutral_name(pr, cfg.variant.as_str());
     let snap = paths.work_root()?.join("eval-side").join(cfg.eval).join(cfg.run).join(format!("{name}-snapshot"));
-    let full = paths.runs().join("bench-repo");
+    let full = bench.repo_cache(&paths.runs());
     snapshot::ensure_full_repo(bench, &full)?;
     snapshot::build(bench, &full, pr, &cfg.variant, &snap)?;
-    let (tag, base) = snapshot::tags_for(pr, &cfg.variant)?;
+    let (tag, base) = snapshot::tags_for(bench, pr, &cfg.variant)?;
     let empty = snap.with_file_name(format!("{name}-no-graph"));
     let _ = std::fs::remove_dir_all(&empty);
     std::fs::create_dir_all(&empty)?;
@@ -169,6 +191,14 @@ pub fn prepare(cfg: &NaiveCfg, bench: &Bench) -> Result<(PathBuf, PathBuf)> {
             baseline::extract(&repo, &tag, &ws.join("code"))?;
         }
     }
+    // Rust: download dependencies now, so the agent can build offline.
+    if ws.join("code/Cargo.toml").is_file() {
+        let cmd = format!("cd '{}' && cargo fetch 2>&1", ws.join("code").display());
+        let out = Command::new("python3").arg(paths.memcap()).args(["--gb", "4", "--timeout", "900", "--"]).arg(&cmd).output()?;
+        if !out.status.success() {
+            bail!("cargo fetch failed:\n{}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
     std::fs::create_dir_all(ws.join("tickets"))?;
     for k in 1..=pr {
         let t = format!("tickets/pr{k:02}.md");
@@ -182,9 +212,11 @@ pub fn run(cfg: &NaiveCfg, bench: &Bench, runner: &Runner) -> Result<NaiveOut> {
     let (ws, snap) = prepare(cfg, bench)?;
     let py = baseline::python();
     let fvs_lean = paths.root.join("engine/bin/fvs-lean").display().to_string();
+    let project = Project::read(&snap.join("interface"))?;
+    let vocabulary = project.has_vocabulary(&snap.join("interface"));
     let prompt = match cfg.mode {
-        Mode::Review => review_prompt(cfg.pr, &py),
-        Mode::Lean => lean_prompt(cfg.pr, &py, &fvs_lean),
+        Mode::Review => review_prompt(cfg.pr, &py, &project),
+        Mode::Lean => lean_prompt(cfg.pr, &py, &fvs_lean, &project, vocabulary),
     };
     let denied: Vec<String> = match cfg.mode {
         Mode::Review => vec![],
@@ -222,6 +254,9 @@ pub fn run(cfg: &NaiveCfg, bench: &Bench, runner: &Runner) -> Result<NaiveOut> {
             ("FVS_WS".into(), ws.display().to_string()),
             ("FVS_PY".into(), py.clone()),
             ("PATH".into(), path.join(":")),
+            // Cargo builds inside the run's memory cap: few jobs, target dir in the workspace.
+            ("CARGO_BUILD_JOBS".into(), "2".into()),
+            ("CARGO_TARGET_DIR".into(), ws.join("target").display().to_string()),
         ],
         max_usd: cfg.max_usd,
         timeout: cfg.timeout,
@@ -356,8 +391,12 @@ mod tests {
 
     #[test]
     fn prompts_name_the_tools() {
-        let p = lean_prompt(3, "/py", "/x/fvs-lean");
-        assert!(p.contains("`pr01.md` to `pr03.md`") && p.contains("`/x/fvs-lean lake build Graph.Queue`") && p.contains("`{\"decision\": \"stop\" or \"merge\""));
-        assert!(review_prompt(3, "/py").contains("run it with `/py`"));
+        let toolq = Project::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../toolq-bench/interface")).unwrap();
+        let p = lean_prompt(3, "/py", "/x/fvs-lean", &toolq, true);
+        assert!(p.contains("`pr01.md` to `pr03.md`") && p.contains("`/x/fvs-lean lake build Graph.Model`") && p.contains("`{\"decision\": \"stop\" or \"merge\""));
+        assert!(p.contains("PR 3 of toolq (Python 3.12)") && p.contains("`ref/Toolq/`"));
+        assert!(review_prompt(3, "/py", &toolq).contains("run it with `/py`"));
+        let rust = Project { name: "demo".into(), namespace: "Demo".into(), language: "Rust".into(), about: "a cache".into(), source: vec![], concurrent: false };
+        assert!(!review_prompt(3, "/py", &rust).contains("/py"));
     }
 }

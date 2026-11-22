@@ -122,7 +122,7 @@ impl Pkg<'_> {
     }
 
     /// Compile one module; report its errors.
-    fn build(&self, module: &str) -> Result<Vec<String>> {
+    pub(crate) fn build(&self, module: &str) -> Result<Vec<String>> {
         let (ok, text) = self.lean(&format!("lake build {module}"), Duration::from_secs(900))?;
         let errs: Vec<String> = text
             .lines()
@@ -159,7 +159,7 @@ impl Pkg<'_> {
 /// The checks that search many runs. They run as compiled programs, one
 /// `lean_exe` each (see `write_lakefile`): about 10 times faster than `#eval`
 /// in the interpreter, and `parMap` gets real threads.
-pub const NATIVE: [&str; 5] = ["CheckModel", "CheckSpecs", "CheckMutants", "CheckMutantRuns", "CheckLocked"];
+pub const NATIVE: [&str; 6] = ["CheckModel", "CheckSpecs", "CheckMutants", "CheckMutantRuns", "CheckLocked", "CheckCoverage"];
 
 impl Pkg<'_> {
     /// Like `eval`, but compile the file into a program and run that.
@@ -199,7 +199,7 @@ fn to_main(src: &str) -> String {
     out
 }
 
-fn tail(s: &str, n: usize) -> String {
+pub(crate) fn tail(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
@@ -252,7 +252,7 @@ fn need(p: &Path, out: &mut Vec<String>) -> bool {
     }
 }
 
-fn check_model(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
+pub(crate) fn check_model(pkg: &Pkg, out: &mut Vec<String>) -> Result<()> {
     let ns = &pkg.project.namespace;
     let f = pkg.model_file();
     if !need(&f, out) {

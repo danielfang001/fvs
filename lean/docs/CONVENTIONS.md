@@ -1,8 +1,9 @@
 # How to write models, specs, examples and proofs
 
-You are adding to a graph of Lean facts about a Python codebase, one pull
-request at a time. Read this file, `ref/Fvs/*.lean` (the library),
-`ref/Toolq/Events.lean` and `ref/Toolq/WF.lean` (the event vocabulary and the
+You are adding to a graph of Lean facts about a codebase, one pull request at
+a time. `ref/project.yaml` says what the code is; `<Ns>` below is its
+`namespace`. Read this file, `ref/Fvs/*.lean` (the library),
+`ref/<Ns>/Events.lean` and `ref/<Ns>/WF.lean` (the event vocabulary and the
 well-formedness rule; both are fixed and you can't change them),
 `ref/assumptions.yaml` (written modeling assumptions), and `ref/Mailbox.lean`
 (a small worked example of every file shape below, on a made-up system).
@@ -16,30 +17,32 @@ command given in your task. Don't stop until it reports no `FAIL`.
   `implemented_by`, `extern`, no new notation, macros or elaborators, no
   `#eval`, no `IO`.
 - `set_option` only for `maxHeartbeats`, `maxRecDepth`, `match.ignoreUnusedAlts`.
-- Imports only from `Fvs`, `Toolq` and `Graph`.
-- A `match` on event types (`Toolq.Ext`, `Toolq.Impl`, ...) must end with a
+- Imports only from `Fvs`, `<Ns>` and `Graph`.
+- A `match` on event types (`<Ns>.Ext`, `<Ns>.Impl`, ...) must end with a
   `_` case; files with such matches start with
   `set_option match.ignoreUnusedAlts true`.
 - `meta` is a Lean keyword: the metadata is called `modelMeta`.
 
 ## The model: `Graph/V<k>.lean`, namespace `Graph.V<k>`
 
-A model is a closed system: the code and its callers. Python threads (workers,
-callers) are parts of the state; every action is a labeled step.
+A model is a closed system: the code and its callers. Every action is a
+labeled step. In concurrent code (`concurrent: true` in `ref/project.yaml`),
+each thread or task that can interleave (workers, callers) is part of the
+state.
 
 - `structure Config` (deriving `Repr`): the small numbers that bound a run,
   such as how many tasks callers submit, plus every constructor argument the
   code has.
 - `structure State`, `inductive Step` (deriving `DecidableEq, Repr`).
-- `def model : Fvs.Model Toolq.Ext Toolq.Impl`, with `step` returning `none`
+- `def model : Fvs.Model <Ns>.Ext <Ns>.Impl`, with `step` returning `none`
   when a step is not enabled, `candidates` listing every step that might be
   enabled, `complete` proving that list misses nothing (below), `initObs`
   emitting `created` with every setting the version has and its effective
-  value, and `obs` emitting events.
+  value (if the vocabulary has such an event), and `obs` emitting events.
 - `def modelMeta : Fvs.ModelMeta`: the files and tag it describes; for each
   step constructor, the line ranges it covers; the assumption ids it relies on.
 - `def configs : List Config`: two or three small configs for bounded checks.
-  For example, 2 workers and 3 tasks.
+  For example, 2 workers and 3 tasks, or 3 calls with one failing.
 - Put `-- @obs begin` before `obs` (and `initObs` if it is separate) and
   `-- @obs end` after. A person audits that part.
 
@@ -58,22 +61,22 @@ unprovable. With the id rule above the proof is usually short: split on the
 step, and for a step with an id, use its guard to show the id is in the
 list. `ref/Mailbox.lean` has one.
 
-**Which code is one step** (from `assumptions.yaml`): one step per stretch
-of code that holds a lock (from acquiring it, or returning from `wait`, to
-the next `wait` or release). One step per statement outside a lock that
-touches shared state; `x.a += 1` is two (a read, then a write). One step per
-call of a future method. A tool call's result is a choice: one step for each
-of `ok`, `exc`, `baseExc`. A thread waiting on a condition is enabled again
-only after a notify on that condition. An exception escaping a thread's loop
-ends that thread.
+**Which code is one step** is set by `ref/assumptions.yaml`. In toolq, a
+threaded Python library, it is: one step per stretch of code that holds a
+lock (from acquiring it, or returning from `wait`, to the next `wait` or
+release); one step per statement outside a lock that touches shared state
+(`x.a += 1` is two: a read, then a write); an outside call's result is a
+choice, one step for each of `ok`, `exc`, `baseExc`. In code without
+threads, a public call is usually one step, split only where the code calls
+out to something whose result it can't control.
 
 **Model the code as it is, not as it should be.** If the code has a bug, the
-model must have it too. Don't fix, simplify or "clean up" behavior. If two
-statements can be interleaved by another thread in the code, they must be
-separate steps in the model.
+model must have it too. Don't fix, simplify or "clean up" behavior. In
+concurrent code, if two statements can be interleaved by another thread,
+they must be separate steps in the model.
 
 **Events** (see `Events.lean` for exactly which code point emits each one):
-events record attempts, including calls Python rejects. Ids and attempt
+events record attempts, including calls the code rejects. Ids and attempt
 numbers are the model's own counts, not the code's counters.
 
 ## Specs: `Graph/Specs/PR<k>.lean`
@@ -82,21 +85,21 @@ A spec is an `Fvs.Spec` over events, never over a model's state, so it can be
 re-proved unchanged on later model versions:
 
 - external specs use only caller-visible events: write them over
-  `Toolq.Ext` and lift with `Fvs.Spec.ofExt`;
-- internal specs may also use `Toolq.Impl` events.
+  `<Ns>.Ext` and lift with `Fvs.Spec.ofExt`;
+- internal specs may also use `<Ns>.Impl` events.
 
 Kinds: an invariant (holds at every point of a run), a trace property, or a
 terminal property (`complete = true → ...`: what must hold once nothing more
 can happen). Specs must be decidable; computed `Bool` checks
 (`holds evs done := f evs done = true`) are the easiest.
 
-Each spec is its own `def <name> : Fvs.Spec Toolq.Event` in namespace
+Each spec is its own `def <name> : Fvs.Spec <Ns>.Event` in namespace
 `Graph.Specs`, with a `/-- ... -/` doc comment of one plain-English sentence.
 Later PRs reuse locked specs by these names, so pick clear ones. Then, in
 namespace `Graph.PR<k>` (two digits, e.g. `Graph.PR01`):
 
 ```lean
-def drafts : List (Fvs.Draft Toolq.Event) := [
+def drafts : List (Fvs.Draft <Ns>.Event) := [
   { name := "<name>", level := .external, covers := ["R1"], doc := "...", spec := <name> }, ...
 ]
 ```
@@ -113,7 +116,7 @@ the spec must hold) and at least one **bad** example (the spec must be
 violated), usually a hand-written event list (`.trace events complete`)
 describing a scenario the ticket rules out. Build them from the ticket.
 
-At least one bad example per draft must be **well-formed** (`ref/Toolq/WF.lean`):
+At least one bad example per draft must be **well-formed** (`ref/<Ns>/WF.lean`):
 a run that could happen, which the spec rules out. A spec that only rejects
 traces no run can produce (a task resolved before it was submitted) promises
 nothing.
@@ -164,9 +167,9 @@ in force unless the PR declares a change, justified by a ticket requirement:
   `Graph.PR<k>`), `{ spec := "<locked name>", requirement := "R2", reason := "..." }`.
 
 For each replacement, the proofs file says whether the new spec is stronger:
-`theorem <new>_strengthens : Fvs.Implies Toolq.WF <new spec> <old spec>` (it
+`theorem <new>_strengthens : Fvs.Implies <Ns>.WF <new spec> <old spec>` (it
 implies the old one on every well-formed trace), or else
-`theorem <new>_weakens : ¬ Fvs.Implies Toolq.WF <new spec> <old spec> :=
+`theorem <new>_weakens : ¬ Fvs.Implies <Ns>.WF <new spec> <old spec> :=
 Fvs.Implies.refutes _ _ _ <events> <complete> (by decide)`. A weakening or a
 removal goes to a person for sign-off.
 
@@ -178,7 +181,7 @@ refactor may have none (`drafts := []`, `examples := []`). Always define
 `removals` (`[]` if none).
 
 **Facts about the model** (optional, recorded; put them in the proofs file):
-- `theorem wf_V<k> : Graph.V<k>.model.Satisfies (Fvs.Spec.ofPred Toolq.WF)`:
+- `theorem wf_V<k> : Graph.V<k>.model.Satisfies (Fvs.Spec.ofPred <Ns>.WF)`:
   every run is well-formed. A `_strengthens` proof only covers well-formed
   traces, so without this it counts for less.
 - `theorem preserves_V<k> : Fvs.Model.RefinesOn Graph.V<k>.model Graph.V<k-1>.model Graph.Proofs.PR<k>.oldSetting`,

@@ -86,15 +86,22 @@ pub fn prepare(paths: &Paths, vis: &Visible, ws: &Path, pr: u32, tag: &str, base
     let refd = ws.join("ref");
     copy_dir(&paths.lean_lib().join("Fvs"), &refd.join("Fvs"), &|p| p.extension().is_some_and(|x| x == "lean"))?;
     copy_dir(&snap.join("interface"), &refd, &|_| true)?;
-    std::fs::copy(paths.lean_lib().join("docs/CONVENTIONS.md"), refd.join("CONVENTIONS.md"))?;
+    let project = fvs_core::Project::read(&snap.join("interface"))?;
+    write_conventions(paths, &refd, &project)?;
     std::fs::copy(paths.lean_lib().join("docs/Mailbox.lean"), refd.join("Mailbox.lean"))?;
     std::fs::write(refd.join("locked.json"), serde_json::to_string_pretty(locked)?)?;
 
     // The graph so far, and a package to build it
     copy_dir(vis.graph(), ws, &|p| p.extension().is_some_and(|x| x == "lean") && p.components().any(|c| c.as_os_str() == "Graph"))?;
-    let project = fvs_core::Project::read(&snap.join("interface"))?;
     write_lakefile(ws, paths, &snap.join("interface"), &project)?;
     Ok(Workspace { dir: ws.to_path_buf(), pr, locked: locked.to_vec(), project })
+}
+
+/// `ref/CONVENTIONS.md`, with `<Ns>` replaced by the project's namespace.
+pub fn write_conventions(paths: &Paths, refd: &Path, project: &fvs_core::Project) -> Result<()> {
+    let text = std::fs::read_to_string(paths.lean_lib().join("docs/CONVENTIONS.md"))?;
+    std::fs::write(refd.join("CONVENTIONS.md"), text.replace("<Ns>", &project.namespace))?;
+    Ok(())
 }
 
 /// Copy the agent's Graph/ files into the run's graph repo (the only place

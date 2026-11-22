@@ -20,6 +20,7 @@ pub mod check;
 pub mod examples;
 pub mod gate;
 pub mod intent;
+pub mod interface;
 pub mod live;
 pub mod naive;
 pub mod prompts;

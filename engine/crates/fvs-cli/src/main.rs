@@ -191,6 +191,20 @@ enum Cmd {
     /// A naive baseline on one variant of PR `pr`: one agent reads the
     /// tickets, the code and the diff (and in `lean` mode has the Lean
     /// library) and decides stop or merge. Scored in `naive_results`.
+    /// Draft a project's interface (events, WF, assumptions) from its code
+    /// with an agent, check it, and install it. Nobody reviews it: it is
+    /// trusted when the checks pass.
+    Init {
+        /// The code. Without it, the bench's code at `--pr`.
+        #[arg(long)] code: Option<PathBuf>,
+        /// Where to install the interface. Default: the bench's `interface/`.
+        #[arg(long)] out: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)] pr: u32,
+        #[arg(long, default_value = fvs_llm::DEFAULT_MODEL)] model: String,
+        #[arg(long, default_value_t = 15.0)] max_usd: f64,
+        /// Feedback rounds after the first call.
+        #[arg(long, default_value_t = 3)] rounds: u32,
+    },
     Naive {
         #[arg(long)] eval: String,
         #[arg(long)] run: String,
@@ -284,6 +298,14 @@ async fn main() -> Result<()> {
             };
             let out = runner.run(&req)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Cmd::Check { kind, ws, .. } if kind == "interface" => {
+            let report = fvs_pipeline::interface::check(&paths, &ws)?;
+            for l in &report {
+                println!("{l}");
+            }
+            let n = fvs_pipeline::check::failures(&report).len();
+            println!("{}", if n == 0 { "ALL OK".to_string() } else { format!("{n} FAIL") });
         }
         Cmd::Check { kind, ws, pr } => {
             let report = fvs_pipeline::check::run(
@@ -458,6 +480,7 @@ async fn main() -> Result<()> {
         Cmd::EvalMutant { eval, run, pr, variant, model, condition, replay_from, gate } => {
             eval_mutant(&paths, &eval, &run, pr, &variant, &model, condition, replay_from.as_deref(), gate).await?
         }
+        Cmd::Init { code, out, pr, model, max_usd, rounds } => init(&paths, code, out, pr, model, max_usd, rounds)?,
         Cmd::Naive { eval, run, pr, variant, mode, model, max_usd } => naive(&paths, &eval, &run, pr, &variant, &mode, &model, max_usd).await?,
         Cmd::ReferenceStatus => {
             let pkg = paths.bench().join("ground_truth/reference");
@@ -935,6 +958,57 @@ async fn eval_mutant(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &st
 }
 
 /// A naive baseline on one variant: the agent decides, the harness scores.
+fn init(paths: &Paths, code: Option<PathBuf>, out: Option<PathBuf>, pr: u32, model: String, max_usd: f64, rounds: u32) -> Result<()> {
+    use fvs_pipeline::interface;
+    let bench = Bench::open(&paths.bench());
+    let name = match (&bench, &code) {
+        (Ok(b), None) => b.cfg.name.clone(),
+        (_, Some(c)) => c.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "code".into()),
+        (Err(e), None) => bail!("no --code, and no bench to take the code from: {e:#}"),
+    };
+    let work = paths.work_root()?.join("init").join(&name);
+    // The code: given, or the bench's correct code at PR `pr` (eval side).
+    let code = match code {
+        Some(c) => c,
+        None => {
+            let b = bench.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            let full = b.repo_cache(&paths.runs());
+            snapshot::ensure_full_repo(b, &full)?;
+            let snap = work.with_file_name(format!("{name}-snapshot"));
+            snapshot::build(b, &full, pr, &Variant::Correct, &snap)?;
+            let dst = work.with_file_name(format!("{name}-code"));
+            let _ = std::fs::remove_dir_all(&dst);
+            fvs_pipeline::baseline::extract(&snap.join("repo"), &fvs_eval::pr_tag(pr), &dst)?;
+            dst
+        }
+    };
+    let out = match (out, &bench) {
+        (Some(o), _) => o,
+        (None, Ok(b)) => b.root.join("interface"),
+        (None, Err(_)) => bail!("pass --out"),
+    };
+    let settings = fvs_core::Project::read(&out).ok();
+    let ws = work.join("ws");
+    interface::prepare(paths, &code, &ws, settings.as_ref())?;
+    let logs = paths.runs().join("init").join(&name);
+    std::fs::create_dir_all(&logs)?;
+    let runner = fvs_llm::Runner::new(paths.llm_cache());
+    let cfg = interface::InitCfg { model, max_usd, rounds, timeout: std::time::Duration::from_secs(3600) };
+    let res = interface::run(paths, &runner, &ws, settings.as_ref(), &cfg, &logs)?;
+    for l in &res.report {
+        println!("{l}");
+    }
+    let fails = fvs_pipeline::check::failures(&res.report).len();
+    println!("init {name}: {} calls, ${:.2}, {fails} FAIL", res.calls, res.cost.usd);
+    std::fs::write(logs.join("report.txt"), res.report.join("\n"))?;
+    if fails > 0 {
+        bail!("the interface did not pass its checks; not installed (workspace: {})", ws.display());
+    }
+    interface::install(&ws, &out)?;
+    println!("installed {}", out.display());
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn naive(paths: &Paths, eval: &str, run: &str, pr: u32, variant: &str, mode: &str, model: &str, max_usd: Option<f64>) -> Result<()> {
     use fvs_pipeline::naive::{self, Mode, NaiveCfg};

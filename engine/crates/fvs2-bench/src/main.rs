@@ -74,6 +74,9 @@ struct Row {
     minutes: f64,
     turns: u64,
     cache_hit: bool,
+    /// Tokens, for runs whose dollar cost was lost (killed at the timeout).
+    #[serde(default)]
+    tokens_in_out_cached: (u64, u64, u64),
     promises: usize,
     proved: usize,
     small_only: usize,
@@ -281,6 +284,7 @@ fn run_case(bench: &Bench, full: &Path, out: &Path, runner: &Runner, pr: u32, va
         minutes: a.cost.wall_seconds / 60.0,
         turns: a.num_turns,
         cache_hit: a.cache_hit,
+        tokens_in_out_cached: (a.cost.input_tokens + a.cost.cache_write_tokens, a.cost.output_tokens, a.cost.cache_read_tokens),
         promises: ps.len(),
         proved: ps.iter().filter(|p| p["proof"]["status"] == "proved").count(),
         small_only: ps.iter().filter(|p| p["proof"]["status"] != "proved" && p["bounded"]["status"] == "ok").count(),

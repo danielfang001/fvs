@@ -269,6 +269,29 @@ fn parse_result(events: &[Value]) -> AgentOut {
             }
         }
     }
+    // No result event (the session was killed, e.g. at the timeout): count the
+    // tokens from each assistant message instead. The dollar cost stays 0,
+    // since only the result event carries it.
+    if out.cost.input_tokens + out.cost.output_tokens + out.cost.cache_read_tokens == 0 {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in events {
+            if e.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+                continue;
+            }
+            let m = &e["message"];
+            let id = m.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            if !id.is_empty() && !seen.insert(id) {
+                continue;
+            }
+            if let Some(u) = m.get("usage") {
+                let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+                out.cost.input_tokens += n("input_tokens");
+                out.cost.output_tokens += n("output_tokens");
+                out.cost.cache_read_tokens += n("cache_read_input_tokens");
+                out.cost.cache_write_tokens += n("cache_creation_input_tokens");
+            }
+        }
+    }
     out
 }
 

@@ -1,0 +1,74 @@
+pr: 5
+tag: pr-05
+title: 'fix(security): forward the MCP caller''s address on every internal call; warn only for proxied requests'
+type: fix
+upstream:
+  buggy_pr: 961
+  fix_pr: 972
+in_force: []
+mutants:
+- id: treg-961-1
+  guarantee: real-bug
+  desc: The relay passes the edge's client-address header upstream. Since this PR every in-process MCP call to treg's API carries the caller's address in `TREG_CLIENT_IP_HEADER` (`cf-connecting-ip` behind Cloudflare), and an MCP `call` reaches the provider through the relay, which drops `x-forwarded-*` but not that header. A Cloudflare-fronted provider answers any request carrying it with 403 error 1000, so every MCP call to such a provider fails (and a routed call falls through to the next, often pricier, child). Direct callers' Cloudflare headers (`cf-ray`, `true-client-ip`, `cdn-loop`) also leak upstream.
+  edits:
+  - file: src/treg/infra/upstream/relay.py
+    old: |2
+        1. transport/hop-by-hop headers — re-derived for the new hop (forwarding stale ones corrupts
+           the stream); httpx sets them correctly upstream.
+        2. treg's own control/infra headers + the edge's forwarding headers (`x-treg-*`,
+           `ngrok-skip-browser-warning`, `x-forwarded-*`, `x-real-ip`, `forwarded`, `via`, Cloudflare's
+           `cf-connecting-ip` family and whatever `TREG_CLIENT_IP_HEADER` names) — stripped so they never
+           leak upstream. A Cloudflare-fronted provider refuses any request still carrying one with 403
+           error 1000 ("DNS points to prohibited IP"), and the MCP layer forwards the caller's address
+           to treg's own API in that header, so every MCP call to such a provider would fail. treg's own cookies (`treg_session`, `treg_oauth_state`) are scrubbed
+           from the Cookie header too (the dashboard's `credentials:'include'` Try-it would otherwise leak
+           our session token to the upstream); any other caller cookies are preserved.
+        3. the credential(s) the tool's bindings inject — overwrite only their target header, query
+    new: |2
+        1. transport/hop-by-hop headers — re-derived for the new hop (forwarding stale ones corrupts
+           the stream); httpx sets them correctly upstream.
+        2. treg's own control/infra headers + the edge's forwarding headers (`x-treg-*`,
+           `ngrok-skip-browser-warning`, `x-forwarded-*`, `x-real-ip`, `forwarded`, `via`) — stripped so
+           they never leak upstream. treg's own cookies (`treg_session`, `treg_oauth_state`) are scrubbed
+           from the Cookie header too (the dashboard's `credentials:'include'` Try-it would otherwise leak
+           our session token to the upstream); any other caller cookies are preserved.
+        3. the credential(s) the tool's bindings inject — overwrite only their target header, query
+  - file: src/treg/infra/upstream/relay.py
+    old: |2
+              "ngrok-skip-browser-warning",
+              "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port",
+              "x-real-ip", "forwarded", "via",
+              # The headers Cloudflare's edge adds on the way in (and the MCP layer re-sends in process).
+              "cf-connecting-ip", "cf-connecting-ipv6", "cf-pseudo-ipv4", "true-client-ip",
+              "cf-ipcountry", "cf-ray", "cf-visitor", "cf-worker", "cf-ew-via", "cdn-loop",
+          }
+      )
+      _TREG_PREFIX = "x-treg-"
+    new: |2
+              "ngrok-skip-browser-warning",
+              "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port",
+              "x-real-ip", "forwarded", "via",
+          }
+      )
+      _TREG_PREFIX = "x-treg-"
+  - file: src/treg/infra/upstream/relay.py
+    old: |2
+
+      def _is_dropped_request_header(name: str, extra: frozenset[str]) -> bool:
+          """Whether a caller header is ours/hop-by-hop and must not reach the upstream."""
+          return (name in _DROP_REQUEST or name in extra or name.startswith(_TREG_PREFIX)
+                  or name == get_settings().client_ip_header.strip().lower())
+
+
+      _IDEMPOTENCY_HEADER = b"idempotency-key"
+    new: |2
+
+      def _is_dropped_request_header(name: str, extra: frozenset[str]) -> bool:
+          """Whether a caller header is ours/hop-by-hop and must not reach the upstream."""
+          return name in _DROP_REQUEST or name in extra or name.startswith(_TREG_PREFIX)
+
+
+      _IDEMPOTENCY_HEADER = b"idempotency-key"
+  tests:
+  - test_mcp_call_never_relays_the_edge_address_upstream
+  - test_a_direct_callers_cloudflare_headers_are_stripped

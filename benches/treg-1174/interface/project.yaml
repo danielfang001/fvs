@@ -1,0 +1,8 @@
+name: treg
+namespace: OAuthRefresh
+language: Python
+about: 'the OAuth connection code of an API router for agent tools: a registry of providers whose OAuth apps the router owns, the token exchange, and keeping each stored connection''s access token fresh'
+source:
+- src/
+concurrent: false
+vocabulary: grows

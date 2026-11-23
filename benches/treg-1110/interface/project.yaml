@@ -1,0 +1,8 @@
+name: treg
+namespace: McpAuth
+language: Python
+about: 'the HTTP middleware in front of an API router''s MCP endpoint: it answers 401 with a WWW-Authenticate challenge when a request has no credential or a dead OAuth access token, and passes everything else to the MCP transport'
+source:
+- src/
+concurrent: false
+vocabulary: grows

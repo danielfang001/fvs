@@ -1,0 +1,8 @@
+name: treg
+namespace: TregRelay
+language: Python
+about: 'an API router for agent tools: its MCP tools call the router''s own HTTP API in process, and the relay forwards each call to the provider''s API with the team''s or the router''s credentials'
+source:
+- src/
+concurrent: false
+vocabulary: grows

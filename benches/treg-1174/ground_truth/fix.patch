@@ -1,0 +1,151 @@
+diff --git a/src/treg/domain/connections/refresh.py b/src/treg/domain/connections/refresh.py
+index 1d8eb2f6f..ea344b387 100644
+--- a/src/treg/domain/connections/refresh.py
++++ b/src/treg/domain/connections/refresh.py
+@@ -6,7 +6,7 @@ import asyncio
+ import json
+ import time
+ from collections import defaultdict
+-from collections.abc import Awaitable
++from collections.abc import Awaitable, Callable
+ from datetime import datetime, timedelta, timezone
+ from typing import Protocol
+ 
+@@ -129,7 +129,22 @@ def connection_view(secret: Secret) -> dict:
+     }
+ 
+ 
+-async def ensure_fresh(secret: Secret, db: AsyncSession, port: OAuthRefreshPort) -> None:
++PlatformRefresh = Callable[[str, str, dict], dict | None]
++
++
++def _restore(fresh: dict, stored: dict, keys: tuple[str, ...]) -> dict:
++    out = dict(fresh)
++    for key in keys:
++        if key in stored:
++            out[key] = stored[key]
++        else:
++            out.pop(key, None)
++    return out
++
++
++async def ensure_fresh(
++    secret: Secret, db: AsyncSession, port: OAuthRefreshPort, platform: PlatformRefresh | None = None,
++) -> None:
+     """If `secret` is a stale oauth credential, refresh + persist it before it's used. No-op for
+     non-oauth kinds and for still-valid tokens. Raises on a failed refresh (caller decides)."""
+     if secret.kind != "oauth":
+@@ -151,8 +166,11 @@ async def ensure_fresh(secret: Secret, db: AsyncSession, port: OAuthRefreshPort)
+         # The token endpoint is external work. End the read transaction first so a slow provider
+         # never occupies a shared pool slot while this use case waits on the network.
+         await db.commit()
++        outgoing = platform(secret.provider, secret.authorization_method, blob) if platform else None
+         try:
+-            fresh = await port.exchange(blob)
++            fresh = await port.exchange(outgoing or blob)
++            if outgoing is not None:
++                fresh = _restore(fresh, blob, ("client_secret", "token_uri"))
+         except Exception as exc:
+             # Record WHY renewal failed. Without this a revoked refresh_token just 401s on every
+             # call forever with nothing on the connection explaining it.
+diff --git a/src/treg/infra/oauth_refresh.py b/src/treg/infra/oauth_refresh.py
+index 5f8325a08..d6f57fbb0 100644
+--- a/src/treg/infra/oauth_refresh.py
++++ b/src/treg/infra/oauth_refresh.py
+@@ -3,7 +3,6 @@
+ from __future__ import annotations
+ 
+ import time
+-from collections.abc import Callable
+ 
+ import httpx
+ 
+@@ -11,20 +10,12 @@ from ..domain.connections.refresh import _DEFAULT_TOKEN_URI
+ 
+ 
+ class HTTPXOAuthRefreshPort:
+-    def __init__(
+-        self, client: httpx.AsyncClient,
+-        client_secret_for: Callable[[str], str | None] | None = None,
+-    ):
++    def __init__(self, client: httpx.AsyncClient):
+         self.client = client
+-        self.client_secret_for = client_secret_for
+ 
+     async def exchange(self, blob: dict) -> dict:
+         """Exchange the refresh_token for a new access token. Returns an updated blob."""
+         rt, cid, csec = blob.get("refresh_token"), blob.get("client_id"), blob.get("client_secret")
+-        # A connection to one of treg's own apps refreshes with the deployment's current secret, so
+-        # rotating that secret needs no rewrite of every stored connection.
+-        if cid and self.client_secret_for is not None:
+-            csec = self.client_secret_for(cid) or csec
+         if not (rt and cid and csec):
+             raise ValueError("oauth secret missing refresh_token / client_id / client_secret")
+         # TikTok's token endpoint reads `client_key`; the blob records that at exchange time so a
+@@ -64,7 +55,7 @@ class HTTPXOAuthRefreshPort:
+         access = tok.get("access_token")
+         if not access:  # a 200 with an error-shaped body ({"error":"invalid_grant"}) — surface it clearly
+             raise ValueError(f"token endpoint returned no access_token: {tok.get('error') or tok}")
+-        new = dict(blob, client_secret=csec)
++        new = dict(blob)
+         if tried_basic and method is None:  # learned by the retry — remember it for the next refresh
+             new["token_endpoint_auth_method"] = "client_secret_basic"
+         new["access_token"] = new["token"] = access  # update both common key names
+diff --git a/src/treg/oauth.py b/src/treg/oauth.py
+index 500c79222..29ffe1958 100644
+--- a/src/treg/oauth.py
++++ b/src/treg/oauth.py
+@@ -28,8 +28,8 @@ async def exchange_code(pending: PendingOAuth, code: str, client: httpx.AsyncCli
+ 
+ 
+ async def refresh(blob: dict, client: httpx.AsyncClient) -> dict:
+-    return await HTTPXOAuthRefreshPort(client, oauth_providers.registry_client_secret).exchange(blob)
++    return await HTTPXOAuthRefreshPort(client).exchange(blob)
+ 
+ 
+ async def ensure_fresh(secret: Secret, db: AsyncSession, client: httpx.AsyncClient) -> None:
+-    await _ensure_fresh(secret, db, HTTPXOAuthRefreshPort(client, oauth_providers.registry_client_secret))
++    await _ensure_fresh(secret, db, HTTPXOAuthRefreshPort(client), oauth_providers.platform_refresh_blob)
+diff --git a/src/treg/oauth_providers.py b/src/treg/oauth_providers.py
+index 8ef1eb34b..5b5642270 100644
+--- a/src/treg/oauth_providers.py
++++ b/src/treg/oauth_providers.py
+@@ -4086,21 +4086,25 @@ def credentials(provider: OAuthProvider) -> tuple[str, str]:
+     return client_id, client_secret
+ 
+ 
+-def registry_client_secret(client_id: str) -> str | None:
+-    """treg's current client secret for the app `client_id` names, or None when it is not one of
+-    treg's apps (a team that brought its own)."""
+-    if not client_id:
++def platform_refresh_blob(service: str, method: str, blob: dict) -> dict | None:
++    """The blob to refresh one of treg's own connections with: the current client secret, sent only
++    to the provider's own token endpoint. None when the connection is not one of treg's apps, or when
++    its refresh sends no client secret."""
++    provider = REGISTRY.get(service or "")
++    if provider is None or not blob.get("refresh_include_client", True):
++        return None
++    try:
++        profile = provider.profile_for_authorization(method or "")
++    except ValueError:
++        return None
++    if not (profile.client_id_setting and profile.client_secret_setting and profile.token_uri):
+         return None
+     s = get_settings()
+-    for provider in REGISTRY.values():
+-        profiles = [provider] + [provider.profile_for_authorization(m.name)
+-                                 for m in provider.authorization_methods]
+-        for profile in profiles:
+-            if not (profile.client_id_setting and profile.client_secret_setting):
+-                continue
+-            if getattr(s, profile.client_id_setting, "") == client_id:
+-                return getattr(s, profile.client_secret_setting, "") or None
+-    return None
++    client_id = getattr(s, profile.client_id_setting, "") or ""
++    client_secret = getattr(s, profile.client_secret_setting, "") or ""
++    if not (client_id and client_secret) or blob.get("client_id") != client_id:
++        return None
++    return {**blob, "client_secret": client_secret, "token_uri": profile.token_uri}
+ 
+ 
+ def is_configured(provider: OAuthProvider) -> bool:

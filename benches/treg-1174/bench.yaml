@@ -1,0 +1,21 @@
+name: treg-1174
+author: treg dev            # git author of the built repo
+upstream:
+  repo: https://github.com/superdesigndev/treg
+  buggy_pr: 1174
+  fix_pr: 1176
+  paths:
+    - src/treg/oauth.py
+    - src/treg/infra/oauth_refresh.py
+    - src/treg/infra/oauth_exchange.py
+    - src/treg/domain/connections/refresh.py
+    - src/treg/domain/connections/oauth_flow.py
+    - src/treg/domain/connections/authorization.py
+    - src/treg/oauth_providers.py      # cut to four providers
+    - tests/test_oauth_refresh.py      # only the tests that need no app or database
+sequence:                   # one commit per entry, in order
+  - {version: pr01, tag: pr-01, message: "refactor(4b): the call kernel (#214)", date: "2026-08-28T02:47:14", upstream: c78d1bf1d}
+  - {version: pr02, tag: pr-02, message: "feat(instagram): add direct Instagram Login with method-aware Page tools (#295)", date: "2026-09-02T05:05:05", upstream: 70a97ef14}
+  - {version: pr03, tag: pr-03, message: "fix(instagram): gate OAuth scopes by review state (#345)", date: "2026-09-05T10:35:19", upstream: 00e98c865}
+  - {version: pr04, tag: pr-04, message: "chore: run ruff in CI, fix what it finds, and prune useless comments (#1155)", date: "2026-10-22T08:54:25", upstream: 77ebf8ae4}
+  - {version: pr05, tag: pr-05, message: "fix(connections): refresh treg's own OAuth apps with the current env secret (#1174)", date: "2026-10-23T03:31:52", upstream: c0609c5d4}

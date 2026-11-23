@@ -1,0 +1,8 @@
+name: treg
+namespace: SsoBilling
+language: Python
+about: 'the billing module of an API router for agent tools: Stripe top-ups for prepaid balance, and monthly Stripe subscriptions for company SSO'
+source:
+- src/
+concurrent: false
+vocabulary: grows

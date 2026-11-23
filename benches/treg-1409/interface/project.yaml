@@ -1,0 +1,8 @@
+name: treg
+namespace: RoutePaths
+language: Python
+about: 'the expression language an API router uses to map a caller''s request onto each provider''s API and to judge whether a provider''s answer is a miss'
+source:
+- src/
+concurrent: false
+vocabulary: grows

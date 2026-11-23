@@ -73,7 +73,7 @@ impl Repo {
         loop {
             let root = d.join(".fvs");
             if root.join("lean").is_dir() {
-                let project = Project::load(&root.join("lean"))?;
+                let project = Project::read(&root.join("lean"))?;
                 return Ok(Repo { root, project });
             }
             if !d.pop() {
@@ -209,14 +209,15 @@ pub fn fvs_lean() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../lean").canonicalize().unwrap_or_else(|_| PathBuf::from("lean"))
 }
 
-/// `fvs init`: make `.fvs/lean` from an interface folder (project.yaml,
-/// `<Ns>/Events.lean`, `<Ns>/WF.lean`), as a git repo tagged `pr-0`.
+/// `fvs init`: make `.fvs/lean` from an interface folder (project.yaml, and
+/// `<Ns>/Events.lean`, `<Ns>/WF.lean` if the project has them yet; otherwise
+/// the first PR writes them), as a git repo tagged `pr-0`.
 pub fn init(dir: &Path, interface: &Path) -> Result<Repo> {
     let root = dir.join(".fvs");
     if root.exists() {
         bail!("{} already exists", root.display());
     }
-    let project = Project::load(interface)?;
+    let project = Project::read(interface)?;
     let lean = root.join("lean");
     std::fs::create_dir_all(lean.join(LEAN_LIB))?;
     std::fs::write(lean.join(LEAN_LIB).join(".keep"), "")?;
@@ -224,7 +225,8 @@ pub fn init(dir: &Path, interface: &Path) -> Result<Repo> {
     let src = interface.join(&project.namespace);
     let dst = lean.join(&project.namespace);
     std::fs::create_dir_all(&dst)?;
-    for e in std::fs::read_dir(&src)?.flatten() {
+    std::fs::write(dst.join(".keep"), "")?;
+    for e in std::fs::read_dir(&src).into_iter().flatten().flatten() {
         if e.path().extension().is_some_and(|x| x == "lean") {
             std::fs::copy(e.path(), dst.join(e.file_name()))?;
         }
@@ -232,7 +234,7 @@ pub fn init(dir: &Path, interface: &Path) -> Result<Repo> {
     let fl = fvs_lean();
     std::fs::copy(fl.join("lean-toolchain"), lean.join("lean-toolchain"))?;
     std::fs::write(lean.join("lakefile.lean"), lakefile(&fl, &project.namespace))?;
-    std::fs::write(lean.join(".gitignore"), ".lake/\nFvsCheck*.lean\n")?;
+    std::fs::write(lean.join(".gitignore"), ".lake/\nFvsCheck*.lean\nFvsGraph.lean\n")?;
     let repo = Repo { root, project };
     repo.save_locks(&Locks::new())?;
     std::fs::create_dir_all(lean.join("records"))?;

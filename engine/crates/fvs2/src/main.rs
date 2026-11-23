@@ -12,9 +12,11 @@
 //! fvs verdict                          merge or stop, recorded and tagged
 //! fvs log                              one line per PR
 //! fvs promises                         every promise and where it stands
+//! fvs graph                            what each promise rests on, read from Lean
 //! ```
 
 mod check;
+mod graph;
 mod lean;
 mod repo;
 
@@ -72,6 +74,13 @@ enum Cmd {
     Log,
     /// Every promise, when it was made, and where it stands.
     Promises,
+    /// How to write the model, promises, invariants and proofs.
+    Guide,
+    /// What each promise, proof and lemma uses, read from Lean.
+    Graph {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -98,6 +107,10 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let here = cli.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    if let Cmd::Guide = &cli.cmd {
+        print!("{}", include_str!("guide.md"));
+        return Ok(());
+    }
     if let Cmd::Init { interface } = &cli.cmd {
         let r = repo::init(&here, interface)?;
         println!("Made {} for {}. Next: `fvs pr open 1 --ticket <file>`.", r.root.display(), r.project.describe());
@@ -105,7 +118,7 @@ fn run() -> Result<()> {
     }
     let repo = Repo::find(&here)?;
     match cli.cmd {
-        Cmd::Init { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Guide => unreachable!(),
         Cmd::Pr { cmd: PrCmd::Open { pr, ticket, title, changed } } => pr_open(&repo, pr, &ticket, title, changed),
         Cmd::Status => status(&repo),
         Cmd::Check { json } => {
@@ -123,6 +136,19 @@ fn run() -> Result<()> {
         Cmd::Verdict { give_up } => verdict(&repo, give_up),
         Cmd::Log => log(&repo),
         Cmd::Promises => promises(&repo),
+        Cmd::Graph { json } => {
+            let broken: std::collections::BTreeSet<String> = match last_check(&repo)? {
+                Some(r) => r.broken.iter().map(|b| lean::module_of(&b.file)).chain(r.blocked.keys().cloned()).collect(),
+                None => Default::default(),
+            };
+            let g = graph::graph(&repo, &broken)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&g)?);
+            } else {
+                print!("{}", g.render());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -196,7 +222,10 @@ fn status(repo: &Repo) -> Result<()> {
     };
     let Some(r) = fresh else {
         let unchanged = pr.changed.as_ref().is_some_and(|c| modeled(repo, c).is_empty());
-        if repo.names("").is_empty() && !repo.graph().join("Model.lean").exists() {
+        let ns = &repo.project.namespace;
+        if !repo.project.has_vocabulary(&repo.lean()) {
+            println!("No event vocabulary yet. Next: write .fvs/lean/{ns}/Events.lean and {ns}/WF.lean (`fvs2 guide`, \"The event vocabulary\"), then Graph/Model.lean and promises, then `fvs2 check`.");
+        } else if !repo.graph().join("Model.lean").exists() {
             println!("No model yet. Next: write Graph/Model.lean for the code (see the conventions), then promises for the ticket, then `fvs check`.");
         } else if unchanged {
             println!("Next: `fvs check` (it should reuse everything), then `fvs verdict`.");
@@ -276,9 +305,9 @@ fn next_step(r: &Report, v: &Verdict) -> String {
     match v {
         Verdict::NeedsWork { todo } => format!("{}, then `fvs check`.", todo[0]),
         _ => {
-            let unproved: Vec<&str> = r.promises.iter().filter(|p| p.new && p.proof != Proof::Proved).map(|p| p.name.as_str()).collect();
+            let unproved: Vec<&str> = r.promises.iter().filter(|p| !p.new && p.proof != Proof::Proved).map(|p| p.name.as_str()).collect();
             if !unproved.is_empty() && !matches!(v, Verdict::Stop { .. }) {
-                format!("prove {} (Graph/Proofs/<name>.lean, `theorem holds`), or `fvs verdict` to accept small-case checks.", unproved.join(", "))
+                format!("try to repair the proofs of {} first; if you can't, the verdict accepts their small-case checks.", unproved.join(", "))
             } else {
                 "`fvs verdict`.".into()
             }
@@ -327,16 +356,12 @@ fn show(repo: &Repo, name: &str) -> Result<()> {
     bail!("no declaration named {name}")
 }
 
-fn normalize(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
-}
-
 fn change(repo: &Repo, promise: &str, quote: &str) -> Result<()> {
     let mut pr = need_pr(repo)?;
     if !repo.locks()?.contains_key(promise) {
         bail!("{promise} is not a locked promise; new promises need no declaration");
     }
-    if quote.trim().len() < 10 || !normalize(&pr.ticket).contains(&normalize(quote)) {
+    if !check::quote_ok(&pr.ticket, quote) {
         bail!("the quote must be a sentence copied from the ticket");
     }
     pr.changes.retain(|c| c.promise != promise);
@@ -369,7 +394,7 @@ fn verdict(repo: &Repo, give_up: bool) -> Result<()> {
     // Lock new and changed promises on merge.
     if word == "merge" {
         let mut locks = repo.locks()?;
-        for c in &pr.changes {
+        for c in pr.changes.iter().filter(|c| check::quote_ok(&pr.ticket, &c.quote)) {
             locks.remove(&c.promise);
         }
         for p in &r.promises {

@@ -93,7 +93,7 @@ pub enum Verdict {
 pub fn check(repo: &Repo, pr: &OpenPr) -> Result<Report> {
     let dir = repo.lean();
     let mut r = Report { pr: pr.pr, tree: repo.tree_hash()?, ..Default::default() };
-    r.hygiene = hygiene(repo)?;
+    r.hygiene = hygiene(repo, &pr.base)?;
 
     let b = lean::build(&dir)?;
     let mut modules = vec![];
@@ -138,6 +138,10 @@ pub fn check(repo: &Repo, pr: &OpenPr) -> Result<Report> {
         r.other.push(format!("lake build failed:\n{}", b.tail));
     }
     let model_mod = format!("{LEAN_LIB}.Model");
+    let ns = &repo.project.namespace;
+    if !repo.project.has_vocabulary(&dir) {
+        r.model.push(format!("no event vocabulary yet: write {ns}/Events.lean and {ns}/WF.lean (see `fvs2 guide`)"));
+    }
     if !modules.contains(&model_mod) {
         r.model.push("missing: write Graph/Model.lean".into());
     } else if failed.contains(&model_mod) && r.model.is_empty() {
@@ -147,7 +151,9 @@ pub fn check(repo: &Repo, pr: &OpenPr) -> Result<Report> {
 
     // Promises: locked ones and the files now present.
     let locks = repo.locks()?;
-    let declared: BTreeSet<&str> = pr.changes.iter().map(|c| c.promise.as_str()).collect();
+    // A change counts only if its quote is really in the ticket (the state file
+    // is in the agent's folder, so it is checked again here).
+    let declared: BTreeSet<&str> = pr.changes.iter().filter(|c| quote_ok(&pr.ticket, &c.quote)).map(|c| c.promise.as_str()).collect();
     let present = repo.names("Promises");
     for (name, lock) in &locks {
         let changed = repo.promise_hash(name).as_deref() != Some(lock.hash.as_str());
@@ -308,6 +314,15 @@ pub fn check(repo: &Repo, pr: &OpenPr) -> Result<Report> {
     Ok(r)
 }
 
+pub fn normalize(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// A change's quote must be a sentence copied from the ticket.
+pub fn quote_ok(ticket: &str, quote: &str) -> bool {
+    quote.trim().len() >= 10 && normalize(ticket).contains(&normalize(quote))
+}
+
 /// What the checks say about the PR.
 pub fn verdict(r: &Report, pr: &OpenPr) -> Verdict {
     let mut todo = vec![];
@@ -347,6 +362,11 @@ pub fn verdict(r: &Report, pr: &OpenPr) -> Verdict {
         match &p.proof {
             Proof::Proved => {}
             Proof::Rejected { why } => todo.push(format!("{}: proof rejected: {why}", p.name)),
+            // A new promise comes with its proof. Only an old proof that a PR
+            // broke may fall back to the small-case check.
+            _ if p.new && !matches!(p.bounded, Bounded::Counterexample { .. }) => {
+                todo.push(format!("{}: a new promise needs a proof (Graph/Proofs/{}.lean, `theorem holds`)", p.name, p.name))
+            }
             _ if matches!(p.bounded, Bounded::Ok { .. }) => notes.push(format!("{}: checked on small cases only, not proved", p.name)),
             _ => {}
         }
@@ -360,7 +380,7 @@ pub fn verdict(r: &Report, pr: &OpenPr) -> Verdict {
     }
 }
 
-fn hygiene(repo: &Repo) -> Result<Vec<String>> {
+fn hygiene(repo: &Repo, base: &str) -> Result<Vec<String>> {
     let re = Regex::new(r"\b(sorry|admit|native_decide|implemented_by|extern|unsafe|debug\.skipKernelTC)\b|^\s*axiom\s").unwrap();
     let mut files = vec![];
     crate::repo::walk(&repo.graph(), &mut files);
@@ -377,6 +397,19 @@ fn hygiene(repo: &Repo) -> Result<Vec<String>> {
             }
         }
     }
+    // The interface may only grow: every old line stays, in order, and the
+    // definition of WF stays exactly as it was.
+    let ns = &repo.project.namespace;
+    for f in [format!("{ns}/Events.lean"), format!("{ns}/WF.lean"), "project.yaml".to_string()] {
+        let old = repo.git(&["show", &format!("{base}:{f}")]).unwrap_or_default();
+        let new = std::fs::read_to_string(repo.lean().join(&f)).unwrap_or_default();
+        if let Some(l) = first_missing(&old, &new) {
+            out.push(format!("{f}: the interface may only grow, but this line was changed or removed: `{l}`"));
+        }
+        if f.ends_with("WF.lean") && !old.trim().is_empty() && wf_def(&old) != wf_def(&new) {
+            out.push(format!("{f}: `def WF` must stay as it is; add cases to its helpers instead"));
+        }
+    }
     for f in ["lakefile.lean", "lean-toolchain"] {
         let base = repo.git(&["show", &format!("pr-0:{f}")]).unwrap_or_default();
         if std::fs::read_to_string(repo.lean().join(f)).unwrap_or_default() != base {
@@ -384,6 +417,43 @@ fn hygiene(repo: &Repo) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+fn nonblank(s: &str) -> Vec<&str> {
+    s.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect()
+}
+
+/// The first line of `old` that is not kept, in order, in `new`.
+fn first_missing<'a>(old: &'a str, new: &str) -> Option<&'a str> {
+    let n = nonblank(new);
+    let mut j = 0;
+    for l in nonblank(old) {
+        while j < n.len() && n[j] != l {
+            j += 1;
+        }
+        if j == n.len() {
+            return Some(l);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The text of `def WF` up to the next top-level line.
+fn wf_def(src: &str) -> String {
+    let mut out = vec![];
+    let mut inside = false;
+    for l in src.lines() {
+        if l.starts_with("def WF") {
+            inside = true;
+        } else if inside && !l.starts_with(' ') && !l.trim().is_empty() {
+            break;
+        }
+        if inside {
+            out.push(l.trim_end());
+        }
+    }
+    out.join("\n").trim_end().to_string()
 }
 
 /// Code of one line without `--` comments and `/- -/` blocks (tracking depth).
@@ -499,6 +569,16 @@ mod tests {
         assert_eq!(axioms(t, "Graph.Proofs.A.holds").unwrap(), vec!["propext", "sorryAx"]);
         assert_eq!(axioms(t, "Graph.Proofs.B.holds").unwrap(), Vec::<String>::new());
         assert!(axioms(t, "Graph.Proofs.C.holds").is_none());
+    }
+
+    #[test]
+    fn interface_may_only_grow() {
+        let old = "inductive Ext where\n  | a\n  | b\n";
+        assert_eq!(first_missing(old, "inductive Ext where\n  | a\n  /-- new -/\n  | c\n  | b\n"), None);
+        assert_eq!(first_missing(old, "inductive Ext where\n  | b\n"), Some("  | a"));
+        let wf = "def wf : Nat := 1\n\ndef WF (e : Nat) : Prop := wf = e\n\ninstance : X := y\n";
+        assert_eq!(wf_def(wf), "def WF (e : Nat) : Prop := wf = e");
+        assert_ne!(wf_def(wf), wf_def(&wf.replace("wf = e", "True")));
     }
 
     #[test]

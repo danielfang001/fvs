@@ -631,6 +631,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fvs2-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fvs-core",
+ "fvs-eval",
+ "fvs-llm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

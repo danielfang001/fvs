@@ -109,25 +109,31 @@ changes step `take`, `fvs` shows which lemmas and promises rest on it.
 
 ## 5. One PR, as the commands an agent runs
 
+Built as `fvs2` (renamed `fvs` once v1 is retired). State lives in `.fvs/` the
+way git keeps `.git/`: `.fvs/PR` is the open PR, `.fvs/lean/` is a git repo
+with one commit per verdict, tagged `pr-<n>` (merged) or `stop/pr-<n>`.
+
 ```
-fvs pr open --base <ref> --head <ref> --ticket <file>
-fvs status              what changed, what is broken, what to do next
-fvs model check         compile the model; well-formed; every event reachable
-fvs reuse               compile all old proofs on the new model; list what broke
-fvs show <name>         statement, proof, Lean error, what depends on it
-fvs check               rule 1 and rule 2 on everything (below)
-fvs change <promise> --quote "<ticket sentence>"
-fvs verdict             merge or stop, with the evidence; commits and tags
+fvs2 init --interface <dir>     make .fvs from project.yaml and the event vocabulary
+fvs2 pr open <n> --ticket <file> [--changed a,b]
+fvs2 status                     what changed, what broke, what to do next
+fvs2 check                      compile, reuse old proofs, check every promise
+fvs2 show <name>                a declaration, its last error, what imports it
+fvs2 change <promise> --quote "<ticket sentence>"
+fvs2 verdict                    merge or stop, recorded, committed and tagged
+fvs2 log | promises | graph | guide
 ```
 
-Read-only: `fvs promises`, `fvs history <promise>`, `fvs graph --json`.
+`fvs2 status` is the state machine. Real output from the toy project
+(`examples/counter`), after a PR changed `reset()`:
 
-`fvs status` is the state machine. Examples of what it prints:
-- "PR 7 open. Changed files toolq/pool.py. Next: update Model.lean, then run
-  `fvs model check`."
-- "Model checks pass. 3 of 41 lemmas broke: Inv_take, Inv_requeue,
-  Fifo_take. Next: fix them (`fvs show Inv_take`), then `fvs check`."
-- "Nothing modeled changed. Next: `fvs verdict`."
+```
+Promises: 2 (0 proved, 2 checked on small cases only)
+  NeverAbove [old] proof waits on Graph.Inv.Count; no breaking run in small cases
+Broken declarations (1): the rest compiled as they were.
+  Graph.Inv.Count.reset (Graph/Inv/Count.lean:63): Dependent elimination failed
+Next: repair Graph.Inv.Count.reset: `fvs show Graph.Inv.Count.reset`, edit, then `fvs check`.
+```
 
 ## 6. The rules `fvs check` applies
 
@@ -186,18 +192,18 @@ in git before anything is removed.
 
 Each step ends with a check that must pass before the next.
 
-1. **Toy project, no AI.** A small hand-written project (a bounded counter
+1. **Toy project, no AI.** Done (`examples/counter/run.sh`). A small hand-written project (a bounded counter
    with a reset, 3 PRs) with a model, two invariants, per-step lemmas and two
    promises, all written by hand. Commands: `pr open`, `status`, `model
    check`, `reuse`, `check`, `verdict`.
    Check: a PR that only changes a constant reuses every proof; a PR that
    changes one step reports exactly that step's lemmas broken; a PR that
    breaks a promise is stopped with a run that shows it.
-2. **The per-step template.** A Lean tactic in `Fvs` that writes the
+2. **The per-step template.** Done: `Fvs.Inv`, `fvs_steps`, `fvs2 graph`. A Lean tactic in `Fvs` that writes the
    combining proof from per-step lemmas by name; `fvs graph` from Lean's
    constant lists.
    Check: on the toy project, editing one step marks exactly its lemmas.
-3. **An agent drives it.** `fvs-bench` starts a coding agent whose shell can
+3. **An agent drives it.** `fvs2-bench` starts a coding agent whose shell can
    run only `fvs` and whose edits are confined to `.fvs/lean/`.
    Check: toolq PRs 1 to 3 finish with verdicts.
 4. **toolq cost curve.** All 8 PRs; plot cost per PR next to v1's.

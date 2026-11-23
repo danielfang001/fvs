@@ -1,0 +1,17 @@
+[package]
+name = "fvs2-bench"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "fvs2-bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fvs-core.workspace = true
+fvs-eval.workspace = true
+fvs-llm.workspace = true

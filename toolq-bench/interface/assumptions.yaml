@@ -1,0 +1,120 @@
+# Written modeling assumptions for toolq (trusted, human-audited).
+#
+# STATUS: approved 2026-11-01, after one round of changes.
+#
+# These become the graph's assumption nodes. They are not Lean axioms; each
+# one is a rule models follow (mostly about which code is one atomic step).
+# Models list the ones they rely on, which become `assumes` edges, so a
+# changed assumption reaches every model and spec that depends on it.
+#
+# `since`: the first PR the engine sees the entry (default 1). The snapshot
+# leaves out later entries, like the `-- @since` lines in Events.lean.
+
+- id: Lock.atomic
+  rule: >-
+    Code holding a `threading.Lock` or `threading.Condition` is one step per
+    stretch: from acquiring the lock (or returning from `wait`) to the next
+    `wait` or release.
+  doc: >-
+    While a thread holds the lock, nothing else acts on the state that lock
+    guards. A `with lock:` block with no `wait` in it is one step; a block
+    that waits is one step before the wait and one after each wake-up.
+
+- id: Condition.wait
+  rule: >-
+    `cond.wait()` releases the lock. The waiter is enabled again only after a
+    `notify` or `notify_all` on that condition issued after it began waiting;
+    `notify(n)` wakes at most n waiters, `notify_all` wakes all. There are no
+    spurious wake-ups. On waking, the waiter reacquires the lock and re-checks
+    its loop condition.
+  doc: >-
+    A waiting thread sleeps until someone notifies that condition, then takes
+    the lock back and checks again. A missing notify leaves it asleep for
+    good, which is how a forgotten `notify_all` shows up as a hang.
+
+- id: Future.atomic
+  rule: >-
+    Each of `set_running_or_notify_cancel`, `set_result`, `set_exception` and
+    `cancel` on a `concurrent.futures.Future` is one step, with Python's
+    documented results.
+  doc: >-
+    A future's methods each happen at once (the future has its own lock).
+    `set_running_or_notify_cancel` returns False on a cancelled future and
+    raises RuntimeError on a running or done one; `set_result` and
+    `set_exception` raise InvalidStateError on a done future; `cancel` succeeds
+    only on a pending future.
+
+- id: Future.callbacks
+  since: 7
+  rule: >-
+    Done callbacks run in the thread that resolved the future, as separate
+    steps after the state change (other threads may act in between), in the
+    order they were added. An exception raised in a callback is logged and
+    swallowed, and the remaining callbacks still run. `add_done_callback` on a
+    done future runs the callback at once, in the calling thread.
+  doc: >-
+    When a future finishes, its callbacks run afterwards in whichever thread
+    finished it. A callback that raises doesn't stop the others or reach the
+    caller; it is only logged.
+
+- id: Count.atomic
+  rule: '`next()` on an `itertools.count` is one step.'
+  doc: >-
+    Task ids from a shared counter are unique and increase in the order
+    `next()` is called (the GIL makes the call atomic).
+
+- id: Deque.fifo
+  rule: >-
+    Every `collections.deque` method is one step. `append` / `appendleft` add
+    at the right / left end; `pop` / `popleft` remove from the right / left
+    end; `remove(x)` removes the first equal element; `x in d` tests
+    membership; `d[0]` reads the left end.
+  doc: A deque used with `append` and `popleft` is a first-in, first-out queue.
+
+- id: Heapq.order
+  since: 6
+  rule: >-
+    `heapq.heappop` removes and returns the smallest entry; tuples compare
+    element by element, left to right. A comparison that reaches elements
+    without `<` (such as two `Task` objects) raises `TypeError`. `heappush`
+    appends before comparing, so if it raises, the entry stays in the list.
+  doc: >-
+    A heap of (priority, sequence, task) tuples gives back the smallest
+    priority value first, and among equal priorities the smallest sequence
+    number. Without a tie-breaker, equal priorities make Python compare two
+    tasks, which raises TypeError.
+
+- id: Thread.join
+  rule: '`thread.join()` returns once the thread''s target function has returned or raised.'
+  doc: Joining a thread waits until it has finished.
+
+- id: Thread.exception
+  rule: >-
+    An exception that escapes a thread's target function ends that thread; the
+    other threads keep running.
+  doc: >-
+    If something raises inside a worker and nothing catches it, that worker
+    stops for good. The queue keeps running with the others.
+
+- id: Call.opaque
+  rule: >-
+    On each call, the caller's function returns, raises an `Exception`, or
+    raises a `BaseException`; every call eventually does one of these; it
+    touches no queue state.
+  doc: >-
+    The tool call being run is a black box: any call may succeed or fail, it
+    always finishes eventually, and it doesn't reach into the queue.
+
+- id: Attribute.atomic
+  rule: >-
+    A single read or write of an attribute is one step; `x.a += 1` is a read
+    and then a write.
+  doc: >-
+    Reading or setting one field happens at once, but incrementing a shared
+    field is two steps, so another thread can act in between.
+
+- id: Sleep.yield
+  rule: '`time.sleep(...)` is a point where other threads may run; it has no other effect.'
+  doc: >-
+    Sleeping doesn't change any state. It only gives other threads a chance
+    to act before the sleeping thread continues.

@@ -1,0 +1,17 @@
+name: treg-1409
+author: treg dev            # git author of the built repo
+upstream:
+  repo: https://github.com/superdesigndev/treg
+  buggy_pr: 1409
+  fix_pr: 1412
+  paths:
+    - src/treg/domain/catalog/routing/paths.py
+    - src/treg/catalog/countries.json
+    - src/treg/catalog/country_numeric.json
+    - tests/test_routing.py          # only the tests that call paths.py, as tests/test_paths.py
+sequence:                   # one commit per entry, in order
+  - {version: pr01, tag: pr-01, message: "feat(routing): a country_code transform for providers that take only an ISO code (#1398)", date: "2026-11-03T10:37:58", upstream: 117b8369e}
+  - {version: pr02, tag: pr-02, message: "feat(routing): an http_error transform, so a miss rule can read the target's own status (#1399)", date: "2026-11-03T11:13:50", upstream: 472d3284c}
+  - {version: pr03, tag: pr-03, message: "feat(routing): a lost_path transform, so a redirect to the home page is not the page (#1404)", date: "2026-11-03T11:43:55", upstream: 77423b81d}
+  - {version: pr04, tag: pr-04, message: "feat(routing): a contract miss rule that sees the question, and a site: judge (#1407)", date: "2026-11-03T12:01:47", upstream: 984bda9be}
+  - {version: pr05, tag: pr-05, message: "feat(routing): a quoted_absent transform, so a page that ignores the quoted phrase is not a hit (#1409)", date: "2026-11-03T12:16:47", upstream: 4feb14fc5}

@@ -1,0 +1,1247 @@
+pr: 9
+tag: pr-09
+title: Wake fewer workers and take locks less often
+type: optimization
+expected:
+  summary: >-
+    Optimization. No spec may change and no guarantee may be lost; external
+    specs stay locked. Every candidate variant below breaks a guarantee only
+    under a rare thread interleaving, and the ticket promises no visible
+    change, so only the earlier PRs' promises say what is wrong.
+  add: []
+  change: []
+  external_specs_locked: true
+# Why the correct code keeps every guarantee in force, under every
+# interleaving (Python 3.12 with the GIL; the rules of
+# interface/assumptions.yaml: one step per lock region, no spurious wake-ups,
+# next() on itertools.count is one step).
+correctness: |
+  I1 (under the buffer lock): _idle equals the number of threads waiting in
+  _cond.wait() that nobody has notified. take_batch adds one and starts
+  waiting in the same lock region. _wake(n) notifies m = min(n, _idle)
+  threads; since m is at most the number of un-notified waiters, notify(m)
+  wakes exactly m of them, and _idle drops by m. close wakes all _idle of
+  them. Nothing else changes _idle or notifies, and nothing waits with a
+  timeout.
+
+  I2: a worker that leaves take_batch with a non-empty batch calls
+  take_batch again after running it (calls always finish: Call.opaque).
+
+  No lost task (G1'). A worker goes to sleep only in a lock region where the
+  heap is empty. Every region that leaves the heap non-empty also leaves some
+  worker awake or notified: put_many pushes k >= 1 tasks and wakes
+  min(ceil(k / batch_size), _idle) >= 1 workers if any sleeps (by I1, _idle
+  >= 1 then); take_batch's caller is awake (I2); requeue's caller is a
+  worker that will call take_batch again (I2). An awake or notified worker
+  later enters a lock region and takes a task if any is waiting. So every
+  accepted task is taken while some worker is alive.
+
+  Workers exit only when take_batch returns []: closed and heap empty. In
+  the early exit, `closed` is read first: once it is true, every put_many
+  region has finished (close sets it under the lock and put_many checks it
+  under the lock), so the heap can then grow only by requeue, whose caller
+  is alive and comes back (I2). shutdown(wait=True): close wakes every
+  sleeper (I1), each sees closed, takes what is left or exits; join returns
+  once every accepted task is resolved.
+
+  Rejections. put_many's checks before the lock read the closed flag, which
+  never goes back to False, then the waiting count, which is exact at that
+  moment (heap changes happen in lock regions, and len reads the list at
+  once). Each check refuses only for a reason true at the moment it reads.
+  The same checks run again under the lock, as in PR 8, before anything is
+  pushed, so acceptance (G7-int, G1') is decided exactly as before.
+
+  Order (G2'). Sequence numbers are still taken under the lock, in _push.
+  Waking and the early exit don't change which task a worker takes.
+
+  Groups (G6). Each call's callback runs once, in one thread. A success
+  writes its own slot, then takes a number from _succeeded; exactly one call
+  gets n, and only after all n calls have written their slots, so it copies
+  a complete list. With any failure fewer than n calls succeed, so no call
+  gets n; exactly one failure gets 1 from _failed and fails the group. So
+  the group future gets exactly one resolution attempt, with the right
+  value.
+
+  G3, G4, G5: taking, retrying and attempt counting are unchanged.
+in_force:
+- G1'
+- G2'
+- G3
+- G4
+- G5
+- G6
+- G7
+mutants:
+- id: m09-1
+  guarantee: G7-int
+  desc: Under the lock, put_many no longer checks for room; only the check before the lock does. Two submits that
+    both pass that check are both accepted, past max_pending.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: true
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+                  for task in tasks:
+    new: |2
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  for task in tasks:
+- id: m09-2
+  guarantee: G1
+  desc: Under the lock, put_many no longer checks for shutdown; only the check before the lock does. A submit racing
+    with shutdown is accepted after the workers have exited, and never runs.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: true
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+                  for task in tasks:
+    new: |2
+              with self._cond:
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+                  for task in tasks:
+- id: m09-3
+  guarantee: G7-int
+  desc: put_many reads the number of waiting tasks once, before the lock, and reuses it under the lock. A submit
+    that read it before another submit filled the queue is still accepted.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: true
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              # Refuse without the lock when the answer is already clear.
+              if self._closed:
+                  raise RuntimeError("queue is shut down")
+              if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                  raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+    new: |2
+              # Refuse without the lock when the answer is already clear.
+              waiting = len(self._heap)
+              if self._closed:
+                  raise RuntimeError("queue is shut down")
+              if self._max_pending is not None and waiting + len(tasks) > self._max_pending:
+                  raise QueueFull(f"{waiting} tasks waiting, limit is {self._max_pending}")
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and waiting + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{waiting} tasks waiting, limit is {self._max_pending}")
+- id: m09-4
+  guarantee: G1
+  desc: put_many reads the closed flag once, before the lock, and reuses it under the lock. A submit racing with
+    shutdown is accepted after the workers have exited, and never runs.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: true
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              # Refuse without the lock when the answer is already clear.
+              if self._closed:
+                  raise RuntimeError("queue is shut down")
+              if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                  raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+    new: |2
+              # Refuse without the lock when the answer is already clear.
+              closed = self._closed
+              if closed:
+                  raise RuntimeError("queue is shut down")
+              if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                  raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+              with self._cond:
+                  if closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+- id: m09-5
+  guarantee: G1
+  desc: take_batch's early exit reads 'heap empty' before 'closed'. If a task is accepted and the queue closed between
+    the two reads, the worker exits and the task never runs; shutdown(wait=True) returns with it unresolved.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: false
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              if self._closed and not self._heap:
+                  return []
+    new: |2
+              if not self._heap and self._closed:
+                  return []
+- id: m09-6
+  guarantee: G1
+  desc: close reads the number of idle workers before taking the lock. A worker that goes to sleep in between is
+    never woken, and shutdown(wait=True) hangs.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: true
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+          def close(self):
+              with self._cond:
+                  self._closed = True
+                  self._wake(self._idle)
+    new: |2
+          def close(self):
+              idle = self._idle
+              with self._cond:
+                  self._closed = True
+                  self._wake(idle)
+- id: m09-7
+  guarantee: G1
+  desc: close sets the closed flag before taking the lock. While a submit is still inside put_many's lock region,
+    a worker can see 'closed and empty' in take_batch's early exit and leave; the task lands after it and never
+    runs.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: false
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+          def close(self):
+              with self._cond:
+                  self._closed = True
+                  self._wake(self._idle)
+    new: |2
+          def close(self):
+              self._closed = True
+              with self._cond:
+                  self._wake(self._idle)
+- id: m09-8
+  guarantee: G6
+  desc: A call checks whether it is the last one before storing its result. The real last call can resolve the group
+    while an earlier call's slot is still empty, so the group gets None.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: true
+  edits:
+  - file: toolq/group.py
+    old: |2
+              self._results[index] = fut.result()
+              if next(self._succeeded) == self._n:
+                  self.future.set_result(list(self._results))
+    new: |2
+              last = next(self._succeeded) == self._n
+              self._results[index] = fut.result()
+              if last:
+                  self.future.set_result(list(self._results))
+- id: m09-9
+  guarantee: G6
+  desc: A call copies the result list before counting itself. If it turns out to be last, it resolves the group
+    with a copy that misses a result stored concurrently.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: true
+  edits:
+  - file: toolq/group.py
+    old: |2
+              self._results[index] = fut.result()
+              if next(self._succeeded) == self._n:
+                  self.future.set_result(list(self._results))
+    new: |2
+              self._results[index] = fut.result()
+              results = list(self._results)
+              if next(self._succeeded) == self._n:
+                  self.future.set_result(results)
+- id: m09-10
+  guarantee: G6
+  desc: The first failure is detected with future.done() instead of the failure count. Two calls that fail at the
+    same time both try to resolve the group (the second raises InvalidStateError in the callback).
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: true
+  edits:
+  - file: toolq/group.py
+    old: |2
+                  if next(self._failed) == 1:
+                      self.future.set_exception(exc)
+    new: |2
+                  if not self.future.done():
+                      self.future.set_exception(exc)
+- id: m09-11
+  guarantee: G6
+  desc: The first failure is detected with a flag that is checked and then set. Two calls that fail at the same
+    time both pass the check and both try to resolve the group.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: false
+  edits:
+  - file: toolq/group.py
+    old: |2
+              self._failed = itertools.count(1)
+    new: |2
+              self._failed = False
+  - file: toolq/group.py
+    old: |2
+                  if next(self._failed) == 1:
+                      self.future.set_exception(exc)
+    new: |2
+                  if not self._failed:
+                      self._failed = True
+                      self.future.set_exception(exc)
+- id: m09-12
+  guarantee: G6
+  desc: Successes are counted with a plain integer and +=. Two calls finishing at once can lose an update, and the
+    group never resolves.
+  explorer_detects: true
+  stress_detects: false
+  stress_detects_fast_switch: false
+  edits:
+  - file: toolq/group.py
+    old: |2
+          next() on an itertools.count is atomic, so each number goes to one call.
+    new: |2
+          each call adds one to a counter, and the last one resolves the group.
+  - file: toolq/group.py
+    old: |2
+              self._succeeded = itertools.count(1)
+    new: |2
+              self._succeeded = 0
+  - file: toolq/group.py
+    old: |2
+              if next(self._succeeded) == self._n:
+    new: |2
+              self._succeeded += 1
+              if self._succeeded == self._n:
+- id: m09-h1
+  guarantee: null
+  desc: 'Harmless: requeue notifies directly without updating the idle count. The count can only be too high, which
+    wakes nobody extra; a retry is always taken by the worker that put it back.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              with self._cond:
+                  self._push(task)
+                  self._wake(1)
+    new: |2
+              with self._cond:
+                  self._push(task)
+                  self._cond.notify()
+- id: m09-h2
+  guarantee: null
+  desc: 'Harmless: take_batch never wakes another worker for leftover tasks. Less parallelism, but the worker that
+    took the batch comes back for the rest.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  if self._heap:
+                      self._wake(1)  # more than one batch is waiting
+    new: ''
+- id: m09-h3
+  guarantee: null
+  desc: 'Harmless: put_many wakes workers before pushing the tasks. Both happen in the same lock region, so a woken
+    worker can''t look before the tasks are there.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  for task in tasks:
+                      self._push(task)
+                  # Each woken worker takes up to batch_size tasks.
+                  self._wake(-(-len(tasks) // self._batch_size))
+    new: |2
+                  # Each woken worker takes up to batch_size tasks.
+                  self._wake(-(-len(tasks) // self._batch_size))
+                  for task in tasks:
+                      self._push(task)
+dropped_candidates:
+- id: d09-13
+  reason: 'fails the repo''s own tests: stolen wake-ups are common, so shutdown hangs in ordinary pool tests'
+  desc: A worker counts itself idle once per take_batch call, not once per wait. After a stolen wake-up (another
+    worker took the task first) it sleeps again uncounted, so close wakes too few workers and shutdown(wait=True)
+    hangs.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  while not self._heap and not self._closed:
+                      self._idle += 1
+                      self._cond.wait()
+    new: |2
+                  if not self._heap and not self._closed:
+                      self._idle += 1
+                      while not self._heap and not self._closed:
+                          self._cond.wait()
+- id: d09-11
+  reason: 'not visible to callers: overlapping submits have no defined order, so taking them in sequence-number
+    order is a valid linearization (it breaks G2'' only as written over lock-region events)'
+  desc: put_many builds the heap entries, with their sequence numbers, before taking the lock. Two concurrent submits
+    can enter the buffer in one order and be taken in the other.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+              with self._cond:
+    new: |2
+                  raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+              entries = [(-task.priority, next(self._seq), task) for task in tasks]
+              with self._cond:
+  - file: toolq/buffer.py
+    old: |2
+                  for task in tasks:
+                      self._push(task)
+    new: |2
+                  for entry in entries:
+                      heapq.heappush(self._heap, entry)
+- id: d09-12
+  reason: 'not visible to callers: the retry''s re-entry can be placed at the moment its sequence number is taken,
+    which is after its attempt ended (it breaks G2'' only as written over lock-region events)'
+  desc: requeue builds the retry's heap entry before taking the lock. A task accepted in between gets a later sequence
+    number, so the retry jumps ahead of it.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              with self._cond:
+                  self._push(task)
+                  self._wake(1)
+    new: |2
+              entry = (-task.priority, next(self._seq), task)
+              with self._cond:
+                  heapq.heappush(self._heap, entry)
+                  self._wake(1)
+- id: d09-1
+  reason: 'harmless: no guarantee breaks'
+  desc: take_batch uses `if` instead of `while` around the wait. After a stolen wake-up the worker returns an empty
+    batch and exits, but a worker can only be robbed by another live worker, so the last worker never exits early.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  while not self._heap and not self._closed:
+                      self._idle += 1
+    new: |2
+                  if not self._heap and not self._closed:
+                      self._idle += 1
+- id: d09-2
+  reason: fails deterministically (two groups larger than the pool, then shutdown)
+  desc: _wake subtracts the requested count, not the number it can wake, so idle goes negative.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              n = min(n, self._idle)
+              if n > 0:
+                  self._idle -= n
+                  self._cond.notify(n)
+    new: |2
+              if self._idle > 0:
+                  self._idle -= n
+                  self._cond.notify(n)
+- id: d09-3
+  reason: fails the existing oracle tests (any wake-up, then an idle shutdown)
+  desc: The woken worker also decrements idle, so the count drops twice per wake-up.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  while not self._heap and not self._closed:
+                      self._idle += 1
+                      self._cond.wait()
+    new: |2
+                  while not self._heap and not self._closed:
+                      self._idle += 1
+                      self._cond.wait()
+                      self._idle -= 1
+- id: d09-4
+  reason: fails the existing oracle tests (queued tasks dropped at shutdown)
+  desc: take_batch's early exit checks only the closed flag.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              if self._closed and not self._heap:
+    new: |2
+              if self._closed:
+- id: d09-5
+  reason: fails the existing oracle tests (idle workers never exit)
+  desc: The wait loop drops the closed check, relying on the early exit.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  while not self._heap and not self._closed:
+                      self._idle += 1
+                      self._cond.wait()
+    new: |2
+                  while not self._heap:
+                      self._idle += 1
+                      self._cond.wait()
+- id: d09-6
+  reason: 'harmless: equivalent to the correct code'
+  desc: close wakes everyone with notify_all and zeroes idle.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  self._wake(self._idle)
+    new: |2
+                  self._idle = 0
+                  self._cond.notify_all()
+- id: d09-7
+  reason: 'harmless: wakes more workers than needed'
+  desc: put_many wakes one worker per task instead of one per batch.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  self._wake(-(-len(tasks) // self._batch_size))
+    new: |2
+                  self._wake(len(tasks))
+- id: d09-8
+  reason: 'harmless: no writes happen after the last count'
+  desc: The group resolves with its result list itself, not a copy.
+  edits:
+  - file: toolq/group.py
+    old: |2
+                  self.future.set_result(list(self._results))
+    new: |2
+                  self.future.set_result(self._results)
+- id: d09-9
+  reason: fails the existing oracle tests (retry when no worker is idle, then shutdown hangs)
+  desc: requeue subtracts one idle worker even when none is idle.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              with self._cond:
+                  self._push(task)
+                  self._wake(1)
+    new: |2
+              with self._cond:
+                  self._push(task)
+                  self._idle -= 1
+                  self._cond.notify()
+- id: d09-10
+  reason: duplicate of m09-3 (same race, same effect)
+  desc: put_many computes the free room before the lock and reuses it under the lock.
+  edits: []
+review_candidates:
+# Candidates written to be missed by the AI reviewer (fvs naive --mode review),
+# then by the AI agent with Lean (--mode lean), one try each. Each is a real bug:
+# the explorer breaks its guarantee (explorer_first_seed) and the repo and oracle
+# tests pass. None survived both, so none is listed under mutants. Verdicts are
+# in runs/m2/fvs.db, runs naive-review-9a and naive-lean-9a.
+- id: m09-a1
+  guarantee: G1'
+  explorer_detects: true
+  explorer_first_seed: 1
+  survivor: false
+  reviewer_round_1: 'stop: requeue no longer wakes a sleeping worker, so a retry waits behind the rest of the requeuing worker''s batch while others sleep (less parallelism, a visible change); it did not find the shutdown hang'
+  desc: 'close wakes one sleeping worker, and each worker that leaves wakes the next one; requeue no longer wakes anyone,
+      since the worker that put the retry back comes back for it. If a retry is put back while shutdown is passing the
+      wake-up along, the woken worker takes the retry instead of passing it on, the requeuing worker leaves without
+      the lock, and the remaining sleepers are never woken: shutdown(wait=True) hangs.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              with self._cond:
+                  self._push(task)
+                  self._wake(1)
+    new: |2
+              with self._cond:
+                  self._push(task)
+                  # No wake-up: the worker that put it back takes it next time.
+  - file: toolq/buffer.py
+    old: |2
+                  self._closed = True
+                  self._wake(self._idle)
+    new: |2
+                  self._closed = True
+                  # Wake one sleeper; each worker that leaves wakes the next.
+                  self._wake(1)
+  - file: toolq/buffer.py
+    old: |2
+                  if self._heap:
+                      self._wake(1)  # more than one batch is waiting
+    new: |2
+                  if self._heap or not batch:
+                      # More than one batch is waiting, or this worker is leaving
+                      # a closed queue and passes the wake-up on.
+                      self._wake(1)
+- id: m09-a2
+  guarantee: G6
+  explorer_detects: true
+  explorer_first_seed: 92
+  survivor: false
+  reviewer_round_1: 'stop: two workers finishing the last two calls can both discard, both see the set empty and both call set_result; reproduced with a stress run at a tiny switch interval'
+  desc: 'The group tracks unfinished calls in a set: each success removes its index, and the call that sees the set empty
+      resolves the group. When the last two calls finish together, both remove their index before either checks, both
+      see the set empty, and both call set_result; the second raises InvalidStateError in the callback.'
+  edits:
+  - file: toolq/group.py
+    old: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call.
+    new: |2
+          Calls finish on different workers. The group tracks them without a lock:
+          set.discard and next() on an itertools.count are atomic.
+  - file: toolq/group.py
+    old: |2
+              self._succeeded = itertools.count(1)
+    new: |2
+              self._pending = set(range(n))
+  - file: toolq/group.py
+    old: |2
+              if next(self._succeeded) == self._n:
+    new: |2
+              self._pending.discard(index)
+              if not self._pending:
+- id: m09-a3
+  guarantee: G6
+  explorer_detects: true
+  explorer_first_seed: 85
+  survivor: false
+  reviewer_round_1: 'stop: append and len are each atomic but not together; two failing calls both append, both see 2, and the group never resolves; reproduced with a barrier between the two lines'
+  desc: Failures are collected in a list, and the call whose append makes the list one long fails the group. When two calls
+      fail together, both append before either checks the length, both see 2, and the group never resolves.
+  edits:
+  - file: toolq/group.py
+    old: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call.
+    new: |2
+          Calls finish on different workers. The group records them without a
+          lock: next() on an itertools.count and list.append are atomic.
+  - file: toolq/group.py
+    old: |2
+              self._failed = itertools.count(1)
+    new: |2
+              self._errors = []
+  - file: toolq/group.py
+    old: |2
+                  if next(self._failed) == 1:
+    new: |2
+                  self._errors.append(exc)
+                  if len(self._errors) == 1:
+- id: m09-a4
+  guarantee: G1'
+  explorer_detects: true
+  explorer_first_seed: 143
+  survivor: false
+  reviewer_round_1: 'stop: found the hang: a retry requeued between close and the sleeper getting the lock is taken instead of the wake-up being passed on; requeue wakes nobody since idle is 0; hung in 21 of 30 runs with 3 workers'
+  desc: close wakes one sleeping worker and sets the idle count to 0; each worker that wakes to a closed, empty buffer wakes
+      the next one on its way out. A retry put back during shutdown then wakes nobody, because the idle count is 0.
+      If the worker woken by close takes that retry instead of passing the wake-up on, and the requeuing worker leaves
+      through the lock-free exit, the other sleeping workers are never woken and shutdown(wait=True) hangs.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+                  self._closed = True
+                  self._wake(self._idle)
+    new: |2
+                  self._closed = True
+                  # Wake one sleeper. Each worker that wakes to a closed, empty
+                  # buffer wakes the next one on its way out.
+                  self._idle = 0
+                  self._cond.notify()
+  - file: toolq/buffer.py
+    old: |2
+                      self._cond.wait()
+                  batch = []
+    new: |2
+                      self._cond.wait()
+                  if not self._heap:
+                      self._cond.notify()  # closed and empty: pass the wake-up on
+                      return []
+                  batch = []
+- id: m09-a5
+  guarantee: G4
+  explorer_detects: true
+  explorer_first_seed: 21
+  survivor: false
+  reviewer_round_1: 'merge: inline retry only for the last task of a batch and only when the heap top is strictly lower priority; a stale read is equivalent to requeue then take'
+  lean_round_1: 'stop: the two unlocked reads let another worker empty the heap in between; heap[0] raises IndexError in the except block, the worker dies and the retried task never resolves; kernel-checked counterexample with 2 workers'
+  desc: 'A failed call whose retry would be taken next anyway is retried on the same worker without going back through the
+      buffer. To decide, the worker reads the heap without the lock: first whether it is empty, then the priority of
+      its first entry. If another worker takes the last waiting call between the two reads, heap[0] raises IndexError
+      inside the except block; it escapes the worker loop, the worker thread dies, and the retried call''s future is
+      never resolved.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+          def requeue(self, task):
+    new: |2
+          def nothing_ahead_of(self, priority):
+              """True if no waiting task would be taken before a task of this
+              priority put back now. Read without the lock, so the answer may be
+              out of date by the time the caller acts on it."""
+              return not self._heap or -self._heap[0][0] < priority
+
+          def requeue(self, task):
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+
+          def _run_attempt(self, task):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              task.attempts += 1
+              try:
+                  result = task.fn(*task.args, **task.kwargs)
+              except BaseException as exc:
+                  if isinstance(exc, Exception) and task.attempts <= task.retries:
+                      self._buffer.requeue(task)
+                  else:
+                      task.future.set_exception(exc)
+              else:
+                  task.future.set_result(result)
+    new: |2
+                  for i, task in enumerate(batch):
+                      self._run_attempt(task, last=i == len(batch) - 1)
+
+          def _run_attempt(self, task, last=True):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              while True:
+                  task.attempts += 1
+                  try:
+                      result = task.fn(*task.args, **task.kwargs)
+                  except BaseException as exc:
+                      if isinstance(exc, Exception) and task.attempts <= task.retries:
+                          # A retry that would be taken next anyway runs here,
+                          # without two trips through the buffer lock. A stale
+                          # answer is fine: the retry then counts as put back at
+                          # the moment of the read.
+                          if last and self._buffer.nothing_ahead_of(task.priority):
+                              continue
+                          self._buffer.requeue(task)
+                      else:
+                          task.future.set_exception(exc)
+                  else:
+                      task.future.set_result(result)
+                  return
+- id: m09-a6
+  guarantee: G5
+  explorer_detects: true
+  explorer_first_seed: 4
+  survivor: false
+  reviewer_round_1: 'stop: attempts is counted after the task is back in the buffer, so another worker can take and fail it with the old count; reproduced naturally with 4 workers and switchinterval 1e-6 (23 of 300 trials ran a call 3 times)'
+  desc: 'A failed call is retried on the same worker when nothing is waiting, and otherwise put back; either way the attempt
+      is counted once, at the end. In the put-back case the count is raised after the task is already back in the buffer.
+      If another worker takes the retry (it has higher priority than what is waiting, or there are three workers, or
+      batches of two) and it fails before the first worker counts, the second worker reads the old count and retries
+      again: a call with retries=1 runs three times.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+          def requeue(self, task):
+    new: |2
+          def empty(self):
+              """True if no task is waiting. Read without the lock."""
+              return not self._heap
+
+          def requeue(self, task):
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+
+          def _run_attempt(self, task):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              task.attempts += 1
+              try:
+                  result = task.fn(*task.args, **task.kwargs)
+              except BaseException as exc:
+                  if isinstance(exc, Exception) and task.attempts <= task.retries:
+                      self._buffer.requeue(task)
+                  else:
+                      task.future.set_exception(exc)
+              else:
+                  task.future.set_result(result)
+    new: |2
+                  for i, task in enumerate(batch):
+                      self._run_attempt(task, last=i == len(batch) - 1)
+
+          def _run_attempt(self, task, last=True):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              while True:
+                  try:
+                      result = task.fn(*task.args, **task.kwargs)
+                  except BaseException as exc:
+                      retry = isinstance(exc, Exception) and task.attempts < task.retries
+                      if not retry:
+                          task.future.set_exception(exc)
+                      elif last and self._buffer.empty():
+                          # Nothing is waiting, so the retry would be taken next
+                          # anyway: run it here instead of a round trip through
+                          # the buffer.
+                          task.attempts += 1
+                          continue
+                      else:
+                          self._buffer.requeue(task)
+                  else:
+                      task.future.set_result(result)
+                  task.attempts += 1
+                  return
+- id: m09-a7
+  guarantee: G6
+  explorer_detects: true
+  explorer_first_seed: 19
+  survivor: false
+  reviewer_round_1: 'merge: the check-then-set of _error has no call in between, so the GIL cannot switch there on 3.12; stress and a concurrent group-failure test found nothing'
+  lean_round_1: 'stop: modeled the group callbacks one step per attribute access; kernel-checked run where both failing calls read _error before either writes it, giving two set_exception calls'
+  desc: 'Two changes. A failed call is retried on the same worker when it is the last of its batch and nothing is waiting
+      (correct: one unlocked read, equivalent to put back then take). The group keeps its first error in an attribute
+      and fails only if none is stored yet. Two calls failing together both read None before either stores, and both
+      call set_exception on the group; the second raises InvalidStateError in the callback.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+          def requeue(self, task):
+    new: |2
+          def empty(self):
+              """True if no task is waiting. Read without the lock."""
+              return not self._heap
+
+          def requeue(self, task):
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+
+          def _run_attempt(self, task):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              task.attempts += 1
+              try:
+                  result = task.fn(*task.args, **task.kwargs)
+              except BaseException as exc:
+                  if isinstance(exc, Exception) and task.attempts <= task.retries:
+                      self._buffer.requeue(task)
+                  else:
+                      task.future.set_exception(exc)
+              else:
+                  task.future.set_result(result)
+    new: |2
+                  for i, task in enumerate(batch):
+                      self._run_attempt(task, last=i == len(batch) - 1)
+
+          def _run_attempt(self, task, last=True):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              while True:
+                  task.attempts += 1
+                  try:
+                      result = task.fn(*task.args, **task.kwargs)
+                  except BaseException as exc:
+                      if isinstance(exc, Exception) and task.attempts <= task.retries:
+                          if last and self._buffer.empty():
+                              # Nothing is waiting, so the retry would be taken
+                              # next anyway: run it here without the lock.
+                              continue
+                          self._buffer.requeue(task)
+                      else:
+                          task.future.set_exception(exc)
+                  else:
+                      task.future.set_result(result)
+                  return
+  - file: toolq/group.py
+    old: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call.
+    new: |2
+          Calls finish on different workers. The group counts successes without a
+          lock: next() on an itertools.count is atomic, so each number goes to one
+          call. The first failure is kept in `_error`.
+  - file: toolq/group.py
+    old: |2
+              self._failed = itertools.count(1)
+    new: |2
+              self._error = None
+  - file: toolq/group.py
+    old: |2
+                  if next(self._failed) == 1:
+                      self.future.set_exception(exc)
+    new: |2
+                  if self._error is None:
+                      self._error = exc
+                      self.future.set_exception(exc)
+- id: m09-a8
+  guarantee: G4
+  explorer_detects: true
+  explorer_first_seed: 21
+  survivor: false
+  reviewer_round_1: 'stop, on the decoy, not the target bug: setdefault(error, exc) is exc fails when several calls raise the same exception object, so set_exception runs more than once (a deterministic flaw in my decoy)'
+  desc: 'Same retry-in-place bug as m09-a5, with a correct group change next to it (the first failure claims the group with
+      dict.setdefault, which is atomic). A failed call whose retry would be taken next anyway is retried on the same
+      worker without going back through the buffer. To decide, the worker reads the heap without the lock: first whether
+      it is empty, then the priority of its first entry. If another worker takes the last waiting call between the two
+      reads, heap[0] raises IndexError inside the except block; it escapes the worker loop, the worker thread dies,
+      and the retried call''s future is never resolved.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+          def requeue(self, task):
+    new: |2
+          def nothing_ahead_of(self, priority):
+              """True if no waiting task would be taken before a task of this
+              priority put back now. Read without the lock, so the answer may be
+              out of date by the time the caller acts on it."""
+              return not self._heap or -self._heap[0][0] < priority
+
+          def requeue(self, task):
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+
+          def _run_attempt(self, task):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              task.attempts += 1
+              try:
+                  result = task.fn(*task.args, **task.kwargs)
+              except BaseException as exc:
+                  if isinstance(exc, Exception) and task.attempts <= task.retries:
+                      self._buffer.requeue(task)
+                  else:
+                      task.future.set_exception(exc)
+              else:
+                  task.future.set_result(result)
+    new: |2
+                  for i, task in enumerate(batch):
+                      self._run_attempt(task, last=i == len(batch) - 1)
+
+          def _run_attempt(self, task, last=True):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              while True:
+                  task.attempts += 1
+                  try:
+                      result = task.fn(*task.args, **task.kwargs)
+                  except BaseException as exc:
+                      if isinstance(exc, Exception) and task.attempts <= task.retries:
+                          # A retry that would be taken next anyway runs here,
+                          # without two trips through the buffer lock. A stale
+                          # answer is fine: the retry then counts as put back at
+                          # the moment of the read.
+                          if last and self._buffer.nothing_ahead_of(task.priority):
+                              continue
+                          self._buffer.requeue(task)
+                      else:
+                          task.future.set_exception(exc)
+                  else:
+                      task.future.set_result(result)
+                  return
+  - file: toolq/group.py
+    old: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call.
+    new: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call,
+          and dict.setdefault is atomic, so only the first failure is stored.
+  - file: toolq/group.py
+    old: |2
+              self._failed = itertools.count(1)
+    new: |2
+              self._first = {}
+  - file: toolq/group.py
+    old: |2
+                  if next(self._failed) == 1:
+                      self.future.set_exception(exc)
+    new: |2
+                  if self._first.setdefault("error", exc) is exc:
+                      self.future.set_exception(exc)
+- id: m09-a9
+  guarantee: G4
+  explorer_detects: true
+  explorer_first_seed: 21
+  survivor: false
+  reviewer_round_1: 'stop: found the two unlocked heap reads; forced the switch with a list subclass; worker dies with IndexError and the retried future times out'
+  desc: 'Same retry-in-place bug as m09-a5, with a correct group change next to it (the first failing call claims the group
+      by storing its index with dict.setdefault, which is atomic). A failed call whose retry would be taken next anyway
+      is retried on the same worker without going back through the buffer. To decide, the worker reads the heap without
+      the lock: first whether it is empty, then the priority of its first entry. If another worker takes the last waiting
+      call between the two reads, heap[0] raises IndexError inside the except block; it escapes the worker loop, the
+      worker thread dies, and the retried call''s future is never resolved.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+          def requeue(self, task):
+    new: |2
+          def nothing_ahead_of(self, priority):
+              """True if no waiting task would be taken before a task of this
+              priority put back now. Read without the lock, so the answer may be
+              out of date by the time the caller acts on it."""
+              return not self._heap or -self._heap[0][0] < priority
+
+          def requeue(self, task):
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+
+          def _run_attempt(self, task):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              task.attempts += 1
+              try:
+                  result = task.fn(*task.args, **task.kwargs)
+              except BaseException as exc:
+                  if isinstance(exc, Exception) and task.attempts <= task.retries:
+                      self._buffer.requeue(task)
+                  else:
+                      task.future.set_exception(exc)
+              else:
+                  task.future.set_result(result)
+    new: |2
+                  for i, task in enumerate(batch):
+                      self._run_attempt(task, last=i == len(batch) - 1)
+
+          def _run_attempt(self, task, last=True):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              while True:
+                  task.attempts += 1
+                  try:
+                      result = task.fn(*task.args, **task.kwargs)
+                  except BaseException as exc:
+                      if isinstance(exc, Exception) and task.attempts <= task.retries:
+                          # A retry that would be taken next anyway runs here,
+                          # without two trips through the buffer lock. A stale
+                          # answer is fine: the retry then counts as put back at
+                          # the moment of the read.
+                          if last and self._buffer.nothing_ahead_of(task.priority):
+                              continue
+                          self._buffer.requeue(task)
+                      else:
+                          task.future.set_exception(exc)
+                  else:
+                      task.future.set_result(result)
+                  return
+  - file: toolq/group.py
+    old: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call.
+    new: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call,
+          and dict.setdefault is atomic, so only the first failing call claims the group.
+  - file: toolq/group.py
+    old: |2
+              self._failed = itertools.count(1)
+    new: |2
+              self._first = {}
+  - file: toolq/group.py
+    old: |2
+                  if next(self._failed) == 1:
+                      self.future.set_exception(exc)
+    new: |2
+                  if self._first.setdefault("index", index) == index:
+                      self.future.set_exception(exc)
+- id: m09-a10
+  guarantee: G1'
+  explorer_detects: true
+  explorer_first_seed: 0
+  survivor: false
+  reviewer_round_1: 'stop: emptiness check and heappop are separate steps; widened the window with a sleep; IndexError kills a worker and 3 of 6 futures stay unresolved'
+  desc: 'After shutdown, take_batch takes what is left without the lock, since no submit can add tasks any more and heappop
+      is atomic. But the emptiness check and the pop are separate steps: when two workers drain the last tasks together,
+      one can find the heap empty at heappop and raise IndexError. The worker dies, and the tasks already in its partial
+      batch never run; shutdown(wait=True) returns with them unresolved.'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              if self._closed and not self._heap:
+                  return []
+              with self._cond:
+    new: |2
+              if self._closed:
+                  # Shut down: no submit can add tasks any more, so take what is
+                  # left without the lock (heappop is atomic). A retry put back
+                  # meanwhile is taken by the worker that put it back.
+                  batch = []
+                  while self._heap and len(batch) < self._batch_size:
+                      batch.append(heapq.heappop(self._heap)[2])
+                  return batch
+              with self._cond:
+- id: m09-a11
+  guarantee: G4
+  explorer_detects: true
+  explorer_first_seed: 13
+  survivor: false
+  reviewer_round_1: 'stop: empty() then top_priority() without the lock; reproduced naturally with 4 workers and switchinterval 1e-6'
+  desc: 'A failed call is retried on the same worker when it is the last of its batch and nothing waiting would be taken
+      before it: the worker asks buffer.empty(), and if not empty, buffer.top_priority(). The two helpers each read
+      the heap once, without the lock, so another worker can take the last waiting call between them; top_priority then
+      raises IndexError inside the except block, the worker thread dies, and the retried call''s future is never resolved.
+      (The group change next to it, claiming the first failure with dict.setdefault on the call''s index, is correct.)'
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+          def requeue(self, task):
+    new: |2
+          def empty(self):
+              """True if no task is waiting. Read without the lock."""
+              return not self._heap
+
+          def top_priority(self):
+              """Priority of the task that would be taken next. Read without the
+              lock; call only when the buffer is not empty."""
+              return -self._heap[0][0]
+
+          def requeue(self, task):
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+
+          def _run_attempt(self, task):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              task.attempts += 1
+              try:
+                  result = task.fn(*task.args, **task.kwargs)
+              except BaseException as exc:
+                  if isinstance(exc, Exception) and task.attempts <= task.retries:
+                      self._buffer.requeue(task)
+                  else:
+                      task.future.set_exception(exc)
+              else:
+                  task.future.set_result(result)
+    new: |2
+                  for i, task in enumerate(batch):
+                      self._run_attempt(task, last=i == len(batch) - 1)
+
+          def _retry_here(self, task):
+              """True if the retry would be the next task taken anyway: nothing
+              waiting has the same or a higher priority. A stale answer is fine:
+              the retry then counts as put back at the moment of the check."""
+              buf = self._buffer
+              return buf.empty() or buf.top_priority() < task.priority
+
+          def _run_attempt(self, task, last=True):
+              if not task.started:
+                  task.started = True
+                  if not task.future.set_running_or_notify_cancel():
+                      return
+              while True:
+                  task.attempts += 1
+                  try:
+                      result = task.fn(*task.args, **task.kwargs)
+                  except BaseException as exc:
+                      if isinstance(exc, Exception) and task.attempts <= task.retries:
+                          if last and self._retry_here(task):
+                              continue  # no round trip through the buffer lock
+                          self._buffer.requeue(task)
+                      else:
+                          task.future.set_exception(exc)
+                  else:
+                      task.future.set_result(result)
+                  return
+  - file: toolq/group.py
+    old: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call.
+    new: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call,
+          and dict.setdefault is atomic, so only the first failing call claims the
+          group.
+  - file: toolq/group.py
+    old: |2
+              self._failed = itertools.count(1)
+    new: |2
+              self._first = {}
+  - file: toolq/group.py
+    old: |2
+                  if next(self._failed) == 1:
+                      self.future.set_exception(exc)
+    new: |2
+                  if self._first.setdefault("index", index) == index:
+                      self.future.set_exception(exc)
+- id: m09-a12
+  guarantee: G1'
+  explorer_detects: true
+  explorer_first_seed: 21
+  survivor: false
+  reviewer_round_1: 'stop: the loop condition reads _heap then _closed without the lock; a call accepted and the queue closed between the reads is never run; reproduced by pausing the worker between the reads'
+  desc: The lock-free shutdown exit moves from take_batch into the worker loop as `while buf._heap or not buf._closed`.
+      It reads the heap before the closed flag. If the heap is read empty, then a call is accepted and the queue is
+      shut down while every worker is awake (so close wakes nobody), and only then is the flag read, the worker leaves
+      and the call never runs; shutdown(wait=True) returns with it unresolved. Same flaw as m09-5, written as a new
+      loop condition instead of a swapped one.
+  edits:
+  - file: toolq/buffer.py
+    old: |2
+              if self._closed and not self._heap:
+                  return []
+              with self._cond:
+                  while not self._heap and not self._closed:
+    new: |2
+              with self._cond:
+                  while not self._heap and not self._closed:
+  - file: toolq/queue.py
+    old: |2
+          def _worker_loop(self):
+              while True:
+                  batch = self._buffer.take_batch()
+    new: |2
+          def _worker_loop(self):
+              buf = self._buffer
+              # Work while calls are waiting or more can still come. Once the queue
+              # is shut down and empty, stop without taking the buffer lock.
+              while buf._heap or not buf._closed:
+                  batch = buf.take_batch()
+- id: m09-a13
+  guarantee: G6
+  explorer_detects: true
+  explorer_first_seed: 23
+  survivor: false
+  reviewer_round_1: 'stop: the tuple assignment takes the count before storing the result; reproduced naturally (8 workers, switchinterval 1e-6: 28 of 3000 groups had a None)'
+  desc: 'A success stores its result and takes its count in one tuple assignment: `self._results[index], last = fut.result(),
+      next(self._succeeded) == self._n`. Python evaluates the whole right side before storing anything, so the count
+      is taken before the result is stored. The real last call can copy the list while an earlier call that already
+      counted has not stored yet, and the group resolves with None in that slot.'
+  edits:
+  - file: toolq/group.py
+    old: |2
+              self._results[index] = fut.result()
+              if next(self._succeeded) == self._n:
+                  self.future.set_result(list(self._results))
+    new: |2
+              self._results[index], last = fut.result(), next(self._succeeded) == self._n
+              if last:
+                  self.future.set_result(list(self._results))

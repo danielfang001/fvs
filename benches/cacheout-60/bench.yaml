@@ -1,0 +1,14 @@
+name: cacheout-60
+author: cacheout dev        # git author of the built repo
+upstream:
+  repo: https://github.com/dgilland/cacheout
+  buggy_pr: 60
+  paths:
+    - src/cacheout/          # every module, unchanged
+    - tests/                 # every test module but test_typing.py, one test cut (see README)
+sequence:                   # one commit per entry, in order
+  - {version: pr01, tag: pr-01, message: "Add expiration updates for individual cache entries (#54)", date: "2026-11-10T18:24:33", upstream: 7266e91}
+  - {version: pr02, tag: pr-02, message: "Preserve entries refreshed during expiration callbacks (#55)", date: "2026-11-11T11:34:35", upstream: 3b0d5d1}
+  - {version: pr03, tag: pr-03, message: "Propagate timer and expiration callback errors from cache reads (#56)", date: "2026-11-15T15:15:51", upstream: 9811d74}
+  - {version: pr04, tag: pr-04, message: "Avoid ghost LFU counters after on_set removes an entry (#58)", date: "2026-11-15T15:16:36", upstream: b71bb61}
+  - {version: pr05, tag: pr-05, message: "Avoid ghost counters in LFU (#60)", date: "2026-11-15T15:16:46", upstream: b7fa080}

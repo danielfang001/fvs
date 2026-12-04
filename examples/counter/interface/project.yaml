@@ -1,0 +1,8 @@
+name: counter
+namespace: Counter
+language: Python 3.12
+about: a counter that counts up to a limit and can be reset
+source:
+- counter.py
+concurrent: false
+vocabulary: grows

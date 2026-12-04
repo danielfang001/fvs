@@ -31,31 +31,31 @@ def X (xs : List Ext) : List Event := xs.map .ext
 /-- One task, run to the end and resolved. -/
 def oneTask : List Ext :=
   [.created [], .submitCalled 1 [], .accepted 1, .started 1, .callStarted 1 1, .callEnded 1 1 .ok,
-   .resolved 1 (.value 1), .shutdownCalled true, .shutdownReturned]
+   .resolved 1 (.value 1), .shutdownCalled 1 true, .shutdownReturned 1]
 
 /-! ## G1 -/
 #guard ok G1 (X oneTask) true
 -- resolved twice (Python would raise on the second; still a violation)
 #guard !ok G1 (X (oneTask.take 7 ++ [.resolved 1 (.value 1)]))
 -- accepted after shutdown
-#guard !ok G1 (X [.created [], .shutdownCalled true, .submitCalled 1 [], .accepted 1])
-#guard ok G1 (X [.created [], .shutdownCalled true, .submitCalled 1 [], .rejected 1 .shutDown, .shutdownReturned]) true
+#guard !ok G1 (X [.created [], .shutdownCalled 1 true, .submitCalled 1 [], .accepted 1])
+#guard ok G1 (X [.created [], .shutdownCalled 1 true, .submitCalled 1 [], .rejected 1 .shutDown, .shutdownReturned 1]) true
 -- shutdown(wait=True) returned before the task was resolved
-#guard !ok G1 (X [.created [], .submitCalled 1 [], .accepted 1, .shutdownCalled true, .shutdownReturned])
+#guard !ok G1 (X [.created [], .submitCalled 1 [], .accepted 1, .shutdownCalled 1 true, .shutdownReturned 1])
 -- an unresolved task is fine mid-run, but not when the run is complete
 #guard ok G1 (X [.created [], .submitCalled 1 [], .accepted 1]) false
 #guard !ok G1 (X [.created [], .submitCalled 1 [], .accepted 1]) true
 -- a successful cancel is the resolution; a worker resolving it again is a violation
-#guard ok G1 (X [.created [], .submitCalled 1 [], .accepted 1, .cancelCalled 1 true, .shutdownCalled true, .shutdownReturned]) true
+#guard ok G1 (X [.created [], .submitCalled 1 [], .accepted 1, .cancelCalled 1 true, .shutdownCalled 1 true, .shutdownReturned 1]) true
 #guard !ok G1 (X [.created [], .submitCalled 1 [], .accepted 1, .cancelCalled 1 true, .resolved 1 (.value 1)])
 -- shutdown that never returns, on a complete run
-#guard !ok G1 (X [.created [], .shutdownCalled true]) true
+#guard !ok G1 (X [.created [], .shutdownCalled 1 true]) true
 
 /-! ## G1' -/
 #guard ok G1p (X oneTask) true
 -- submit after shutdown raises
-#guard !ok G1p (X [.created [], .shutdownCalled true, .submitCalled 1 [], .accepted 1])
-#guard ok G1p (X [.created [], .shutdownCalled true, .submitCalled 1 [], .rejected 1 .shutDown, .shutdownReturned]) true
+#guard !ok G1p (X [.created [], .shutdownCalled 1 true, .submitCalled 1 [], .accepted 1])
+#guard ok G1p (X [.created [], .shutdownCalled 1 true, .submitCalled 1 [], .rejected 1 .shutDown, .shutdownReturned 1]) true
 #guard ok G1p (X [.created [.maxPending (some 1)], .submitCalled 1 [], .rejected 1 .full])
 #guard !ok G1p (X [.created [], .submitCalled 1 [], .rejected 1 .shutDown])             -- not shut down
 #guard !ok G1p (X [.created [], .submitCalled 1 [], .accepted 1, .rejected 1 .full])     -- a retry rejected
@@ -167,5 +167,52 @@ def q1 : List Event := X full1
 -- a group of 2 never fits under max_pending 1
 #guard ok G7_int (X [.created [.maxPending (some 1)], .groupSubmitCalled 1 [1, 2] [], .rejected 1 .full, .rejected 2 .full])
 #guard !ok G7_int (X [.created [.maxPending (some 1)], .groupSubmitCalled 1 [1, 2] [], .accepted 1, .rejected 2 .full])
+
+/-! ## Revision 3 (2026-11-02): one block per change. See ../CHANGELOG.md. -/
+
+/-! ### Gap 3: shutdown call ids -/
+-- The M2 false alarm, on correct code: call 1 (wait=False) returns at once while
+-- call 2 (wait=True) is still waiting for task 1. This must pass G1 and G1'.
+def twoShutdowns : List Ext :=
+  [.created [], .submitCalled 1 [], .accepted 1, .shutdownCalled 1 false, .shutdownCalled 2 true, .shutdownReturned 1]
+#guard ok G1 (X twoShutdowns)
+#guard ok G1p (X twoShutdowns)
+-- ...and the run finishes: the task resolves, then call 2 returns.
+#guard ok G1 (X (twoShutdowns ++ [.started 1, .callStarted 1 1, .callEnded 1 1 .ok, .resolved 1 (.value 1),
+                                 .shutdownReturned 2])) true
+-- The waiting call itself returning before task 1 resolves is still a violation.
+#guard !ok G1 (X (twoShutdowns ++ [.shutdownReturned 2]))
+#guard !ok G1p (X (twoShutdowns ++ [.shutdownReturned 2]))
+-- On a complete run every call must return, not just one of them.
+#guard !ok G1 (X [.created [], .shutdownCalled 1 true, .shutdownCalled 2 false, .shutdownReturned 2]) true
+-- WF: ids called once, returned at most once, and only after the call.
+#guard decide (WF (X [.created [], .shutdownCalled 2 true, .shutdownCalled 1 false, .shutdownReturned 1, .shutdownReturned 2]))
+#guard !decide (WF (X [.created [], .shutdownCalled 1 true, .shutdownCalled 1 false]))
+#guard !decide (WF (X [.created [], .shutdownReturned 1, .shutdownCalled 1 true]))
+#guard !decide (WF (X [.created [], .shutdownCalled 1 true, .shutdownReturned 1, .shutdownReturned 1]))
+
+/-! ### Gap 2: `Why.other` (m06-3, relabelled G1) -/
+-- m06-3: two tasks with equal priority; the second `submit` raises TypeError from
+-- heappush. No shutdown came before, so G1 (in force at PR 6) is violated.
+def m063 : List Ext :=
+  [.created [.workers 1, .batchSize 1], .submitCalled 1 [.retries 0, .priority 0], .accepted 1,
+   .submitCalled 2 [.retries 0, .priority 0], .rejected 2 .other]
+#guard !ok G1 (X m063)
+-- G1 allows only RuntimeError after shutdown, so `other` fails even then.
+#guard !ok G1 (X [.created [], .shutdownCalled 1 true, .submitCalled 1 [], .rejected 1 .other])
+#guard !ok G1p (X m063)
+#guard !ok G1p (X [.created [], .shutdownCalled 1 true, .submitCalled 1 [], .rejected 1 .other])
+-- G7-int checks QueueFull only; an `other` refusal is not its concern.
+#guard ok G7_int (X [.created [.maxPending (some 1)], .submitCalled 1 [], .rejected 1 .other])
+-- m06-3 never starts a task out of order, so G2' holds on the same trace.
+#guard ok G2p (X m063)
+
+/-! ### Gap 1: `taken` is the task a worker will run (m03-1) -/
+-- m03-1: both workers peek task 1, sleep, and both get it from `take`, though only
+-- worker 0 removes it. Both emit `taken`, so G3 sees two holders.
+#guard !ok G3 (oneIn ++ [.impl (.taken 1 0), .ext (.started 1), .impl (.taken 1 1), .ext (.started 1)])
+-- Correct code: worker 1 gets the task only after worker 0 released it.
+#guard ok G3 (oneIn ++ [.impl (.taken 1 0), .ext (.started 1), .ext (.callStarted 1 1), .ext (.callEnded 1 1 .ok),
+                        .ext (.resolved 1 (.value 1)), .impl (.released 1 0)])
 
 end Reference.Tests

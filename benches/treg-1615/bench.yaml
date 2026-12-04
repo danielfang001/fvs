@@ -1,0 +1,17 @@
+name: treg-1615
+author: treg dev            # git author of the built repo
+upstream:
+  repo: https://github.com/superdesigndev/treg
+  buggy_pr: 1615
+  fix_pr: 1616
+  paths:
+    - src/treg/application/billing.py              # whole file
+    - src/treg/application/enterprise_billing.py   # whole file
+    - src/treg/config.py                           # stand-in; the billing and SSO setting lines are upstream text
+    - tests/test_enterprise_sso.py                 # only the Stripe catalog and checkout tests
+sequence:                   # one commit per entry, in order
+  - {version: pr01, tag: pr-01, message: "feat(sso): add WorkOS SSO and Directory Sync (#1113)", date: "2026-10-22T20:11:12", upstream: 4e64f760e}
+  - {version: pr02, tag: pr-02, message: "Show SSO invoices and simplify company sign-in (#1164)", date: "2026-10-22T21:40:42", upstream: 6d704b750}
+  - {version: pr03, tag: pr-03, message: "feat(billing): auto top-ups earn the same tiered bonus as manual ones (#1485)", date: "2026-11-05T20:55:42", upstream: 14890e0dc}
+  - {version: pr04, tag: pr-04, message: "Paid top-ups always reach the ledger: bonus self-heal + Stripe reconciliation (#1443)", date: "2026-11-07T12:59:22", upstream: 93f8de858}
+  - {version: pr05, tag: pr-05, message: "feat(billing): allow SSO promo codes for approved teams (#1615)", date: "2026-11-12T07:45:32", upstream: f0595de0a}

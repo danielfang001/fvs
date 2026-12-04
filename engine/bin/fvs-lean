@@ -1,0 +1,14 @@
+#!/bin/sh
+# The naive Lean baseline's Lean tool. The engine sets FVS_ROOT and FVS_WS;
+# the agent runs `<this script> lake build Graph.Foo` or
+# `<this script> lake env lean Graph/Foo.lean`. Runs the arguments in the
+# workspace under a memory and time cap (memcap sources tools/env.sh, which
+# puts elan on PATH).
+[ $# -gt 0 ] || { echo "usage: fvs-lean lake build Graph.Foo | fvs-lean lake env lean Graph/Foo.lean" >&2; exit 2; }
+cmd="cd '$FVS_WS' &&"
+# One argument is taken as a shell command line (`fvs-lean "lake build Graph.A"`).
+if [ $# -eq 1 ]; then set -- sh -c "$1"; fi
+for a in "$@"; do
+  cmd="$cmd '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
+done
+exec python3 "$FVS_ROOT/tools/memcap.py" --gb 4 --timeout 1800 -- "$cmd 2>&1"

@@ -54,9 +54,11 @@ def priorityOf (xs : List Ext) (t : Nat) : Int :=
 
 def isAccepted (t : Nat) : Ext → Bool | .accepted u => u = t | _ => false
 def isRejected (t : Nat) : Ext → Bool | .rejected u _ => u = t | _ => false
-def isShutdownCalled : Ext → Bool | .shutdownCalled _ => true | _ => false
-def isShutdownWait : Ext → Bool | .shutdownCalled w => w | _ => false
-def isShutdownReturned : Ext → Bool | .shutdownReturned => true | _ => false
+def isShutdownCalled : Ext → Bool | .shutdownCalled _ _ => true | _ => false
+/-- Shutdown call s, made with `wait=True`. -/
+def isShutdownWait (s : Nat) : Ext → Bool | .shutdownCalled u w => u = s && w | _ => false
+def isShutdownReturned (s : Nat) : Ext → Bool | .shutdownReturned u => u = s | _ => false
+def shutdownIds (xs : List Ext) : List Nat := xs.filterMap fun | .shutdownCalled s _ => some s | _ => none
 def isStartAttempt (t : Nat) : Ext → Bool | .started u => u = t | _ => false
 /-- The task's first attempt: `callStarted t 1`. -/
 def isFirstCall (t : Nat) : Ext → Bool | .callStarted u n => u = t && n = 1 | _ => false

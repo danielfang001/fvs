@@ -43,6 +43,16 @@ hold would imply each other trivially. -/
 def Implies {E} (wf : List E → Prop) (new old : Spec E) : Prop :=
   ∀ evs c, wf evs → new.holds evs c → old.holds evs c
 
+/-- A well-formed trace where `new` holds and `old` doesn't: `new` is not
+stronger than `old`, so replacing `old` with it is a weakening. With a
+decidable `wf`, `by decide` checks the three facts. -/
+theorem Implies.refutes {E} (wf : List E → Prop) [∀ evs, Decidable (wf evs)] (new old : Spec E)
+    (evs : List E) (c : Bool) (h : (decide (wf evs) && decide (new.holds evs c) && !decide (old.holds evs c)) = true) :
+    ¬ Implies wf new old := by
+  intro hi
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not] at h
+  exact h.2 (hi evs c h.1.1 h.1.2)
+
 /-! ## Proof rule for specs
 
 To prove `M.Satisfies S`, give a predicate `P` over (state, events so far)

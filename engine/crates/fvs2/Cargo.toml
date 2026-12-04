@@ -1,0 +1,22 @@
+[package]
+name = "fvs2"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "fvs2"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hex.workspace = true
+fvs-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

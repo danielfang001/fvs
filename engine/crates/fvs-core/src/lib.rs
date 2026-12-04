@@ -1,11 +1,13 @@
 //! Shared types: project paths, the `Visible` file access type, and costs.
 
+pub mod project;
 pub mod visible;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub use project::{Project, Vocabulary};
 pub use visible::Visible;
 
 /// Fixed locations inside the fvs checkout.
@@ -41,8 +43,14 @@ impl Paths {
     pub fn repl_bin(&self) -> PathBuf {
         self.root.join(".toolchain/repl/.lake/build/bin/repl")
     }
+    /// The bench to evaluate on: `FVS_BENCH` (a path, or a name under
+    /// `benches/`; the CLI's `--bench` sets it), or `toolq-bench`.
     pub fn bench(&self) -> PathBuf {
-        self.root.join("toolq-bench")
+        match std::env::var("FVS_BENCH") {
+            Ok(b) if b.contains('/') => PathBuf::from(b),
+            Ok(b) if !b.is_empty() && b != "toolq" => self.root.join("benches").join(b),
+            _ => self.root.join("toolq-bench"),
+        }
     }
     pub fn runs(&self) -> PathBuf {
         self.root.join("runs")
@@ -55,6 +63,22 @@ impl Paths {
     }
     pub fn run_dir(&self, eval_id: &str, run_id: &str) -> PathBuf {
         self.eval_dir(eval_id).join(run_id)
+    }
+    /// Where agent work folders go: `FVS_WORK`, or `~/.fvs-work`. Never inside the
+    /// fvs checkout: from a folder inside it, `git log` and `git show` reach the
+    /// checkout's history, which holds the answer key (found 2026-11-02).
+    pub fn work_root(&self) -> Result<PathBuf> {
+        let root = match std::env::var_os("FVS_WORK") {
+            Some(d) => PathBuf::from(d),
+            None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".fvs-work"),
+        };
+        if is_within(&root, &self.root) {
+            bail!("the work root {} is inside the fvs checkout; set FVS_WORK to a folder outside it", root.display());
+        }
+        Ok(root)
+    }
+    pub fn work_dir(&self, eval_id: &str, run_id: &str) -> Result<PathBuf> {
+        Ok(self.work_root()?.join(eval_id).join(run_id))
     }
     /// Shared across eval runs, so a rerun reuses earlier model calls.
     pub fn llm_cache(&self) -> PathBuf {

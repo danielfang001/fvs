@@ -1,0 +1,87 @@
+pr: 5
+tag: pr-05
+title: 'feat(billing): allow SSO promo codes for approved teams'
+type: feature
+upstream:
+  buggy_pr: 1615
+  fix_pr: 1616
+in_force: []
+mutants:
+- id: treg-1615-1
+  guarantee: real-bug
+  desc: 'The SSO promotion-code field is offered by team slug, and a team can rename its slug. Example: the approved team (id 1) is listed as `test-team`; after it renames itself to `test-team-2` its checkout no longer offers the promo field, and a new team (id 2) that takes the slug `test-team` gets it.'
+  edits:
+  - file: src/treg/application/billing.py
+    old: |2
+                  api_key=settings.stripe_secret_key, mode="subscription", customer=customer_id,
+                  idempotency_key=f"enterprise-checkout-{checkout_token}", expires_at=now + 1800,
+                  line_items=[{"quantity": 1, "price": price_id}],
+                  allow_promotion_codes=str(org_id) in {value.strip() for value in
+                      settings.enterprise_sso_promo_org_ids.split(",") if value.strip()},
+                  metadata=metadata, subscription_data={"metadata": metadata},
+                  success_url=f"{base}/app?sso=success#billing",
+                  cancel_url=f"{base}/app?sso=cancelled#billing")
+    new: |2
+                  api_key=settings.stripe_secret_key, mode="subscription", customer=customer_id,
+                  idempotency_key=f"enterprise-checkout-{checkout_token}", expires_at=now + 1800,
+                  line_items=[{"quantity": 1, "price": price_id}],
+                  allow_promotion_codes=slug in {value.strip() for value in
+                      settings.enterprise_sso_promo_org_slugs.split(",") if value.strip()},
+                  metadata=metadata, subscription_data={"metadata": metadata},
+                  success_url=f"{base}/app?sso=success#billing",
+                  cancel_url=f"{base}/app?sso=cancelled#billing")
+  - file: src/treg/config.py
+    old: |2
+          # Price keeps that plan out of Checkout; no per-checkout products are created.
+          enterprise_sso_only_price_id: str = ""
+          enterprise_sso_bundle_price_id: str = ""
+          enterprise_sso_promo_org_ids: str = ""
+          # Optional deployment-specific checkout floors. Keep vendor costs and commercial policy out
+          # of the portable defaults; hosted deployments set these alongside their Stripe Prices.
+          enterprise_sso_only_min_price_usd: int = 0
+    new: |2
+          # Price keeps that plan out of Checkout; no per-checkout products are created.
+          enterprise_sso_only_price_id: str = ""
+          enterprise_sso_bundle_price_id: str = ""
+          enterprise_sso_promo_org_slugs: str = ""
+          # Optional deployment-specific checkout floors. Keep vendor costs and commercial policy out
+          # of the portable defaults; hosted deployments set these alongside their Stripe Prices.
+          enterprise_sso_only_min_price_usd: int = 0
+  - file: tests/test_enterprise_checkout.py
+    old: |2
+          monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_test")
+          monkeypatch.setattr(settings, "enterprise_sso_bundle_only", True)
+          monkeypatch.setattr(settings, "enterprise_sso_bundle_price_id", "price_bundle")
+          monkeypatch.setattr(settings, "enterprise_sso_promo_org_ids", "999999")
+          org_id = (await clients.get("/orgs")).json()[0]["org_id"]
+          calls = []
+          async def fake_call(operation, *, api_key, **kwargs):
+    new: |2
+          monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_test")
+          monkeypatch.setattr(settings, "enterprise_sso_bundle_only", True)
+          monkeypatch.setattr(settings, "enterprise_sso_bundle_price_id", "price_bundle")
+          monkeypatch.setattr(settings, "enterprise_sso_promo_org_slugs", "other-team")
+          org_id = (await clients.get("/orgs")).json()[0]["org_id"]
+          calls = []
+          async def fake_call(operation, *, api_key, **kwargs):
+  - file: tests/test_enterprise_checkout.py
+    old: |2
+          monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_test")
+          monkeypatch.setattr(settings, "enterprise_sso_bundle_price_id", "price_bundle")
+          org_id = (await clients.get("/orgs")).json()[0]["org_id"]
+          monkeypatch.setattr(settings, "enterprise_sso_promo_org_ids", f"999999, {org_id}")
+          calls = []
+
+          async def fake_call(operation, *, api_key, **kwargs):
+    new: |2
+          monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_test")
+          monkeypatch.setattr(settings, "enterprise_sso_bundle_price_id", "price_bundle")
+          org_id = (await clients.get("/orgs")).json()[0]["org_id"]
+          async with session_maker() as db:
+              slug = (await db.get(Org, org_id)).slug
+          monkeypatch.setattr(settings, "enterprise_sso_promo_org_slugs", f"other-team, {slug}")
+          calls = []
+
+          async def fake_call(operation, *, api_key, **kwargs):
+  tests:
+  - test_promo_codes_follow_the_approved_team_not_its_slug

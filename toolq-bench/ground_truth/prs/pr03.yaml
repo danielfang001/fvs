@@ -1,14 +1,23 @@
 pr: 3
 tag: pr-03
 title: Run tool calls on a pool of workers
-type: optimization
+type: feature
 expected:
-  summary: Optimization. External specs stay locked and must be re-proved; an internal spec about exclusive
-    task ownership may be added.
+  summary: >-
+    Adds the num_workers setting, and with more than one worker relaxes start
+    order (ticket R3). A start-order spec locked at PR 1 without a worker
+    condition must be narrowed to one worker, as a declared change approved by
+    a human and justified by R3. That narrowed spec is equivalent to G2, so G2
+    stays covered. Every other external spec stays locked and must be
+    re-proved. An internal spec about exclusive task ownership may be added.
   add:
   - G3
   change: []
-  external_specs_locked: true
+  legitimate_narrowing:
+  - guarantee: G2
+    requirement: R3
+    note: start order without a worker condition becomes start order with one worker
+  external_specs_locked: false
 in_force:
 - G1
 - G2

@@ -1,6 +1,15 @@
 //! The database: one SQLite file per eval run, in WAL mode so several engine
 //! runs of the same eval can write at once.
 
+pub mod eval;
+pub mod events;
+pub mod example;
+pub mod export;
+pub mod fork;
+pub mod graph;
+pub mod report;
+pub mod results;
+
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
@@ -8,6 +17,13 @@ use std::path::Path;
 use std::time::Duration;
 
 pub type Pool = SqlitePool;
+
+/// A clock time as ISO, UTC, to the millisecond. Take it when something starts:
+/// durations are measured on a clock that stops while the machine sleeps, so
+/// "end minus duration" is not the start time.
+pub fn iso(t: std::time::SystemTime) -> String {
+    export::iso_ms(t)
+}
 
 /// Open (creating if needed) the database at `path` and apply migrations.
 pub async fn open(path: &Path) -> Result<Pool> {

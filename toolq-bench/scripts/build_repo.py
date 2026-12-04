@@ -1,6 +1,6 @@
 """Build the toolq git repository (the part the engine is allowed to see).
 
-Creates ./repo with one commit per PR, tagged pr-01 .. pr-08. PR 4 has two
+Creates ./repo with one commit per PR, tagged pr-01 .. pr-10. PR 4 has two
 commits: its buggy first commit (tag pr-04-first-commit) and the fix (pr-04).
 
 Usage: python scripts/build_repo.py [--out repo]
@@ -22,6 +22,8 @@ SEQUENCE = [
     ("pr06", "pr-06", "#6 Let urgent tool calls jump the queue", "2026-03-02T10:00:00"),
     ("pr07", "pr-07", "#7 Run several tool calls in parallel for one step", "2026-03-16T10:00:00"),
     ("pr08", "pr-08", "#8 Reject new tool calls when the queue is full", "2026-03-30T10:00:00"),
+    ("pr09", "pr-09", "#9 Wake fewer workers and take locks less often", "2026-04-13T10:00:00"),
+    ("pr10", "pr-10", "#10 Hand tasks to workers through a dispatcher thread", "2026-04-27T10:00:00"),
 ]
 
 

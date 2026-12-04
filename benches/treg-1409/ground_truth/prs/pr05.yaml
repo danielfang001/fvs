@@ -1,0 +1,40 @@
+pr: 5
+tag: pr-05
+title: 'feat(routing): a quoted_absent transform, so a page that ignores the quoted phrase is not a hit'
+type: feature
+upstream:
+  buggy_pr: 1409
+  fix_pr: 1412
+in_force: []
+mutants:
+- id: treg-1409-1
+  guarantee: real-bug
+  desc: 'quoted_absent counts a phrase the search excludes (`-"careers"`, `-intitle:"jobs"`) as one the rows must mention. Example: `Acme pricing -"careers"` with the row "Acme pricing plans" is judged a miss, so the route moves on (each attempt billed) and can end with no answer.'
+  edits:
+  - file: src/treg/domain/catalog/routing/paths.py
+    old: |
+      def quoted_absent(q: Any, rows: Any) -> bool:
+          """True when the question quotes phrases (`"Dolby Family Ventures"`) and not one row mentions any of
+          them in any of its text (title, snippet, link: every string the row carries), compared without
+          case, accents or punctuation. A phrase the search operator excludes (`-"careers"`,
+          `-intitle:"jobs"`) is not asked for. A question with no quoted phrase, or no rows, is never judged."""
+          if not isinstance(q, str) or not isinstance(rows, list) or not rows:
+              return False
+          phrases = [_fold(m.group(1) or m.group(2)) for m in _QUOTED.finditer(q)
+                     if not re.search(r"\S*$", q[:m.start()]).group().startswith("-")]
+          phrases = [p for p in phrases if p]
+          if not phrases:
+              return False
+    new: |
+      def quoted_absent(q: Any, rows: Any) -> bool:
+          """True when the question quotes phrases (`"Dolby Family Ventures"`) and not one row mentions any of
+          them in any of its text (title, snippet, link: every string the row carries), compared without
+          case, accents or punctuation. A question with no quoted phrase, or no rows, is never judged."""
+          if not isinstance(q, str) or not isinstance(rows, list) or not rows:
+              return False
+          phrases = [_fold(a or b) for a, b in _QUOTED.findall(q)]
+          phrases = [p for p in phrases if p]
+          if not phrases:
+              return False
+  tests:
+  - test_an_excluded_quoted_phrase_is_not_asked_for

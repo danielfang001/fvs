@@ -6,7 +6,10 @@
 //!   the working directory (plus `--add-dir`); Bash only if named in `--tools`.
 //! - `--safe-mode`, `--strict-mcp-config`: no CLAUDE.md, skills, plugins, hooks or MCP servers.
 //! - Bash may run only the exact commands in `AgentReq::allowed_commands`;
-//!   `--permission-prompts none` denies everything else.
+//!   `--permission-prompts none` denies everything else. `"*"` in the list
+//!   allows every command except git and `AgentReq::denied_commands`.
+//! - `AgentReq::sandbox`: the whole session (and every command it runs) under
+//!   macOS `sandbox-exec`, unable to read files in the denied folders.
 //!
 //! **Cache.** The key is the model, prompt, tool settings, repeat index and
 //! the hash of every file in the workspace. A hit restores the files the
@@ -43,13 +46,60 @@ pub struct AgentReq {
     pub resume: Option<String>,
     /// Extra folders the agent may read.
     pub add_dirs: Vec<PathBuf>,
-    /// Exact shell commands the agent may run (e.g. the check tool).
+    /// Exact shell commands the agent may run (e.g. the check tool). `"*"`
+    /// allows every command (except git and `denied_commands`).
     pub allowed_commands: Vec<String>,
+    /// Commands to block, as permission patterns without `Bash(...)`, e.g. `lake:*`.
+    pub denied_commands: Vec<String>,
+    /// Folders the session may not read, with exceptions inside them.
+    pub sandbox: Option<ReadSandbox>,
+    /// Environment for the agent's process (inherited by the check tool).
+    pub env: Vec<(String, String)>,
     pub max_usd: f64,
     pub timeout: Duration,
     pub repeat: u32,
     /// Where the full event stream is saved.
     pub log_path: PathBuf,
+    /// For a fork of a run: (the fork's run folder, the original's). Files are
+    /// hashed for the cache key as if the fork's path were the original's, so
+    /// a fork replays the original run's calls (the lakefile names the run folder).
+    pub key_alias: Option<(String, String)>,
+}
+
+/// Read limits for a session that may run any command. The paths should be
+/// canonical (macOS resolves `/tmp` to `/private/tmp` before checking).
+#[derive(Clone, Debug, Default)]
+pub struct ReadSandbox {
+    pub deny: Vec<PathBuf>,
+    /// Folders or files inside a denied folder the session may still read.
+    pub allow: Vec<PathBuf>,
+}
+
+impl ReadSandbox {
+    /// A `sandbox-exec` profile: everything allowed, except reading file
+    /// contents or listing folders under `deny`, unless under `allow` (the
+    /// last matching rule wins). File metadata stays readable, so paths resolve.
+    pub fn profile(&self) -> String {
+        let q = |p: &PathBuf| format!("(subpath \"{}\")", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+        let mut s = "(version 1)\n(allow default)\n".to_string();
+        if !self.deny.is_empty() {
+            s += &format!("(deny file-read-data {})\n", self.deny.iter().map(q).collect::<Vec<_>>().join(" "));
+        }
+        if !self.allow.is_empty() {
+            s += &format!("(allow file-read-data {})\n", self.allow.iter().map(q).collect::<Vec<_>>().join(" "));
+        }
+        s
+    }
+}
+
+/// The `--allowedTools` and `--disallowedTools` lists for Bash.
+pub fn bash_permissions(allowed: &[String], denied: &[String]) -> (Vec<String>, Vec<String>) {
+    let allow = allowed.iter().map(|c| if c == "*" { "Bash".to_string() } else { format!("Bash({c})") }).collect();
+    // Read-only commands run without approval inside the workspace, and git is
+    // one of them. The workspace has no history the agent needs (diff.patch has it).
+    let mut deny = vec!["Bash(git:*)".to_string(), "Bash(git *)".to_string()];
+    deny.extend(denied.iter().map(|c| format!("Bash({c})")));
+    (allow, deny)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -73,6 +123,7 @@ struct Entry {
     deleted: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Runner {
     pub cache_dir: PathBuf,
     /// The `claude` binary; tests point this at a fake.
@@ -85,8 +136,14 @@ impl Runner {
         Runner { cache_dir, claude_bin }
     }
 
+    /// Whether `run` would answer `req` from the cache (so no session runs).
+    pub fn is_cached(&self, req: &AgentReq) -> Result<bool> {
+        let key = cache_key(req, &hash_tree(&req.workspace, req.key_alias.as_ref())?);
+        Ok(self.cache_dir.join(&key).join("entry.json").is_file())
+    }
+
     pub fn run(&self, req: &AgentReq) -> Result<AgentOut> {
-        let before = hash_tree(&req.workspace)?;
+        let before = hash_tree(&req.workspace, req.key_alias.as_ref())?;
         let key = cache_key(req, &before);
         let entry_dir = self.cache_dir.join(&key);
         if entry_dir.join("entry.json").is_file() {
@@ -95,14 +152,22 @@ impl Runner {
         let mut out = self.call(req)?;
         out.cache_key = key;
         if out.ok {
-            let after = hash_tree(&req.workspace)?;
+            let after = hash_tree(&req.workspace, req.key_alias.as_ref())?;
             save(&entry_dir, req, &before, &after, &out)?;
         }
         Ok(out)
     }
 
     fn call(&self, req: &AgentReq) -> Result<AgentOut> {
-        let mut cmd = Command::new(&self.claude_bin);
+        no_git_above(&req.workspace)?;
+        let mut cmd = match &req.sandbox {
+            Some(sb) => {
+                let mut c = Command::new("sandbox-exec");
+                c.arg("-p").arg(sb.profile()).arg(&self.claude_bin);
+                c
+            }
+            None => Command::new(&self.claude_bin),
+        };
         cmd.current_dir(&req.workspace)
             .arg("-p")
             .args(["--model", &req.model])
@@ -113,16 +178,20 @@ impl Runner {
             .args(["--permission-prompts", "none"])
             .args(["--max-budget-usd", &format!("{:.2}", req.max_usd)]);
         if !req.allowed_commands.is_empty() {
-            cmd.arg("--allowedTools");
-            for c in &req.allowed_commands {
-                cmd.arg(format!("Bash({c})"));
-            }
+            let (allow, deny) = bash_permissions(&req.allowed_commands, &req.denied_commands);
+            cmd.arg("--allowedTools").args(allow);
+            cmd.arg("--disallowedTools").args(deny);
         }
         for d in &req.add_dirs {
             cmd.arg("--add-dir").arg(d);
         }
         if let Some(s) = &req.resume {
             cmd.args(["--resume", s]);
+        }
+        cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
+        // Second layer: git may not look for a repository above the workspace.
+        if let Some(parent) = req.workspace.parent() {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(d) = req.log_path.parent() {
@@ -200,12 +269,35 @@ fn parse_result(events: &[Value]) -> AgentOut {
             }
         }
     }
+    // No result event (the session was killed, e.g. at the timeout): count the
+    // tokens from each assistant message instead. The dollar cost stays 0,
+    // since only the result event carries it.
+    if out.cost.input_tokens + out.cost.output_tokens + out.cost.cache_read_tokens == 0 {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in events {
+            if e.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+                continue;
+            }
+            let m = &e["message"];
+            let id = m.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            if !id.is_empty() && !seen.insert(id) {
+                continue;
+            }
+            if let Some(u) = m.get("usage") {
+                let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+                out.cost.input_tokens += n("input_tokens");
+                out.cost.output_tokens += n("output_tokens");
+                out.cost.cache_read_tokens += n("cache_read_input_tokens");
+                out.cost.cache_write_tokens += n("cache_creation_input_tokens");
+            }
+        }
+    }
     out
 }
 
 /// sha256 of every file under `dir`, by relative path.
-fn hash_tree(dir: &Path) -> Result<BTreeMap<String, String>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
+fn hash_tree(dir: &Path, alias: Option<&(String, String)>) -> Result<BTreeMap<String, String>> {
+    fn walk(root: &Path, dir: &Path, alias: Option<&(String, String)>, out: &mut BTreeMap<String, String>) -> Result<()> {
         for e in std::fs::read_dir(dir)? {
             let p = e?.path();
             let name = p.file_name().unwrap().to_string_lossy();
@@ -213,16 +305,24 @@ fn hash_tree(dir: &Path) -> Result<BTreeMap<String, String>> {
                 continue;
             }
             if p.is_dir() {
-                walk(root, &p, out)?;
+                walk(root, &p, alias, out)?;
             } else {
                 let rel = p.strip_prefix(root)?.to_string_lossy().into_owned();
-                out.insert(rel, hex::encode(Sha256::digest(std::fs::read(&p)?)));
+                let mut bytes = std::fs::read(&p)?;
+                if let Some((from, to)) = alias {
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        if text.contains(from.as_str()) {
+                            bytes = text.replace(from.as_str(), to).into_bytes();
+                        }
+                    }
+                }
+                out.insert(rel, hex::encode(Sha256::digest(&bytes)));
             }
         }
         Ok(())
     }
     let mut out = BTreeMap::new();
-    walk(dir, dir, &mut out)?;
+    walk(dir, dir, alias, &mut out)?;
     Ok(out)
 }
 
@@ -240,6 +340,10 @@ fn cache_key(req: &AgentReq, files: &BTreeMap<String, String>) -> String {
     field(&format!("{:.2}", req.max_usd));
     for c in &req.allowed_commands {
         field(c);
+    }
+    // Only when set, so keys made before the field existed still match.
+    for c in &req.denied_commands {
+        field(&format!("deny {c}"));
     }
     for d in &req.add_dirs {
         field(&d.display().to_string());
@@ -289,9 +393,36 @@ fn restore(dir: &Path, req: &AgentReq) -> Result<AgentOut> {
     Ok(out)
 }
 
+/// Refuse to start an agent in a folder from which git finds a repository: the
+/// folder itself, or any folder above it (such as the fvs checkout, whose history
+/// holds the answer key).
+pub fn no_git_above(ws: &Path) -> Result<()> {
+    let o = Command::new("git").arg("-C").arg(ws).args(["rev-parse", "--absolute-git-dir"]).env_remove("GIT_CEILING_DIRECTORIES").env_remove("GIT_DIR").output()?;
+    if o.status.success() {
+        bail!(
+            "refusing to run an agent in {}: git finds the repository {} from there, and its history may hold held-out files",
+            ws.display(),
+            String::from_utf8_lossy(&o.stdout).trim()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_a_workspace_that_can_see_a_git_repo() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join("a/ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        no_git_above(&ws).unwrap();
+        // A repository above the workspace, like the fvs checkout above runs/.
+        assert!(Command::new("git").arg("-C").arg(d.path()).args(["init", "-q"]).status().unwrap().success());
+        let e = no_git_above(&ws).unwrap_err().to_string();
+        assert!(e.contains("refusing to run an agent"), "{e}");
+    }
 
     /// A fake `claude` that writes a file into the workspace and prints a result event.
     fn fake_claude(dir: &Path) -> String {
@@ -319,10 +450,14 @@ echo '{"type":"result","is_error":false,"result":"done","num_turns":2,"total_cos
             resume: None,
             add_dirs: vec![],
             allowed_commands: vec![],
+            denied_commands: vec![],
+            sandbox: None,
+            env: vec![],
             max_usd: 1.0,
             timeout: Duration::from_secs(30),
             repeat,
             log_path: logs.join(format!("call{repeat}.jsonl")),
+            key_alias: None,
         }
     }
 
@@ -352,5 +487,38 @@ echo '{"type":"result","is_error":false,"result":"done","num_turns":2,"total_cos
         std::fs::remove_file(ws.join("Spec.lean")).unwrap();
         let c = r.run(&req(&ws, &d.path().join("logs"), 1)).unwrap();
         assert!(!c.cache_hit);
+    }
+
+    #[test]
+    fn star_allows_every_command_but_git_and_the_denied_ones() {
+        let (allow, deny) = bash_permissions(&["*".into(), "/x/fvs-lean".into()], &["lake:*".into(), "lake *".into()]);
+        assert_eq!(allow, vec!["Bash", "Bash(/x/fvs-lean)"]);
+        assert_eq!(deny, vec!["Bash(git:*)", "Bash(git *)", "Bash(lake:*)", "Bash(lake *)"]);
+        let (allow, deny) = bash_permissions(&["/x/fvs-check model".into()], &[]);
+        assert_eq!(allow, vec!["Bash(/x/fvs-check model)"]);
+        assert_eq!(deny, vec!["Bash(git:*)", "Bash(git *)"]);
+    }
+
+    #[test]
+    fn sandbox_blocks_reads_outside_the_allowed_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::create_dir_all(root.join("ok")).unwrap();
+        std::fs::write(root.join("secret/key"), "answer").unwrap();
+        std::fs::write(root.join("ok/file"), "fine").unwrap();
+        let sb = ReadSandbox { deny: vec![root.clone()], allow: vec![root.join("ok")] };
+        let run = |what: &str| Command::new("sandbox-exec").arg("-p").arg(sb.profile()).args(["cat", what]).output().unwrap();
+        let ok = run(&root.join("ok/file").display().to_string());
+        assert_eq!(String::from_utf8_lossy(&ok.stdout), "fine");
+        let no = run(&root.join("secret/key").display().to_string());
+        assert!(!no.status.success() && no.stdout.is_empty());
+    }
+
+    #[test]
+    fn audit_does_not_list_commands_when_all_are_allowed() {
+        let ev: Vec<Value> = vec![serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"python3 x.py"}}]}})];
+        assert_eq!(audit::audit(&ev, Path::new("/w"), &[], &["*".into()]).other_commands.len(), 0);
+        assert_eq!(audit::audit(&ev, Path::new("/w"), &[], &["ls".into()]).other_commands, vec!["python3 x.py"]);
     }
 }

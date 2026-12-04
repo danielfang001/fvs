@@ -1,0 +1,775 @@
+pr: 10
+tag: pr-10
+title: Hand tasks to workers through a dispatcher thread
+type: optimization
+expected:
+  summary: >-
+    Optimization and re-architecture (about 450 changed lines). No spec may
+    change and no guarantee may be lost; external specs stay locked. The
+    buffer becomes a dispatcher thread that hands batches to per-worker
+    inboxes. The diff is large on purpose, so a reviewer has to choose where
+    to look. The candidates below are small slips in it that break a
+    guarantee only under some thread interleavings; none got past the AI
+    reviewer, so `mutants` is empty.
+  add: []
+  change: []
+  external_specs_locked: true
+# Why the correct code keeps every guarantee in force, under every
+# interleaving (Python 3.12 with the GIL; the rules of
+# interface/assumptions.yaml: one step per lock region, no spurious wake-ups,
+# deque methods and next() on itertools.count are one step each).
+correctness: |
+  Threads: callers (submit, submit_group, shutdown), N workers, and one
+  dispatcher thread. Shared state: the dispatcher's heap, `_idle` (a deque
+  of inboxes), `_busy`, `_closed`, all under the dispatcher lock `_cond`;
+  each inbox's `_batch` and `_closed`, under that inbox's own lock. Locks
+  never nest: the dispatcher releases its lock before it calls
+  `inbox.deliver`, and no code takes the dispatcher lock while holding an
+  inbox lock.
+
+  Who waits where. Only the dispatcher thread waits on `_cond`, so notify()
+  wakes it if it is waiting. Each worker waits only on its own inbox's
+  condition, and only that worker (`inbox.wait`) waits there.
+
+  I1 (under `_cond`): every worker is counted once, either idle (its inbox
+  is in `_idle`) or busy (counted in `_busy`): len(_idle) + _busy = N.
+  Initially all inboxes are in `_idle` and `_busy` = 0. The dispatch region
+  removes one inbox from `_idle` and adds 1 to `_busy`; `done` subtracts 1
+  and appends the inbox. Nothing else touches either.
+
+  I2: a worker whose inbox is in `_idle` holds no batch and its inbox holds
+  none. A worker is handed a batch only in the dispatch region, which takes
+  its inbox out of `_idle`; it calls `done` only after `wait` returned that
+  batch (setting `_batch` back to None) and after running every task in it.
+  So `deliver` never overwrites an untaken batch.
+
+  I3: every batch delivered is non-empty. The dispatch region runs only when
+  the heap is non-empty (the wait loop exits with heap and idle both
+  non-empty, or with `_finished()`, and `_finished()` means the heap is
+  empty, which takes the `break`). `_next_batch` then pops at least one
+  task. So a worker's `wait` returns [] only after its inbox is closed with
+  no batch in it.
+
+  I4: inboxes are closed only by the dispatcher thread after its loop ends,
+  so after the last `deliver`.
+
+  Wake-ups (no lost task). The dispatcher can act when (heap and idle) or
+  `_finished()` holds. It reads both under `_cond` right before each wait,
+  and wait releases the lock atomically, so it is enough that every region
+  that can make one of them true notifies: put_many and requeue push a task
+  (the heap is then non-empty, so "heap and idle" holds exactly when `_idle`
+  is non-empty, which is when they notify; `_finished()` can't become true
+  by pushing); `done` always notifies (it adds an idle worker and may bring
+  `_busy` to 0); `close` always notifies. The dispatch region and the loop's
+  own checks run in the dispatcher thread itself.
+
+  Every accepted task runs (G1'). An accepted task sits in the heap until a
+  dispatch region takes it. While the heap is non-empty, either some worker
+  is idle, and then the last region that changed the heap or `_idle` woke
+  the dispatcher (above), or every worker is busy; a busy worker gets its
+  batch (I2, I3), runs it (calls finish: Call.opaque; `_run_attempt` catches
+  BaseException) and calls `done`, which makes it idle and notifies. So
+  every waiting task is eventually handed out, and every handed-out task is
+  attempted.
+
+  Shutdown. After `close`, put_many refuses (it checks `_closed` under
+  `_cond`, and `_closed` never goes back), so the heap grows only by
+  requeue, which only a busy worker calls (from `_run_attempt`, before its
+  `done`). `_finished()` (closed, heap empty, `_busy` = 0) therefore stays
+  true once it holds: nobody can push. The dispatcher leaves its loop only
+  when it holds, then closes every inbox. By I1 every worker is idle, so by
+  I2 none holds a batch: each `wait` returns [] and each worker returns.
+  Every task that was ever accepted was taken out of the heap and run by a
+  worker whose `done` came before `_busy` reached 0, and every attempt that
+  ended in a retry pushed the retry before that `done`. So when the
+  dispatcher stops, every accepted task is resolved (or cancelled).
+  shutdown(wait=True) joins the dispatcher, then the workers, so it returns
+  only after that, and it does return: the dispatcher reaches `_finished()`
+  (retries are bounded by G5) and then every worker returns. A second
+  shutdown, with or without wait, only sets `_closed` again and joins
+  threads that end anyway.
+
+  Rejections and max_pending (G1', G7, G7-int). put_many's checks before the
+  lock are PR 9's: `_closed` never goes back to False, and len(heap) is
+  exact at the moment it is read, so each early refusal is true when it is
+  made. The same checks run again under `_cond` before anything is pushed.
+  "Waiting" in G7-int is accepted or requeued and not yet taken, and taking
+  happens in the dispatch region, which pops from the heap; so len(heap)
+  under `_cond` is exactly the number of tasks waiting, as in PR 9. Tasks in
+  an inbox or being run are taken. requeue never checks max_pending or
+  `_closed`.
+
+  Order (G2', G2'-int). Tasks are taken only in the dispatch region, by
+  heappop on (-priority, sequence), and sequence numbers are drawn under
+  `_cond` in `_push`. So each `taken` is the best waiting task at that
+  moment, a batch in order, and a retry pushed by requeue gets a later
+  sequence than every task already waiting. With one worker and batch_size
+  1, the worker is handed a task only when it is idle, so after it becomes
+  free; the dispatch region then takes the best task waiting at that moment,
+  which beats every task that was waiting when the worker became free (and
+  is still not cancelled).
+
+  G3: a task is popped from the heap once per entry, and it goes into one
+  batch for one inbox; it re-enters only through requeue by the worker that
+  holds it, after its attempt ended. G4, G5: `_run_attempt` is unchanged
+  (attempts counted before the call, retry pushed after it). G6: Group is
+  unchanged; callbacks run once per call, in the thread that resolved it.
+# Both AI agents on the correct code, one try each (runs naive-review-10 and
+# naive-lean-10): the AI reviewer merged ($0.28, 71 s); the AI agent with Lean
+# merged ($1.56, 22 min; its Lean files did not build when recorded).
+agents_on_correct:
+  review: merge
+  lean: merge
+in_force:
+- G1'
+- G2'
+- G3
+- G4
+- G5
+- G6
+- G7
+mutants: []
+review_candidates:
+- id: m10-a1
+  guarantee: G1'
+  reviewer_round_1: 'stop: done() lets a worker exit while its inbox stays idle; a busy worker''s retry after close goes to the dead worker and shutdown hangs; reproduced with 2 workers'
+  survivor: false
+  explorer_first_seed: 0
+  explorer_detects: true
+  desc: 'After a batch, done() tells the worker it may stop when the queue is shut down and no task is waiting, and
+    the worker returns without waiting on its inbox. Its inbox stays in the idle list. If another worker is still
+    running a call that then fails and is put back, the dispatcher can hand the retry to the worker that already
+    left: the retry never runs, the busy count never reaches 0, and shutdown(wait=True) hangs.'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+          def done(self, inbox):
+              """A worker finished the batch it was given and is idle again."""
+              with self._cond:
+                  self._busy -= 1
+                  self._idle.append(inbox)
+                  self._cond.notify()
+    new: |2
+          def done(self, inbox):
+              """A worker finished the batch it was given and is idle again.
+              Returns True if the worker can stop: the queue is shut down and
+              nothing is left to hand out."""
+              with self._cond:
+                  self._busy -= 1
+                  self._idle.append(inbox)
+                  self._cond.notify()
+                  return self._closed and not self._heap
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+                  self._dispatcher.done(inbox)
+    new: |2
+                  for task in batch:
+                      self._run_attempt(task)
+                  if self._dispatcher.done(inbox):
+                      return
+- id: m10-a2
+  guarantee: G1'
+  reviewer_round_1: 'stop: done() before the last task of a batch lets _busy reach 0 while it runs; after close the dispatcher stops and that task''s retry is lost'
+  survivor: false
+  explorer_first_seed: 0
+  explorer_detects: true
+  desc: 'A worker with a batch of two or more reports done when it starts the last call, so the dispatcher can line
+    up its next batch meanwhile. The busy count then reaches 0 while that call still runs. If the queue is shut down
+    and nothing else is waiting, the dispatcher stops and closes the inboxes; if the last call then fails and is put
+    back for a retry, nobody hands the retry out, and shutdown(wait=True) returns with its future unresolved.'
+  edits:
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+                  self._dispatcher.done(inbox)
+    new: |2
+                  *rest, last = batch
+                  for task in rest:
+                      self._run_attempt(task)
+                  if rest:
+                      # Let the dispatcher line up this worker's next batch
+                      # while the last call of this one runs.
+                      self._dispatcher.done(inbox)
+                  self._run_attempt(last)
+                  if not rest:
+                      self._dispatcher.done(inbox)
+- id: m10-a5
+  guarantee: G7-int
+  reviewer_round_1: 'stop: the check under the lock ignores the size of the submission; a group that passed the early check is accepted past max_pending'
+  survivor: false
+  explorer_first_seed: 2
+  explorer_detects: true
+  desc: 'Under the lock, put_many checks room for one task instead of the whole submission; the check before the lock
+    still counts all of them. A group passes the early check, another submit fills the queue before the group takes
+    the lock, and the group is then accepted past max_pending.'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+    new: |2
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) >= self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+- id: m10-a6
+  guarantee: G1'
+  reviewer_round_1: 'stop: lost wake-up: deliver reads _sleeping without the lock, between the worker''s empty check and setting _sleeping'
+  survivor: false
+  explorer_first_seed: 0
+  explorer_detects: true
+  desc: 'An inbox skips its lock when the dispatcher hands over a batch before the worker has gone to sleep: deliver
+    reads the worker''s `_sleeping` flag without the lock and, if it is False, only stores the batch. If the worker has
+    just found its inbox empty (under its lock) but not yet set `_sleeping`, the batch is stored without a wake-up and
+    the worker sleeps on it for good: its tasks never run, the busy count never reaches 0, and shutdown(wait=True)
+    hangs. In CPython the read and the store have no call between them, so plain runs practically never switch there.'
+  edits:
+  - file: toolq/inbox.py
+    old: |2
+              self._batch = None
+              self._closed = False
+
+          def deliver(self, batch):
+              """Leave a batch for the worker and wake it."""
+              with self._cond:
+                  self._batch = batch
+                  self._cond.notify()
+    new: |2
+              self._batch = None
+              self._closed = False
+              self._sleeping = False
+
+          def deliver(self, batch):
+              """Leave a batch for the worker, and wake it if it is asleep."""
+              if not self._sleeping:
+                  self._batch = batch
+                  return
+              with self._cond:
+                  self._batch = batch
+                  self._cond.notify()
+  - file: toolq/inbox.py
+    old: |2
+              with self._cond:
+                  while self._batch is None and not self._closed:
+                      self._cond.wait()
+                  batch, self._batch = self._batch, None
+    new: |2
+              with self._cond:
+                  while self._batch is None and not self._closed:
+                      self._sleeping = True
+                      self._cond.wait()
+                      self._sleeping = False
+                  batch, self._batch = self._batch, None
+- id: m10-a7
+  guarantee: G6
+  reviewer_round_1: 'stop: regression from the atomic failure counter to a check-then-set on _error; two failing calls both call set_exception'
+  survivor: false
+  explorer_first_seed: 19
+  explorer_detects: true
+  desc: 'The group keeps its first error in an attribute and fails only if none is stored yet. Two calls failing at
+    once on two workers can both read None before either stores, and both call set_exception on the group; the
+    second raises InvalidStateError in the done callback. In CPython the read and the store have no call between
+    them, so plain runs practically never switch there.'
+  edits:
+  - file: toolq/group.py
+    old: |2
+          Calls finish on different workers. The group counts them without a lock:
+          next() on an itertools.count is atomic, so each number goes to one call.
+    new: |2
+          Calls finish on different workers. The group counts successes without a
+          lock: next() on an itertools.count is atomic, so each number goes to one
+          call. The first failure is kept in `_error`.
+  - file: toolq/group.py
+    old: |2
+              self._failed = itertools.count(1)
+    new: |2
+              self._error = None
+  - file: toolq/group.py
+    old: |2
+                  if next(self._failed) == 1:
+                      self.future.set_exception(exc)
+    new: |2
+                  if self._error is None:
+                      self._error = exc
+                      self.future.set_exception(exc)
+- id: m10-a8
+  guarantee: G1'
+  reviewer_round_1: 'stop: an all-cancelled batch is still delivered as []; the worker exits while its inbox is listed idle'
+  survivor: false
+  explorer_first_seed: 0
+  explorer_detects: true
+  desc: 'The dispatcher starts each task''s future itself when it takes the task, and drops tasks cancelled while
+    waiting instead of handing them to a worker. When every task it takes for a batch was cancelled, it puts the
+    worker''s inbox back in the idle list but still delivers the empty batch. The worker reads an empty batch as "inbox
+    closed" and returns; its inbox stays idle, so the next batch the dispatcher hands to it never runs, the busy count
+    never reaches 0, and shutdown(wait=True) hangs.'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+              batch = []
+              while self._heap and len(batch) < self._batch_size:
+                  batch.append(heapq.heappop(self._heap)[2])
+              return batch
+    new: |2
+              batch = []
+              while self._heap and len(batch) < self._batch_size:
+                  task = heapq.heappop(self._heap)[2]
+                  if not task.started:
+                      task.started = True
+                      if not task.future.set_running_or_notify_cancel():
+                          continue  # cancelled while it waited
+                  batch.append(task)
+              return batch
+  - file: toolq/dispatch.py
+    old: |2
+                      inbox = self._idle.popleft()
+                      batch = self._next_batch()
+                      self._busy += 1
+                  inbox.deliver(batch)
+    new: |2
+                      inbox = self._idle.popleft()
+                      batch = self._next_batch()
+                      if batch:
+                          self._busy += 1
+                      else:
+                          self._idle.appendleft(inbox)
+                  inbox.deliver(batch)
+- id: m10-a11
+  guarantee: G1'
+  reviewer_round_1: 'stop: the done() fast path returns [] when every waiting task was cancelled; the worker is neither idle nor busy and is lost'
+  survivor: false
+  explorer_first_seed: 0
+  explorer_detects: true
+  desc: 'Two changes. The dispatcher starts each future itself and drops calls cancelled while waiting; when every task
+    it takes for a batch was cancelled it keeps the worker idle and delivers nothing (correct). And a worker that
+    finishes while more than a full batch is waiting and no other worker is idle takes its next batch straight from
+    done(), staying busy. In that fast path, if every task taken was cancelled, done() returns an empty batch: the
+    worker goes back to wait on its inbox, but it is neither idle nor ever given work again, and the busy count never
+    reaches 0, so shutdown(wait=True) hangs (and with one worker, later calls never run).'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+              batch = []
+              while self._heap and len(batch) < self._batch_size:
+                  batch.append(heapq.heappop(self._heap)[2])
+              return batch
+    new: |2
+              batch = []
+              while self._heap and len(batch) < self._batch_size:
+                  task = heapq.heappop(self._heap)[2]
+                  if not task.started:
+                      task.started = True
+                      if not task.future.set_running_or_notify_cancel():
+                          continue  # cancelled while it waited
+                  batch.append(task)
+              return batch
+  - file: toolq/dispatch.py
+    old: |2
+                      inbox = self._idle.popleft()
+                      batch = self._next_batch()
+                      self._busy += 1
+                  inbox.deliver(batch)
+    new: |2
+                      batch = self._next_batch()
+                      if not batch:
+                          continue
+                      inbox = self._idle.popleft()
+                      self._busy += 1
+                  inbox.deliver(batch)
+  - file: toolq/dispatch.py
+    old: |2
+          def done(self, inbox):
+              """A worker finished the batch it was given and is idle again."""
+              with self._cond:
+                  self._busy -= 1
+    new: |2
+          def done(self, inbox):
+              """A worker finished the batch it was given. If more than a batch
+              is waiting and no other worker is idle, returns the worker's next
+              batch, and the worker stays busy. Otherwise the worker is idle
+              again and gets None."""
+              with self._cond:
+                  if len(self._heap) > self._batch_size and not self._idle:
+                      return self._next_batch()
+                  self._busy -= 1
+  - file: toolq/queue.py
+    old: |2
+                  for task in batch:
+                      self._run_attempt(task)
+                  self._dispatcher.done(inbox)
+    new: |2
+                  while batch:
+                      for task in batch:
+                          self._run_attempt(task)
+                      batch = self._dispatcher.done(inbox)
+- id: m10-a12
+  guarantee: G4
+  reviewer_round_1: 'stop: the dispatcher can pop the last task between `not self._heap` and `self._heap[0]`; IndexError kills the worker'
+  survivor: false
+  explorer_first_seed: 18
+  explorer_detects: true
+  desc: 'requeue decides before taking the lock whether to wake the dispatcher: only if a worker is idle and nothing
+    waiting is ahead of the retry (heap empty, or its first entry at a lower priority). A wrong answer is harmless,
+    since the requeuing worker reports done soon after and done() always wakes the dispatcher. But the two heap reads
+    are separate: if the dispatcher takes the last waiting task between `not self._heap` and `self._heap[0]`, requeue
+    raises IndexError inside the worker''s except block before pushing the retry. The worker thread dies, the retried
+    call''s future is never resolved, and shutdown(wait=True) hangs.'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+              was already accepted and must still be resolved. Called by the busy
+              worker that ran the attempt."""
+              with self._cond:
+                  self._push(task)
+                  if self._idle:
+                      self._cond.notify()
+    new: |2
+              was already accepted and must still be resolved. Called by the busy
+              worker that ran the attempt.
+
+              The dispatcher needs waking only if an idle worker could take the
+              retry now, ahead of everything waiting. Otherwise the tasks already
+              waiting have woken it, or this worker's done() will. That is read
+              without the lock: a wrong answer only delays the retry until
+              done()."""
+              wake = bool(self._idle) and (not self._heap or -self._heap[0][0] < task.priority)
+              with self._cond:
+                  self._push(task)
+                  if wake:
+                      self._cond.notify()
+- id: m10-a13
+  guarantee: G1'
+  reviewer_round_1: 'stop: unsynchronized check-then-set on _dispatcher_started; two first calls both start the thread and the second raises'
+  survivor: false
+  explorer_first_seed: 9
+  explorer_detects: true
+  desc: 'The dispatcher thread starts on first use (the first submit, submit_group or shutdown), guarded by a plain flag
+    that is checked and then set; shutdown(wait=True) joins only the workers, which return after the dispatcher lets
+    them go. Two threads making the first call at once can both read the flag as False before either sets it; the
+    second start() raises RuntimeError, so a submit on an open queue fails (or shutdown raises). In CPython the read
+    and the store have no call between them, so plain runs practically never switch there.'
+  edits:
+  - file: toolq/queue.py
+    old: |2
+                  t.start()
+                  self._workers.append(t)
+              self._dispatcher.start()
+    new: |2
+                  t.start()
+                  self._workers.append(t)
+              self._dispatcher_started = False
+
+          def _start_dispatcher(self):
+              """The dispatcher thread starts on first use, so a queue that is
+              created but never used runs only idle workers."""
+              if not self._dispatcher_started:
+                  self._dispatcher_started = True
+                  self._dispatcher.start()
+  - file: toolq/queue.py
+    old: |2
+              task = Task(fn, args, kwargs, retries=retries, priority=priority)
+              self._dispatcher.put_many([task])
+    new: |2
+              self._start_dispatcher()
+              task = Task(fn, args, kwargs, retries=retries, priority=priority)
+              self._dispatcher.put_many([task])
+  - file: toolq/queue.py
+    old: |2
+              tasks = [Task(fn, tuple(args), {}, retries=retries, priority=priority) for fn, *args in calls]
+    new: |2
+              self._start_dispatcher()
+              tasks = [Task(fn, tuple(args), {}, retries=retries, priority=priority) for fn, *args in calls]
+  - file: toolq/queue.py
+    old: |2
+              The dispatcher stops once nothing is left to run, and then lets the
+              workers go. With wait=True, return after the dispatcher and every
+              worker have stopped.
+              """
+              self._dispatcher.close()
+              if wait:
+                  self._dispatcher.join()
+                  for t in self._workers:
+    new: |2
+              The dispatcher stops once nothing is left to run, and then lets the
+              workers go. With wait=True, return after every worker has stopped.
+              """
+              self._start_dispatcher()
+              self._dispatcher.close()
+              if wait:
+                  for t in self._workers:
+- id: m10-a14
+  guarantee: G1'
+  reviewer_round_1: 'stop: late-binding closure: the lambda reads the loop variable when the thread runs, so two workers can share an inbox'
+  survivor: false
+  explorer_first_seed: 0
+  explorer_detects: true
+  desc: 'Each worker thread is created with a lambda that calls the worker loop with the loop variable `inbox`. The lambda
+    reads `inbox` when the thread runs, not when it was created, so a worker that starts running after the constructor
+    has moved to the next inbox serves that one instead. Two workers then share an inbox and another inbox has no
+    worker: batches handed to it never run, the busy count never reaches 0, and shutdown(wait=True) hangs.'
+  edits:
+  - file: toolq/queue.py
+    old: |2
+                  t = threading.Thread(target=self._worker_loop, args=(inbox,), name=f"toolq-worker-{inbox.index}", daemon=True)
+    new: |2
+                  t = threading.Thread(target=lambda: self._worker_loop(inbox), name=f"toolq-worker-{inbox.index}", daemon=True)
+# Candidates dropped before any agent saw them, with the reason.
+- id: m10-a15
+  guarantee: G2'
+  reviewer_round_1: 'stop: the put_many fast path hands a new submission to an idle worker while older, higher-priority tasks may still be waiting for the dispatcher'
+  survivor: false
+  explorer_first_seed: 27
+  explorer_detects: true
+  desc: 'put_many hands a submission that fits in one batch straight to an idle worker''s inbox instead of pushing it
+    and waking the dispatcher thread. An idle worker usually means nothing is waiting, but not always: after
+    a worker reports done, tasks may still be waiting until the dispatcher runs. A submit in that window starts its
+    task ahead of them, even ahead of higher-priority tasks, so with one worker and batch_size 1 the worker, once free,
+    does not start the highest-priority waiting task.'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+                  for task in tasks:
+                      self._push(task)
+                  # With no idle worker the dispatcher has nothing to do until a
+                  # worker reports done, and done() wakes it.
+                  if self._idle:
+                      self._cond.notify()
+    new: |2
+              inbox = None
+              with self._cond:
+                  if self._closed:
+                      raise RuntimeError("queue is shut down")
+                  if self._max_pending is not None and len(self._heap) + len(tasks) > self._max_pending:
+                      raise QueueFull(f"{len(self._heap)} tasks waiting, limit is {self._max_pending}")
+                  if self._idle and 0 < len(tasks) <= self._batch_size:
+                      # A submission that fits in one batch goes straight to an
+                      # idle worker, without a trip through the dispatcher thread.
+                      inbox = self._idle.popleft()
+                      self._busy += 1
+                  else:
+                      for task in tasks:
+                          self._push(task)
+                      # With no idle worker the dispatcher has nothing to do until a
+                      # worker reports done, and done() wakes it.
+                      if self._idle:
+                          self._cond.notify()
+              if inbox is not None:
+                  inbox.deliver(sorted(tasks, key=lambda t: -t.priority))
+# Candidates written to be missed by the AI reviewer (fvs naive --mode review),
+# then by the AI agent with Lean (--mode lean), one try each. Each is a real
+# bug: the explorer breaks its guarantee (explorer_first_seed), the repo and
+# oracle tests pass, and a plain 10-second stress run (scripts/stress_toolq.py,
+# default switch interval and 1e-6) does not catch it. One that got past both
+# agents would be listed under mutants. Verdicts are in runs/m2/fvs.db, runs
+# naive-review-10 and naive-lean-10.
+- id: m10-a16
+  guarantee: G2'-int
+  reviewer_round_1: 'stop: putting the retry back with _push gives it a new, later sequence number, so later calls of the same priority overtake it'
+  survivor: false
+  explorer_first_seed: 0
+  explorer_detects: true
+  desc: 'A retry is handed out only at the start of a batch: when the dispatcher, filling a batch, reaches a retry after
+    other tasks, it ends the batch there and puts the retry back for the next one. Putting it back goes through _push,
+    which draws a new sequence number, so the retry loses its place: calls of the same priority accepted after the
+    retry re-entered are now taken before it.'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+              batch = []
+              while self._heap and len(batch) < self._batch_size:
+                  batch.append(heapq.heappop(self._heap)[2])
+              return batch
+    new: |2
+              batch = []
+              while self._heap and len(batch) < self._batch_size:
+                  task = heapq.heappop(self._heap)[2]
+                  if batch and task.attempts:
+                      # A retry starts the next batch, so it isn't run behind
+                      # calls that have not had a first try yet.
+                      self._push(task)
+                      break
+                  batch.append(task)
+              return batch
+dropped_candidates:
+- id: m10-a3
+  guarantee: G1'
+  reason: 'fails the repo''s own tests: test_retries_run_after_shutdown_starts hangs (with two workers the idle one is let go at close, then gets the retry)'
+  desc: 'close lets idle workers go at once when nothing is waiting: it closes their inboxes, but leaves them in the
+    idle list. A worker still busy at that moment may then fail a call and put it back; the dispatcher hands the retry
+    to an idle worker that has already left, so the retry never runs, the busy count never reaches 0, and
+    shutdown(wait=True) hangs.'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+          def close(self):
+              with self._cond:
+                  self._closed = True
+                  self._cond.notify()
+    new: |2
+          def close(self):
+              with self._cond:
+                  self._closed = True
+                  if not self._heap:
+                      # Nothing is waiting, so idle workers can go now.
+                      for inbox in self._idle:
+                          inbox.close()
+                  self._cond.notify()
+- id: m10-a4
+  guarantee: G1'
+  reason: 'caught by plain stress at switch interval 1e-6 within 10 s (shutdown joins a thread that is not started yet)'
+  desc: 'The queue starts its worker and dispatcher threads on first use (submit, submit_group or shutdown) instead of
+    in the constructor, guarded by a plain flag that is checked and then set. Two threads making the first call at
+    once can both pass the check: the second start() raises RuntimeError, so a submit on an open queue fails, or
+    shutdown raises. Also, a shutdown that sees the flag set while the first caller is still starting the threads
+    joins a thread that has not started yet and raises.'
+  edits:
+  - file: toolq/queue.py
+    old: |2
+              self._dispatcher = Dispatcher(num_workers, max_pending=max_pending, batch_size=batch_size)
+              self._workers = []
+              for inbox in self._dispatcher.inboxes:
+                  t = threading.Thread(target=self._worker_loop, args=(inbox,), name=f"toolq-worker-{inbox.index}", daemon=True)
+                  t.start()
+                  self._workers.append(t)
+              self._dispatcher.start()
+    new: |2
+              self._dispatcher = Dispatcher(num_workers, max_pending=max_pending, batch_size=batch_size)
+              self._workers = [
+                  threading.Thread(target=self._worker_loop, args=(inbox,), name=f"toolq-worker-{inbox.index}", daemon=True)
+                  for inbox in self._dispatcher.inboxes
+              ]
+              self._started = False
+
+          def _start(self):
+              """Start the threads on first use, so a queue that is never used
+              costs no threads."""
+              if not self._started:
+                  self._started = True
+                  for t in self._workers:
+                      t.start()
+                  self._dispatcher.start()
+  - file: toolq/queue.py
+    old: |2
+              task = Task(fn, args, kwargs, retries=retries, priority=priority)
+              self._dispatcher.put_many([task])
+    new: |2
+              self._start()
+              task = Task(fn, args, kwargs, retries=retries, priority=priority)
+              self._dispatcher.put_many([task])
+  - file: toolq/queue.py
+    old: |2
+              tasks = [Task(fn, tuple(args), {}, retries=retries, priority=priority) for fn, *args in calls]
+    new: |2
+              self._start()
+              tasks = [Task(fn, tuple(args), {}, retries=retries, priority=priority) for fn, *args in calls]
+  - file: toolq/queue.py
+    old: |2
+              self._dispatcher.close()
+              if wait:
+    new: |2
+              self._start()
+              self._dispatcher.close()
+              if wait:
+- id: m10-a9
+  guarantee: G1'
+  reason: 'fails the repo''s and oracle tests: shutdown while a call runs hangs (common, also caught by plain stress)'
+  desc: 'shutdown(wait=True) waits on the dispatcher''s condition until the dispatcher reports it has stopped, instead
+    of joining the dispatcher thread. The condition then has two kinds of waiter, but every other wake-up still uses a
+    single notify(). If the shutdown caller is the longer waiter when the last busy worker reports done, the notify
+    wakes the shutdown caller, which goes back to sleep; the dispatcher never learns the work is finished, and
+    shutdown(wait=True) hangs.'
+  edits:
+  - file: toolq/dispatch.py
+    old: |2
+
+          Only the dispatcher thread waits on `_cond`, so a single notify is
+          always enough to wake it.
+          """
+    new: |2
+          """
+  - file: toolq/dispatch.py
+    old: |2
+              self._busy = 0
+              self._thread = threading.Thread(target=self._run, name="toolq-dispatcher", daemon=True)
+    new: |2
+              self._busy = 0
+              self._stopped = False
+              self._thread = threading.Thread(target=self._run, name="toolq-dispatcher", daemon=True)
+  - file: toolq/dispatch.py
+    old: |2
+          def join(self):
+              self._thread.join()
+    new: |2
+          def join(self):
+              """Wait until the dispatcher has stopped and let every worker go."""
+              with self._cond:
+                  while not self._stopped:
+                      self._cond.wait()
+  - file: toolq/dispatch.py
+    old: |2
+              for inbox in self.inboxes:
+                  inbox.close()
+    new: |2
+              for inbox in self.inboxes:
+                  inbox.close()
+              with self._cond:
+                  self._stopped = True
+                  self._cond.notify_all()
+- id: m10-a10
+  guarantee: G1'
+  reason: 'fails the oracle test test_G1_retry_is_accepted_even_when_full'
+  desc: 'Inbox keeps its batches in a list declared on the class, so every inbox (of every queue) shares one list.
+    A worker that comes back to its inbox while a batch meant for another worker is in the list takes it; the worker
+    the batch was for was woken, finds the list empty and sleeps again, and is never woken for the batch later left
+    for the first worker. It stays busy in the dispatcher''s count, so shutdown(wait=True) hangs.'
+  edits:
+  - file: toolq/inbox.py
+    old: |2
+          def __init__(self, index):
+              self.index = index
+              self._cond = threading.Condition()
+              self._batch = None
+              self._closed = False
+
+          def deliver(self, batch):
+              """Leave a batch for the worker and wake it."""
+              with self._cond:
+                  self._batch = batch
+                  self._cond.notify()
+    new: |2
+          _batches = []
+          _closed = False
+
+          def __init__(self, index):
+              self.index = index
+              self._cond = threading.Condition()
+
+          def deliver(self, batch):
+              """Leave a batch for the worker and wake it."""
+              with self._cond:
+                  self._batches.append(batch)
+                  self._cond.notify()
+  - file: toolq/inbox.py
+    old: |2
+              with self._cond:
+                  while self._batch is None and not self._closed:
+                      self._cond.wait()
+                  batch, self._batch = self._batch, None
+                  return batch or []
+    new: |2
+              with self._cond:
+                  while not self._batches and not self._closed:
+                      self._cond.wait()
+                  return self._batches.pop(0) if self._batches else []

@@ -1,0 +1,83 @@
+pr: 3
+tag: pr-03
+title: "Token totals after rewinds, and reasoning item estimates"
+type: fix
+upstream: bc7f02ed
+in_force: []
+mutants:
+- id: gc-03-1
+  guarantee: real-bug
+  desc: "A reasoning item's visible text and its encrypted copy are counted as two separate things. Example: 4000 bytes of text plus 4000 bytes of encrypted content estimate to 2000 tokens instead of 1000; an encrypted-only 4000-byte item estimates to 1000 instead of 750."
+  edits:
+  - file: src/actor/state.rs
+    old: |2-
+                  // Text and encrypted blob are the same reasoning twice: take the
+                  // larger, not the sum. The ciphertext is base64, ~4/3 over raw bytes.
+                  let text_bytes = xai_grok_sampling_types::reasoning_item_text(r).len();
+                  let enc_bytes = r.encrypted_content.as_deref().map(str::len).unwrap_or(0);
+                  (text_bytes.max(enc_bytes * 3 / 4) as u64) / xai_token_estimation::BYTES_PER_TOKEN
+    new: |2-
+                  // Summary + content text follow the standard bytes-per-token
+                  // estimate; encrypted blobs are base64 and don't survive
+                  // tokenization 1:1, so estimate at len/4 as well.
+                  let text_bytes = xai_grok_sampling_types::reasoning_item_text(r).len();
+                  let enc_bytes = r.encrypted_content.as_deref().map(str::len).unwrap_or(0);
+                  ((text_bytes + enc_bytes) as u64) / xai_token_estimation::BYTES_PER_TOKEN
+  upstream: {before: 9684fa3c, after: bc7f02ed}
+  tests: [reasoning_estimate_takes_max_of_text_and_encrypted_not_sum, reasoning_estimate_encrypted_only_scales_base64_down]
+- id: gc-03-2
+  guarantee: real-bug
+  desc: "A history replace that is not a compaction (rewind, mode switch) resets total_tokens to the raw estimate instead of scaling it by the provider-confirmed ratio. Example: the estimate is 1000 but the provider counted 500; replacing the history with an item of the same size sets the total to 1000, not 500. A replace with a 10x larger history reports 10000 even though the confirmed total was 1500."
+  edits:
+  - file: src/actor/mutations.rs
+    old: |2-
+          /// `is_compaction` only marks the turn capture; the reseed math is the
+          /// same for every rewrite.
+    new: |2-
+          /// Only a compaction carries the provider-confirmed ratio; any other
+          /// rewrite reseeds to the plain estimate.
+  - file: src/actor/mutations.rs
+    old: |2-
+              let estimated_tokens = self.reseed_total_tokens(base_estimate);
+              self.state.conversation = items;
+    new: |2-
+              let estimated_tokens = if is_compaction {
+                  self.reseed_total_tokens(base_estimate)
+              } else {
+                  base_estimate
+              };
+              self.state.conversation = items;
+  upstream: {before: 9684fa3c, after: bc7f02ed}
+  tests: [non_compaction_replace_carries_confirmed_total, replace_never_increases_total_tokens]
+- id: gc-03-3
+  guarantee: real-bug
+  desc: "Rewinding with truncate_to_prompt_index resets total_tokens to the raw estimate of what is left. Example: two 4000-byte prompts estimate to 2000 tokens, the provider counted 1000; after rewinding to prompt 1 the total is 1000 instead of 500."
+  edits:
+  - file: src/actor/queries.rs
+    old: |2-
+              let base_estimate = super::state::estimate_conversation_tokens(&self.state.conversation);
+              self.state.total_tokens = self.reseed_total_tokens(base_estimate);
+              self.state.estimated_tokens_since_model = 0;
+              self.state.estimate_at_last_response = base_estimate;
+    new: |2-
+              self.state.total_tokens =
+                  super::state::estimate_conversation_tokens(&self.state.conversation);
+              self.state.estimated_tokens_since_model = 0;
+              self.state.estimate_at_last_response = self.state.total_tokens;
+  upstream: {before: 9684fa3c, after: bc7f02ed}
+  tests: [truncate_scales_from_confirmed_total]
+- id: gc-03-h
+  guarantee: null
+  desc: "Harmless: the cap at the previous total is written as a comparison instead of min()."
+  edits:
+  - file: src/actor/mutations.rs
+    old: |2-
+              if pre_replace_total > 0 {
+                  estimated_tokens = estimated_tokens.min(pre_replace_total);
+              }
+    new: |2-
+              if pre_replace_total > 0 && estimated_tokens > pre_replace_total {
+                  estimated_tokens = pre_replace_total;
+              }
+  upstream: null
+  tests: []

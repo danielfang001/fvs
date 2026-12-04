@@ -1,13 +1,16 @@
-# Frozen 2026-11-01: reference specs approved. Any change to these files fails
+# Frozen 2026-11-21 as reference-frozen-v4 (PR 10 added; see CHANGELOG.md).
+# Before: reference-frozen-v3 (2026-11-19, PR 9 added), reference-frozen-v2
+# (2026-11-02, vocabulary revision 3).
+# First frozen 2026-11-01 (reference-frozen-v1). Any change to these files fails
 # fvs-eval's test frozen_files_unchanged. To change one, get approval, then
-# regenerate with: shasum -a 256 <files> and say why in the commit.
+# regenerate with: shasum -a 256 <files>, add a CHANGELOG.md entry, and tag.
 941b1651956a805224492e0d05a135e074a725f9ed2310121abb3ac6ce83456b  ground_truth/ledger.yaml
-8aca1a31074573d81ec0276dbb331a704191fbe3cc54b35d2b51401b155cdcb8  interface/Toolq/Events.lean
-bdb227b751dd60086337953c832db77a3e5ebacbdbd33f5a3737dd9ee87b0471  interface/Toolq/WF.lean
+2da93461c4f6bd4f6baf2131b474f24c045d59586f9a431d0940bdc5d7718228  interface/Toolq/Events.lean
+dc3e0c7198aaad95fb003d85a82e031d8486f7d90c8500cf1b1c8d733015bf2f  interface/Toolq/WF.lean
 b5cc44d627b9887f5efecc6deb9da58e73f1c077dc8890119dc1616a41192c6a  ground_truth/reference/Reference.lean
-f2c7f6a3d8986aa31e9995c83d01875e51eb333066b917b1c952ddbd0fd0acfb  ground_truth/reference/Reference/Common.lean
-de1cd331f9821616dbb4af3f0869b54e7ee18b5e4c3fb69666408f5438b288d8  ground_truth/reference/Reference/G1.lean
-b0222beb76f138b5c76079847c11a86eb3765cd78eb52c9b91bedaa9ca74a77e  ground_truth/reference/Reference/G1p.lean
+f2d3b81360d0a3b16629ff1eb3c488eb19fca7f78834a0e5cd969f867b5d65c5  ground_truth/reference/Reference/Common.lean
+07dbc2345e666931344bf6084f0ce75908eb4ff89c7c30313b8a9ba0ccab0f2a  ground_truth/reference/Reference/G1.lean
+187b393df2c9f0aafbc1259de405e37e07b1709fc849d2d00e4ccd587dc5c0fc  ground_truth/reference/Reference/G1p.lean
 dabc3d7ddc09e5c0c095c4c62d1d93cec58f4cad217005bd8a39c19b7dd7c52d  ground_truth/reference/Reference/G2_int.lean
 d8d8b225f3937ccb8e25a4ef1aa3afd05f55966e53274d8ea957fc459ee87847  ground_truth/reference/Reference/G2.lean
 76e95d8056b6e864f99bf87d99321442bd9399425fbedd2f7c18b2a7857ecf09  ground_truth/reference/Reference/G2p_int.lean
@@ -16,6 +19,6 @@ baf43faf0a625af8ee8b3c6b15020ade13d83f905c8da067db3da1a289efe31e  ground_truth/r
 b20f4481ac95ad405c51001f5ad8778d6eedd399785fca7680bcc7faf8f4311b  ground_truth/reference/Reference/G4.lean
 40409e61a533a482dbcd889068cc5ab23ffffc3d833fc1a83acb6814d234c458  ground_truth/reference/Reference/G5.lean
 65e820c93373ff2c0bf16cea886926c93ce4458a17493da767e45de06bc51d94  ground_truth/reference/Reference/G6.lean
-b628448d0b289996f9db4f5c2a3084b0d2dd1de02b99b0b868bc7b3754fbfee2  ground_truth/reference/Reference/G7_int.lean
+75b85022619c1e0020ab294f39a467b5684382d6d60649899235f011bc93098a  ground_truth/reference/Reference/G7_int.lean
 d619dd3bca1afab1a82558eb88e6c36d9ed53df85391afd961debb9a780d57d8  ground_truth/reference/Reference/G7.lean
-117a74400c5c4e4c1e66cbe601d2498601b3101f70ded68986be497c120367e6  ground_truth/reference/Reference/Tests.lean
+b6ca451eda3bc4b8a3b2525c2c94a7d67affc9fec3bd63f18ab7a0340dcdfc0d  ground_truth/reference/Reference/Tests.lean

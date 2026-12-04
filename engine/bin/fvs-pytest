@@ -1,0 +1,6 @@
+#!/bin/sh
+# The property-test baseline's test tool. The engine sets FVS_ROOT, FVS_WS and
+# FVS_PY; the agent may run exactly `<this script>`. Runs tests/ against code/
+# under a memory and time cap.
+exec python3 "$FVS_ROOT/tools/memcap.py" --gb 4 --timeout 300 -- \
+  "cd '$FVS_WS' && PYTHONPATH=code PYTHONDONTWRITEBYTECODE=1 '$FVS_PY' -m pytest -q -p no:cacheprovider tests 2>&1 | tail -60"

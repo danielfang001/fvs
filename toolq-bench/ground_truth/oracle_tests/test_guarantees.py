@@ -1,6 +1,6 @@
 """Oracle tests for the toolq guarantee ledger (HELD OUT: never shown to the engine).
 
-Run against one version of toolq with TOOLQ_PR=<n> set (1..8). Each test name
+Run against one version of toolq with TOOLQ_PR=<n> set (1..10). Each test name
 contains the guarantee it checks (_G1_, _G2_, ...), so a mutant labeled with a
 guarantee must fail at least one test carrying that label.
 """
@@ -291,7 +291,9 @@ def test_G5_attempts_never_exceed_retries_plus_one():
 def test_G5_attempts_bounded_with_several_workers():
     """Widens the window between putting a task back and the next worker taking it."""
     q = make_queue(workers=2, batch=1)
-    original = q._buffer.requeue
+    # The object workers put retries back into: the buffer, or from PR 10 the dispatcher.
+    holder = q._dispatcher if PR >= 10 else q._buffer
+    original = holder.requeue
     first = {"done": False}
 
     def slow_requeue(task):
@@ -300,7 +302,7 @@ def test_G5_attempts_bounded_with_several_workers():
             first["done"] = True
             time.sleep(0.2)
 
-    q._buffer.requeue = slow_requeue
+    holder.requeue = slow_requeue
     calls = []
     lock = threading.Lock()
 

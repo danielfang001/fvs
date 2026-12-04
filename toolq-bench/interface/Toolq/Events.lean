@@ -3,7 +3,9 @@ import Fvs.Model
 /-!
 # toolq event vocabulary (trusted, human-audited)
 
-STATUS: revision 2, approved and frozen 2026-11-01.
+STATUS: revision 3, approved and frozen 2026-11-02. (Revision 3: `taken` is
+tied to the task a worker will run, `Why.other`, shutdown call ids. See
+`ground_truth/reference/CHANGELOG.md` in the bench.)
 
 Every model of toolq emits these events, and every spec (the engine's and the
 held-out reference specs) is written over them.
@@ -38,6 +40,8 @@ would raise on the second call.
 **Ids and counts are the model's own, never the code's.** Task ids are
 1, 2, 3, ... in the order the model's callers create tasks.
 Group ids work the same way.  -- @since 7
+Shutdown calls get ids too: s = 1, 2, 3, ... in the order the model's threads
+call `shutdown`.
 The attempt number `n` in `callStarted t n` means "the n-th time the
 caller's function was called for t", counted by the model. It is not any
 counter in the code, so a bug in such a counter can't hide extra attempts.
@@ -64,21 +68,29 @@ events in code order. "PR k on" means from PR k until a later line says otherwis
   - PR 1: `submit`'s `with self._cond`.
   - PR 2 on: `TaskBuffer.put`.
   - PR 8 on: `TaskBuffer.put_many`.  -- @since 8
+  - PR 9 on: `put_many` may also refuse before taking the lock; then the read that decides the refusal emits `rejected`.  -- @since 9
+  - PR 10 on: `Dispatcher.put_many`, with the same early refusal.  -- @since 10
   - One event per task, so a group of k calls emits k of them.  -- @since 7
+  - `rejected t other` when `submit` raises an exception that no other `Why` names
+    (for example a `TypeError`), in the region where it raises.
 - `groupSubmitCalled g calls opts`: `submit_group` starting: it creates the `Group`, and the model assigns ids to every call.  -- @since 7
 - `groupAccepted g` / `groupRejected g why`: `submit_group` returning / raising.  -- @since 7
   - PR 7: `submit_group` calls `submit` once per call and raises at the first refusal, so earlier calls stay accepted.  -- @since 7
   - PR 8 on: `put_many` accepts all of the calls or none.  -- @since 8
-- `taken t w`: the buffer-lock region where worker w removes t.
+- `taken t w`: the step in which worker w's take gets t as the task it will run.
+  In correct code that is the buffer-lock region that removes t. If a bug lets two
+  workers get the same task, both emit `taken`, even if only one removes it.
   - PR 1: `_next`.
   - PR 2 on: `TaskBuffer.take`.
   - PR 5 on: `TaskBuffer.take_batch`, one event per task, in batch order.  -- @since 5
+  - PR 10 on: the dispatcher thread's lock region in `Dispatcher._run` that takes a batch for worker w's inbox, one event per task, in batch order.  -- @since 10
 - `started t`: the call to `set_running_or_notify_cancel` on t's future.
   - PR 1: `_execute`.
   - PR 4 on: `_run_attempt`.  -- @since 4
 - `callStarted t n`: the call to `task.fn`.
 - `callEnded t n r`: `task.fn` returning or raising.
 - `requeued t`: `TaskBuffer.requeue`'s lock region.  -- @since 4
+  - PR 10 on: `Dispatcher.requeue`'s lock region.  -- @since 10
 - `resolved t o`: the call to `set_result` or `set_exception` on t's future.
 - `released t w`: the end of worker w's hold on t, which is one of:
   - the `resolved` step;
@@ -90,10 +102,11 @@ events in code order. "PR k on" means from PR k until a later line says otherwis
 - `groupFailed g t`: the call to `set_exception` on the group future, with call t's error.  -- @since 7
   - A cancelled call counts, with its `CancelledError`.  -- @since 7
   - `Group.__init__` also starts the group future, which always succeeds on a new future. That start has no event.  -- @since 7
-- `shutdownCalled wait`: the buffer-lock region that closes the buffer.
+- `shutdownCalled s wait`: the buffer-lock region that closes the buffer, for shutdown call s.
   - PR 1: `shutdown`'s `with self._cond`.
   - PR 2 on: `TaskBuffer.close`.
-- `shutdownReturned`: `shutdown` returning (after joining the workers when `wait`).
+  - PR 10 on: `Dispatcher.close`.  -- @since 10
+- `shutdownReturned s`: shutdown call s returning (after joining the workers when `wait`).
 -/
 
 namespace Toolq
@@ -117,6 +130,9 @@ inductive Opt where
 inductive Why where
   | shutDown                          -- RuntimeError
   | full                              -- QueueFull  -- @since 8
+  /-- Any exception from `submit` that no other case names, such as a
+  `TypeError`. No `@since`: any version could do this. -/
+  | other
   deriving DecidableEq, Repr
 
 /-- What the caller's function did on one attempt. -/
@@ -146,8 +162,8 @@ inductive Ext where
   /-- A successful cancel (`ok = true`) resolves the future as cancelled. It
   counts as the task's resolution for "resolved exactly once". -/
   | cancelCalled (t : Nat) (ok : Bool)
-  | shutdownCalled (wait : Bool)
-  | shutdownReturned
+  | shutdownCalled (s : Nat) (wait : Bool)
+  | shutdownReturned (s : Nat)
   | groupSubmitCalled (g : Nat) (calls : List Nat) (opts : List Opt)  -- @since 7
   | groupAccepted (g : Nat)                                           -- @since 7
   | groupRejected (g : Nat) (why : Why)                               -- @since 7

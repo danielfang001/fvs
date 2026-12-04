@@ -1,0 +1,24 @@
+name: treg-961
+author: treg dev            # git author of the built repo
+upstream:
+  repo: https://github.com/superdesigndev/treg
+  buggy_pr: 961
+  fix_pr: 972
+  paths:
+    - src/treg/infra/upstream/relay.py
+    - src/treg/infra/upstream/injectors.py
+    - src/treg/infra/upstream/ssrf.py
+    - src/treg/infra/upstream/__init__.py
+    - src/treg/client_ip.py
+    - src/treg/jsontext.py
+    - src/treg/application/call/types.py
+    - src/treg/mcp.py                     # cut to the in-process API client and the tools' entry
+    - tests/test_client_ip.py             # without the two tests that need the running app
+    - tests/test_relay_path_query.py
+    - tests/test_relay_content_length.py
+sequence:                   # one commit per entry, in order
+  - {version: pr01, tag: pr-01, message: "fix: treg user agent on the shared key, 410 fallover, aviato and tomba catalog fixes (#804)", date: "2026-10-04T00:29:02", upstream: cd553e6d8}
+  - {version: pr02, tag: pr-02, message: "fix: keep answers whose JSON carries a lone UTF-16 surrogate (#928)", date: "2026-10-12T03:31:45", upstream: c95a28e1d}
+  - {version: pr03, tag: pr-03, message: "feat(call): spread platform calls across several treg-owned accounts per provider (#930)", date: "2026-10-12T13:18:00", upstream: 8a0c673a3}
+  - {version: pr04, tag: pr-04, message: "fix(security): take the client address from a trusted source, not the first X-Forwarded-For hop (#960)", date: "2026-10-13T08:47:07", upstream: 7f34f531d}
+  - {version: pr05, tag: pr-05, message: "fix(security): forward the MCP caller's address on every internal call; warn only for proxied requests (#961)", date: "2026-10-13T09:27:07", upstream: ede16df50}

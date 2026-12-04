@@ -1,0 +1,23 @@
+name: grok-chat
+author: grok dev            # git author of the built repo
+upstream:
+  repo: https://github.com/xai-org/grok-build
+  paths:
+    - crates/codegen/xai-chat-state/src/actor/mod.rs
+    - crates/codegen/xai-chat-state/src/actor/mutations.rs
+    - crates/codegen/xai-chat-state/src/actor/queries.rs
+    - crates/codegen/xai-chat-state/src/actor/state.rs
+    - crates/codegen/xai-chat-state/src/actor/tests.rs
+    - crates/codegen/xai-chat-state/src/commands.rs
+    - crates/codegen/xai-chat-state/src/handle.rs
+    - crates/codegen/xai-chat-state/src/events.rs
+    - crates/codegen/xai-chat-state/src/persistence.rs
+    - crates/codegen/xai-chat-state/src/types.rs
+    - crates/codegen/xai-grok-sampling-types/src/conversation.rs   # stubbed
+    - crates/codegen/xai-token-estimation/src/lib.rs               # copied as is
+sequence:                   # one commit per entry, in order
+  - {version: pr01, tag: pr-01, message: "#1 Chat history actor: conversation, token accounting and turn queries", date: "2026-08-19T10:00:00", upstream: 19d42e35}
+  - {version: pr02, tag: pr-02, message: "#2 Separate commands for model output the provider has or has not counted", date: "2026-08-23T10:00:00", upstream: 07b2f714}
+  - {version: pr03, tag: pr-03, message: "#3 Token totals after rewinds, and reasoning item estimates", date: "2026-08-28T10:00:00", upstream: bc7f02ed}
+  - {version: pr04, tag: pr-04, message: "#4 Reassemble reports cut by the output limit; batch user pushes", date: "2026-08-31T10:00:00", upstream: bb7f39d5}
+  - {version: pr05, tag: pr-05, message: "#5 Whole-turn assistant text and acknowledged batch pushes", date: "2026-09-01T10:00:00", upstream: 72a61251}

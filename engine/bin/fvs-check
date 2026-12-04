@@ -1,0 +1,4 @@
+#!/bin/sh
+# The agent's check tool. The engine sets FVS_ROOT, FVS_WS and FVS_PR; the
+# agent may run exactly `<this script> model|specs|proofs`.
+exec "$FVS_ROOT/engine/target/release/fvs" check "$1" --ws "$FVS_WS" --pr "$FVS_PR"

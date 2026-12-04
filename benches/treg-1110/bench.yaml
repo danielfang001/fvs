@@ -1,0 +1,17 @@
+name: treg-1110
+author: treg dev            # git author of the built repo
+upstream:
+  repo: https://github.com/superdesigndev/treg
+  buggy_pr: 1110
+  fix_pr: 1119
+  paths:
+    - src/treg/mcp.py                          # cut to RequireAuthForProtectedTools
+    - src/treg/domain/identity/mcp_oauth.py    # cut to the token functions (src/treg/mcp_oauth.py in PR 1)
+    - src/treg/domain/identity/session.py      # cut to _key (src/treg/session.py in PR 1)
+    - tests/test_mcp.py                        # only the tests that drive the class directly
+sequence:                   # one commit per entry, in order
+  - {version: pr01, tag: pr-01, message: "fix(mcp): preserve real disconnects after body replay (#206)", date: "2026-08-26T04:33:35", upstream: 377b75a9a}
+  - {version: pr02, tag: pr-02, message: "fix(identity): extract control flows without holding auth sessions (#210)", date: "2026-08-27T11:49:27", upstream: 3c2707a8d}
+  - {version: pr03, tag: pr-03, message: "feat(mcp): add Claude catalog connector (#231)", date: "2026-08-28T00:13:30", upstream: 1c72f545e}
+  - {version: pr04, tag: pr-04, message: "refactor: db.py moves to infra, the compatibility facades retire (#271)", date: "2026-08-31T00:34:54", upstream: dac928b08}
+  - {version: pr05, tag: pr-05, message: "fix(mcp): challenge non-POST requests instead of opening an SSE stream (#1110)", date: "2026-10-20T06:52:32", upstream: 6299e73b0}

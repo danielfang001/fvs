@@ -1,0 +1,8 @@
+name: cacheout
+namespace: CacheOut
+language: Python
+about: 'an in-memory cache library: a Cache with a size limit, per-entry expiry (TTL), callbacks when an entry is read, set or deleted, statistics, memoization, and subclasses that choose which entry to evict (FIFO, LIFO, LRU, MRU, LFU, random)'
+source:
+- src/
+concurrent: false
+vocabulary: grows

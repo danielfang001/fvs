@@ -10,6 +10,7 @@ The loop:
 1. `fvs2 status`: what changed and what to do next.
 2. Edit files under `.fvs/lean/Graph/`.
 3. `fvs2 check`: compile, reuse old proofs, check promises. Read what broke.
+   It can take several minutes: wait for it, never run it in the background.
 4. Repeat until status says "Verdict if run now", then stop.
 
 Other commands: `fvs2 show <name>` (a declaration, its last error, what
@@ -151,6 +152,10 @@ fvs needs exactly these names: `Graph.Model.Config`, `Step`, `model`, `checks`.
   state. With the id rule it is usually a split on the step plus the guard.
 - **`checks`**: two or three configs small enough to search every run to the
   given depth (2 workers and 3 tasks, depth 10 or so).
+  The search tries every step in `candidates` from every state and stops
+  after 5 minutes. If `candidates` lists thousands of steps (every header
+  combination times every flag), it finishes nothing: keep it to a few dozen
+  per state, with configs that pick a few values rather than all of them.
 
 ### Promises: `Graph/Promises/<Name>.lean`, namespace `Graph.Promises.<Name>`
 

@@ -46,6 +46,53 @@ pub fn elaborate(dir: &Path, file: &str) -> Result<String> {
     Ok(run(dir, &["env", "lean", file])?.1)
 }
 
+/// Like `elaborate`, but kills Lean after `secs` seconds. Returns what Lean
+/// printed so far and whether time ran out. Lean prints each command's
+/// messages when that command finishes, so finished commands are kept.
+pub fn elaborate_for(dir: &Path, file: &str, secs: u64) -> Result<(String, bool)> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = Command::new("lake")
+        .args(["env", "lean", file])
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .context("running lake env lean (is elan on PATH?)")?;
+    let mut so = child.stdout.take().unwrap();
+    let mut se = child.stderr.take().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = so.read_to_end(&mut b);
+        b
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = se.read_to_end(&mut b);
+        b
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut timed_out = false;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            timed_out = true;
+            // lake starts lean as a child: kill the whole group.
+            let _ = Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let mut s = String::from_utf8_lossy(&t1.join().unwrap_or_default()).into_owned();
+    s.push_str(&String::from_utf8_lossy(&t2.join().unwrap_or_default()));
+    Ok((s, timed_out))
+}
+
 fn diag_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"^(?:(error|warning): )?([\w/.]+\.lean):(\d+):\d+: (?:(error|warning)(?:\([\w.]+\))?: )?(.*)$").unwrap())

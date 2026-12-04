@@ -1,0 +1,95 @@
+pr: 5
+tag: pr-05
+title: Avoid ghost counters in LFU
+type: fix
+upstream:
+  buggy_pr: 60
+  fix_pr: 74
+in_force: []
+mutants:
+- id: cacheout-60-1
+  guarantee: real-bug
+  desc: 'Capacity eviction catches StopIteration and KeyError from anywhere inside _popitem, so an error raised by the on_delete callback is taken for an internal signal. Example: a cache with maxsize=2 holds two entries and on_delete raises StopIteration; set(''new'', 3) evicts the oldest entry, swallows the error and returns normally, where the callback''s error should reach the caller. A KeyError from the callback is swallowed and eviction goes on.'
+  edits:
+  - file: src/cacheout/cache.py
+    old: |
+      T_MEMOIZED_DECORATOR = MemoizedDecorator
+
+
+      class _EmptyCacheError(StopIteration):
+          """No entry can be selected for eviction."""
+
+
+      class _MissingCacheKeyError(KeyError):
+          """The eviction policy selected a stale key."""
+
+
+      class RemovalCause(Enum):
+          """
+          An enum to represent the cause for the removal of a cache entry.
+    new: |
+      T_MEMOIZED_DECORATOR = MemoizedDecorator
+
+
+      class RemovalCause(Enum):
+          """
+          An enum to represent the cause for the removal of a cache entry.
+  - file: src/cacheout/cache.py
+    old: |2
+                  while self.full():
+                      try:
+                          self._popitem(RemovalCause.FULL)
+                      except _EmptyCacheError:  # pragma: no cover
+                          break
+                      except _MissingCacheKeyError:  # pragma: no cover
+                          pass
+                      else:
+                          count += 1
+    new: |2
+                  while self.full():
+                      try:
+                          self._popitem(RemovalCause.FULL)
+                      except StopIteration:  # pragma: no cover
+                          break
+                      except KeyError:  # pragma: no cover
+                          pass
+                      else:
+                          count += 1
+  - file: src/cacheout/cache.py
+    old: |2
+              try:
+                  key = next(self)
+              except StopIteration as exc:
+                  raise _EmptyCacheError("popitem(): cache is empty") from exc
+
+              try:
+                  value = self._cache[key]
+    new: |2
+              try:
+                  key = next(self)
+              except StopIteration as exc:
+                  raise StopIteration("popitem(): cache is empty") from exc
+
+              try:
+                  value = self._cache[key]
+  - file: src/cacheout/cache.py
+    old: |2
+
+                  if isinstance(self, LFUCache):
+                      self._access_counts.pop(key, None)
+                      raise _MissingCacheKeyError(
+                          f"ghost LFU access counter for missing key: {key}"
+                      ) from exc
+                  raise  # pragma: no cover
+
+              self._delete(key, cause)
+    new: |2
+
+                  if isinstance(self, LFUCache):
+                      self._access_counts.pop(key, None)
+                      raise KeyError(f"ghost LFU access counter for missing key: {key}") from exc
+                  raise  # pragma: no cover
+
+              self._delete(key, cause)
+  tests:
+  - test_capacity_eviction_propagates_callback_errors

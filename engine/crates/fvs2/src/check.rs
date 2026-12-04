@@ -21,6 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const ALLOWED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 const BUDGET: u32 = 500_000;
+/// Small cases read from `checks`; agents write 2 or 3.
+const MAX_CASES: usize = 6;
+/// Time limit for the small-case search, unless FVS_SEARCH_SECONDS says otherwise.
+const SEARCH_SECONDS: u64 = 300;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Broken {
@@ -168,6 +172,8 @@ pub fn check(repo: &Repo, pr: &OpenPr) -> Result<Report> {
         gen.line(&format!("import {model_mod}"));
     }
     let mut results = vec![];
+    // Promises the small-case search covers: (name, module).
+    let mut searched: Vec<(String, String)> = vec![];
     for name in &present {
         let lock = locks.get(name);
         let new = lock.is_none() || declared.contains(name.as_str());
@@ -195,10 +201,7 @@ pub fn check(repo: &Repo, pr: &OpenPr) -> Result<Report> {
                 gen.line(&format!("#print axioms {proof_mod}.holds"));
             }
             if model_ok {
-                gen.section(name, "bounded");
-                gen.line(&format!(
-                    "#eval show IO Unit from do\n  for (c, d) in {model_mod}.checks do\n    let r : Fvs.Model.BudgetResult {model_mod}.Step := Fvs.Model.boundedWithin {model_mod}.model {pm}.spec c d {BUDGET}\n    match r.counterexample with\n    | some st => IO.println s!\"@@bounded {name} cex {{(repr c).pretty 100000}} @@ {{(repr st).pretty 100000}}\"\n    | none => IO.println s!\"@@bounded {name} ok {{(repr c).pretty 100000}} @@ depth {{d}}, {{r.explored}} runs{{if r.complete then \"\" else \" (budget ran out)\"}}\""
-                ));
+                searched.push((name.clone(), pm.clone()));
             }
             if new {
                 gen.section(name, "bad");
@@ -228,7 +231,40 @@ pub fn check(repo: &Repo, pr: &OpenPr) -> Result<Report> {
     }
 
     // Run the generated checks.
-    let out = gen.run(&dir, "FvsCheck.lean")?;
+    let mut out = gen.run(&dir, "FvsCheck.lean")?;
+
+    // The small-case search: one pass over the runs checks every promise, one
+    // Lean command per small case, under a time limit. A promise the search
+    // didn't reach in time counts like one whose budget ran out.
+    let mut search_note: Option<String> = None;
+    if !searched.is_empty() {
+        let ns = &repo.project.namespace;
+        let mut g = Gen::default();
+        g.line(&format!("import {model_mod}"));
+        for (_, pm) in &searched {
+            g.import(pm);
+        }
+        let specs = searched.iter().map(|(_, pm)| format!("{pm}.spec")).collect::<Vec<_>>().join(", ");
+        let names = searched.iter().map(|(n, _)| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        g.section("search", "setup");
+        g.line(&format!("def fvsSpecs : Array (Fvs.Spec {ns}.Event) := #[{specs}]\ndef fvsNames : Array String := #[{names}]"));
+        for i in 0..MAX_CASES {
+            g.section("search", &format!("case {i}"));
+            g.line(&format!(
+                "#eval show IO Unit from do\n  match {model_mod}.checks[{i}]? with\n  | none => pure ()\n  | some (c, d) =>\n    let c : {model_mod}.Config := c\n    let rs : Array (Fvs.Model.BudgetResult {model_mod}.Step) := Fvs.Model.boundedManyWithin {model_mod}.model fvsSpecs c d {BUDGET}\n    for (n, r) in fvsNames.zip rs do\n      match r.counterexample with\n      | some st => IO.println s!\"@@bounded {{n}} cex {{(repr c).pretty 100000}} @@ {{(repr st).pretty 100000}}\"\n      | none => IO.println s!\"@@bounded {{n}} ok {{(repr c).pretty 100000}} @@ depth {{d}}, {{r.explored}} runs{{if r.complete then \"\" else \" (budget ran out)\"}}\""
+            ));
+        }
+        let secs = std::env::var("FVS_SEARCH_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(SEARCH_SECONDS);
+        let (o, timed_out) = g.run_for(&dir, "FvsCheckSearch.lean", secs)?;
+        if timed_out {
+            search_note = Some(format!("search ran out of time ({secs} s)"));
+        }
+        for (sec, e) in o.errors {
+            out.errors.push((sec, e));
+        }
+        out.text.push('\n');
+        out.text.push_str(&o.text);
+    }
     let mut cexs = vec![];
     for p in results.iter_mut() {
         let n = &p.name;
@@ -254,12 +290,15 @@ pub fn check(repo: &Repo, pr: &OpenPr) -> Result<Report> {
             let (config, steps) = rest.split_once(" @@ ").unwrap_or((rest, ""));
             p.bounded = Bounded::Counterexample { config: config.into(), steps: steps.into(), confirmed: false };
             cexs.push((n.clone(), config.to_string(), steps.to_string()));
-        } else if !lines.is_empty() {
-            let cases: Vec<String> = lines.iter().map(|l| l.splitn(4, ' ').nth(3).unwrap_or("").replace(" @@ ", ": ")).collect();
-            let complete = !cases.iter().any(|c| c.contains("budget ran out"));
-            p.bounded = Bounded::Ok { cases, complete };
-        } else if let Some(e) = out.errors.iter().find(|(sec, _)| sec == &format!("{n} bounded")) {
+        } else if let Some(e) = out.errors.iter().find(|(sec, _)| sec.starts_with("search ")).filter(|_| searched.iter().any(|s| &s.0 == n)) {
             p.bounded = Bounded::NotRun { why: first_line(&e.1) };
+        } else if !lines.is_empty() || (search_note.is_some() && searched.iter().any(|s| &s.0 == n)) {
+            let mut cases: Vec<String> = lines.iter().map(|l| l.splitn(4, ' ').nth(3).unwrap_or("").replace(" @@ ", ": ")).collect();
+            if let Some(note) = &search_note {
+                cases.push(note.clone());
+            }
+            let complete = search_note.is_none() && !cases.iter().any(|c| c.contains("budget ran out"));
+            p.bounded = Bounded::Ok { cases, complete };
         }
         if p.new {
             match tagged(&out.text, &format!("@@bad {n} ")).first() {
@@ -541,10 +580,23 @@ impl Gen {
         self.sections.push((self.body.len(), format!("{name} {kind}")));
     }
     fn run(&self, dir: &std::path::Path, file: &str) -> Result<GenOut> {
-        let head = self.imports.len() + 1;
+        let text = self.write(dir, file)?;
+        let out = lean::elaborate(dir, file)?;
+        Ok(self.read(&text, out))
+    }
+    /// `run` with a time limit; the bool says whether time ran out.
+    fn run_for(&self, dir: &std::path::Path, file: &str, secs: u64) -> Result<(GenOut, bool)> {
+        let text = self.write(dir, file)?;
+        let (out, timed_out) = lean::elaborate_for(dir, file, secs)?;
+        Ok((self.read(&text, out), timed_out))
+    }
+    fn write(&self, dir: &std::path::Path, file: &str) -> Result<String> {
         let text = format!("{}\n\n{}\n", self.imports.join("\n"), self.body.join("\n"));
         std::fs::write(dir.join(file), &text)?;
-        let out = lean::elaborate(dir, file)?;
+        Ok(text)
+    }
+    fn read(&self, _text: &str, out: String) -> GenOut {
+        let head = self.imports.len() + 1;
         let lines: Vec<&str> = out.lines().collect();
         let errors = lean::parse_diags(&lines)
             .into_iter()
@@ -555,7 +607,7 @@ impl Gen {
                 (sec, d.msg)
             })
             .collect();
-        Ok(GenOut { text: out, errors })
+        GenOut { text: out, errors }
     }
 }
 

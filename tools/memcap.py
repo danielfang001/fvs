@@ -61,10 +61,10 @@ def on_term(signum, frame):
 
 
 signal.signal(signal.SIGTERM, on_term)
-start = time.time()
+start = time.monotonic()  # on macOS this stops while the laptop sleeps
 while p.poll() is None:
     why = None
-    if timeout and time.time() - start > timeout: why, code = "timeout", 124
+    if timeout and time.monotonic() - start > timeout: why, code = "timeout", 124
     elif group_rss_kb(p.pid) > limit_kb: why, code = f"over {gb} GB", 137
     if why:
         os.killpg(p.pid, signal.SIGKILL); p.wait()

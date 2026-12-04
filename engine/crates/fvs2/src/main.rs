@@ -251,7 +251,15 @@ fn print_report(r: &Report, pr: &OpenPr) {
             Proof::Rejected { why } => format!("proof rejected: {why}"),
         };
         let b = match &p.bounded {
-            Bounded::Ok { complete, .. } => if *complete { "no breaking run in small cases".to_string() } else { "no breaking run found (search budget ran out)".to_string() },
+            Bounded::Ok { complete, cases } => {
+                if *complete {
+                    "no breaking run in small cases".to_string()
+                } else if let Some(t) = cases.iter().find(|c| c.starts_with("search ran out of time")) {
+                    format!("no breaking run found ({t})")
+                } else {
+                    "no breaking run found (search budget ran out)".to_string()
+                }
+            }
             Bounded::Counterexample { config, steps, .. } => format!("BREAKS on {config}: {steps}"),
             Bounded::NotRun { why } => format!("not checked: {why}"),
         };
